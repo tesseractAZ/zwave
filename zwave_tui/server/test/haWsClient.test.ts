@@ -17,6 +17,8 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { WebSocketServer, type WebSocket as WsSocket } from 'ws';
+import { createServer } from 'node:http';
+import { createServer as createTcpServer, type Socket, type AddressInfo } from 'node:net';
 import { createHaWsClient, type HaWsClient } from '../src/ha/haWsClient';
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
@@ -268,3 +270,132 @@ test('send() bounds the wait for the SOCKET apart from the wait for the REPLY (v
     await m.close();
   }
 });
+
+/* ── v0.80.1: the socket wait names the cause it timed out on ───────────── */
+
+test('the socket wait names its cause: an upgrade refused with HTTP 502 is Core unreachable, not an auth timeout (v0.80.1)', async () => {
+  // Through each Home Assistant Core restart on the reference install the
+  // upgrade was refused with HTTP 502, and the roster refresh logged
+  // `HA WS not ready (auth timeout)` — a pointer at the token while Core was down.
+  const srv = createServer();
+  srv.on('upgrade', (_req, socket) => {
+    socket.end('HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n');
+  });
+  await new Promise<void>((r) => srv.listen(0, '127.0.0.1', () => r()));
+  const c = client(`ws://127.0.0.1:${(srv.address() as AddressInfo).port}`);
+  try {
+    c.start();
+    await waitFor(() => c.lastError() != null);
+    await assert.rejects(c.send({ type: 'x' }, { readyMs: 100, replyMs: 1_000 }),
+      (e: Error) => { assert.equal(e.message, 'HA WS not ready (Core unreachable: HTTP 502)'); return true; });
+  } finally {
+    c.stop();
+    await new Promise<void>((r) => srv.close(() => r()));
+  }
+});
+
+// A CONTROL (v0.80.1): it passes on v0.80.0 as well, and pins the open-socket
+// branch the fix keeps rather than the defect it repairs.
+test('an open socket still waiting for auth_ok times out as an auth timeout (v0.80.1)', async () => {
+  // A Core that accepts the socket and never answers the handshake.
+  const wss = new WebSocketServer({ port: 0, host: '127.0.0.1' });
+  await new Promise<void>((r) => wss.once('listening', () => r()));
+  const c = client(`ws://127.0.0.1:${(wss.address() as { port: number }).port}`);
+  try {
+    c.start();
+    await waitFor(() => (c as unknown as { ws: { readyState: number } | null }).ws?.readyState === 1);
+    await assert.rejects(c.send({ type: 'x' }, { readyMs: 100, replyMs: 1_000 }),
+      (e: Error) => { assert.equal(e.message, 'HA WS not ready (auth timeout)'); return true; });
+  } finally {
+    c.stop();
+    await new Promise<void>((r) => wss.close(() => r()));
+  }
+});
+
+test('notReadyCause: an open socket waits for auth_ok whatever failed before it, a 5xx refusal is Core unreachable and any other status a refused upgrade (v0.80.1)', async () => {
+  const { notReadyCause } = await import('../src/ha/haWsClient');
+  // Not open: the socket's last failure.
+  assert.equal(notReadyCause('Unexpected server response: 502', false), 'Core unreachable: HTTP 502');
+  assert.equal(notReadyCause('Unexpected server response: 503', false), 'Core unreachable: HTTP 503');
+  assert.equal(notReadyCause('Unexpected server response: 401', false), 'upgrade refused: HTTP 401', 'a 4xx is not Core down');
+  assert.equal(notReadyCause('Unexpected server response: 404', false), 'upgrade refused: HTTP 404');
+  assert.equal(notReadyCause('auth handshake timeout', false), 'auth timeout', 'the handshake timer fired on an open socket');
+  assert.equal(notReadyCause('upgrade handshake timeout', false), 'last error: upgrade handshake timeout', 'it fired before the upgrade was answered');
+  assert.equal(notReadyCause('connect ECONNREFUSED 127.0.0.1:9', false), 'last error: connect ECONNREFUSED 127.0.0.1:9');
+  assert.equal(notReadyCause('auth_invalid: token rejected', false), 'last error: auth_invalid: token rejected');
+  assert.equal(notReadyCause(null, false), 'not connected');
+  assert.equal(notReadyCause('Unexpected server response: 5020', false), 'last error: Unexpected server response: 5020', 'only a three-digit status');
+  // Open: past the upgrade, waiting for auth_ok. An older connect failure is stale.
+  assert.equal(notReadyCause(null, true), 'auth timeout');
+  assert.equal(notReadyCause('Unexpected server response: 502', true), 'auth timeout', 'not a 502 from a socket since replaced');
+  assert.equal(notReadyCause('connect ECONNREFUSED 127.0.0.1:9', true), 'auth timeout');
+  assert.equal(notReadyCause('auth_invalid: token rejected', true), 'last error: auth_invalid: token rejected', 'a token rejection still applies');
+});
+
+test('an upgrade nobody answers times out as an upgrade timeout, and the abort that follows does not replace it (v0.80.1)', async () => {
+  // A Core (or the Supervisor's proxy) that accepts the connection and never
+  // answers the upgrade. terminate() on the CONNECTING socket emits 'error'
+  // ("WebSocket was closed before the connection was established") a tick
+  // later, and that overwrote the timeout as the socket's last failure.
+  const held: Socket[] = [];
+  const srv = createTcpServer((sock) => { held.push(sock); });
+  await new Promise<void>((r) => srv.listen(0, '127.0.0.1', () => r()));
+  const logs: string[] = [];
+  const c = createHaWsClient({ url: `ws://127.0.0.1:${(srv.address() as AddressInfo).port}`, token: 't', log: (m) => logs.push(m), authTimeoutMs: 100 });
+  try {
+    c.start();
+    await waitFor(() => logs.some((l) => /^ws error: /.test(l)), 3_000);
+    assert.equal(c.lastError(), 'upgrade handshake timeout', `the abort did not replace the cause: ${logs.join(' | ')}`);
+    assert.ok(logs.includes('upgrade handshake timeout — terminating socket'), logs.join(' | '));
+    await assert.rejects(c.send({ type: 'x' }, { readyMs: 50, replyMs: 1_000 }),
+      (e: Error) => { assert.equal(e.message, 'HA WS not ready (last error: upgrade handshake timeout)'); return true; });
+  } finally {
+    c.stop();
+    for (const s of held) s.destroy();
+    await new Promise<void>((r) => srv.close(() => r()));
+  }
+});
+
+test('the handshake timer on an open socket that never authenticates records an auth handshake timeout (v0.80.1)', async () => {
+  const wss = new WebSocketServer({ port: 0, host: '127.0.0.1' }); // never sends auth_required or auth_ok
+  await new Promise<void>((r) => wss.once('listening', () => r()));
+  const logs: string[] = [];
+  const c = createHaWsClient({ url: `ws://127.0.0.1:${(wss.address() as { port: number }).port}`, token: 't', log: (m) => logs.push(m), authTimeoutMs: 100 });
+  try {
+    c.start();
+    await waitFor(() => c.lastError() === 'auth handshake timeout', 3_000);
+    assert.ok(logs.includes('auth handshake timeout — terminating socket'), logs.join(' | '));
+  } finally {
+    c.stop();
+    for (const ws of wss.clients) ws.terminate();
+    await new Promise<void>((r) => wss.close(() => r()));
+  }
+});
+
+test('a socket open after an HTTP 502 and still waiting for auth_ok is an auth timeout, not Core unreachable (v0.80.1)', async () => {
+  // The first upgrade is refused with 502; the reconnect's is accepted, and
+  // Core never answers the handshake.
+  const wss = new WebSocketServer({ noServer: true });
+  let upgrades = 0;
+  const srv = createServer();
+  srv.on('upgrade', (req, socket, head) => {
+    upgrades += 1;
+    if (upgrades === 1) { socket.end('HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n'); return; }
+    wss.handleUpgrade(req, socket, head, () => { /* never auth_required, never auth_ok */ });
+  });
+  await new Promise<void>((r) => srv.listen(0, '127.0.0.1', () => r()));
+  const c = client(`ws://127.0.0.1:${(srv.address() as AddressInfo).port}`);
+  try {
+    c.start();
+    await waitFor(() => c.lastError() === 'Unexpected server response: 502');
+    await waitFor(() => (c as unknown as { ws: { readyState: number } | null }).ws?.readyState === 1, 4_000);
+    assert.equal(c.lastError(), 'Unexpected server response: 502', 'fixture guard: the 502 is still the last failure recorded');
+    await assert.rejects(c.send({ type: 'x' }, { readyMs: 50, replyMs: 1_000 }),
+      (e: Error) => { assert.equal(e.message, 'HA WS not ready (auth timeout)'); return true; });
+  } finally {
+    c.stop();
+    for (const ws of wss.clients) ws.terminate();
+    await new Promise<void>((r) => srv.close(() => r()));
+  }
+});
+

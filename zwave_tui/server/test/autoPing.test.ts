@@ -3840,3 +3840,25 @@ test("an ANSWERED manual ping reaches the event ring, in the operator's words (v
     assert.ok(debugged.some((l) => /node 8 answered its probe/.test(l)), 'at debug, as before');
   } finally { h.stop(); }
 });
+
+/* ── v0.80.1: the first ladder ping, as the snapshot reports it ──────────── */
+
+test('the snapshot\'s firstPingOut is the episode\'s first ladder ping awaiting judgment: not a manual ping, the routed read or a later rung (v0.80.1)', async () => {
+  // The degraded alarm holds a node-down while it is true (nodeDownHold.ts);
+  // a count of every pending probe held it for an operator's ping too.
+  const L = await ladder();
+  L.h.notePending(7, 'manual', L.at());
+  assert.equal(L.node7()?.pending, 1, 'fixture guard: a manual ping pending');
+  assert.equal(L.node7()?.firstPingOut, false, 'a manual ping is not the first ladder ping');
+  await L.until(() => L.pings.length === 1);
+  assert.equal(L.node7()?.firstPingOut, true, 'the first ladder ping is out');
+  await L.until(() => L.node7()?.readOwed === true || L.reads.length === 1);
+  assert.equal(L.node7()?.firstPingOut, false, 'judged unanswered');
+  await L.until(() => L.reads.length === 1);
+  assert.ok((L.node7()?.pending ?? 0) > 0, 'fixture guard: the routed read pending');
+  assert.equal(L.node7()?.firstPingOut, false, 'the routed read is not it');
+  await L.until(() => L.pings.length === 2);
+  assert.equal(L.node7()?.attempts, 2, 'fixture guard: the second rung');
+  assert.equal(L.node7()?.firstPingOut, false, 'nor is the second rung\'s ping');
+  L.h.stop();
+});

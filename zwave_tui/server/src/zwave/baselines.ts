@@ -30,8 +30,11 @@
  *
  * Baseline lifecycle: windows inside an active symptom's dwell (including the
  * pre-emission arming window) are QUARANTINED from updates (the baseline must
- * not chase the pathology); aggregates DECAY slowly so genuine improvements are
- * eventually absorbed; and a home-id change (everything), or a node leaving the
+ * not chase the pathology), though a route change still empties the rssi and
+ * rtt bands once the new route has carried two transmissions in a row, each on
+ * its own sample (v0.80.1, below); aggregates DECAY slowly so genuine
+ * improvements are eventually absorbed; and a home-id change (everything), or a
+ * node leaving the
  * mesh or its own device changing in Home Assistant (that node, v0.79.5),
  * forces a reset. A route change empties that node's rssi and rtt bands, all
  * six (see Bands above), and leaves its timeout rate alone; a re-interview HA
@@ -47,10 +50,32 @@
  * rtt-degraded judges such a node against a fixed ceiling instead
  * (symptoms.ts `RTT_CEILING_MS`, v0.79.0).
  *
- * Because of the quarantine, a permanently-symptomatic node's baseline FREEZES at
- * its last-healthy normal — accepted (v0.14 review): that keeps a genuinely-broken
- * node flagged against its own healthy history rather than normalizing the
- * fault. DESIGN's bounded-quarantine/forced-re-baseline-after-K-weeks is a
+ * Because of the quarantine, a permanently-symptomatic node's baseline FREEZES
+ * at its last-healthy normal — accepted (v0.14 review): that keeps a
+ * genuinely-broken node that stays on its route flagged against its own healthy
+ * history rather than normalizing the fault. A route change is honoured while
+ * quarantined too (v0.80.1), once the new route has carried two transmissions
+ * in a row, each on its own sample: the first records the route as pending (in
+ * memory, so a restart forgets it), the second empties the six rssi and rtt
+ * bands and re-stamps the key, one on a third route replaces it, and a sample
+ * back on the stored route drops the pending one. A sample with no transmission
+ * on the new route, such as the node's own report, neither records nor confirms
+ * one, so a one-sample excursion (our own read failing over once) keeps the
+ * normal and the breach, unless a sample catches the next transmission's
+ * commandsTX (the return's, or one on a third route) before the route it
+ * produced (the sampler's settle rule defers a node at most one tick in a row):
+ * that sample reads the pending route with a transmission and confirms it. The
+ * cost: a failover that carries two transmissions in a row, each on its own
+ * sample, during a breach empties the bands all the same. rtt-degraded then
+ * judges a node a confirmation probe can reach by `rttYardstick`'s 300 ms
+ * ceiling, so a breach whose average is under it lets go, while one over it
+ * keeps the breach; a FLiRS or sleeping node is not judged on RTT until the new
+ * route's band graduates. Once the breach is released, the slow readings that
+ * follow may be learned as the normal of whichever route the node is on, the
+ * stored route's included once the node returns to it (its first unquarantined
+ * sample there re-stamps it and empties its bands). Unquarantined, the first
+ * sample on a new route empties the bands, fresh or not, as before.
+ * DESIGN's bounded-quarantine/forced-re-baseline-after-K-weeks is a
  * future refinement, not needed for correctness.
  */
 
@@ -157,8 +182,10 @@ export interface BaselineStore {
   readonly path: string;
   /**
    * Fold one evidence sample into the node's baselines. `quarantined` = the node
-   * has an active symptom → skip (don't chase the pathology). Returns nothing;
-   * mutates in place.
+   * has an active symptom → fold nothing (don't chase the pathology); a route
+   * change is still honoured once the new route has carried two transmissions
+   * in a row, each on its own sample (v0.80.1). Returns nothing; mutates in
+   * place.
    */
   observe(nodeId: number, s: EvidenceSample, quarantined: boolean): void;
   /** The learned timeout-rate normal for a node's current-time band. */
@@ -291,6 +318,9 @@ export function createBaselineStore(opts: BaselineStoreOptions): BaselineStore {
   const log: LogSink = opts.log ?? (() => {});
 
   const map = new Map<number, NodeBaseline>();
+  /** nodeId → a route a quarantined node's fresh sample has used once, not yet
+   *  confirmed by a second (v0.80.1). In memory only: a restart forgets it. */
+  const pendingRoute = new Map<number, string>();
   let dirty = false;
   /** Set even when the payload is rejected below — see homeTag.ts. */
   let loadedHomeId: number | null = null;
@@ -330,17 +360,22 @@ export function createBaselineStore(opts: BaselineStoreOptions): BaselineStore {
     path,
 
     observe(nodeId, s, quarantined): void {
-      if (quarantined) return; // don't chase the pathology
-      const n = nodeOf(nodeId);
-      const band = bandOf(s.t);
-      // Timeout RATE — only valid windows WITH traffic (a null/zero-tx window
-      // carries no rate information).
-      if (s.dTx != null && s.dTx > 0 && s.dTimeout != null) {
-        foldRate(n.timeout[band], s.dTimeout, s.dTx, s.t);
-        dirty = true;
-      }
-      // rssi/rtt — FRESH observations only; reset on a route change (a new route
-      // legitimately shifts both).
+      // A ROUTE CHANGE IS HONOURED WHILE QUARANTINED (v0.80.1). The route block
+      // below ran after the quarantine return, and quarantine holds every node
+      // whose RTT average is over the line (zwaveData's qRtt), so the first
+      // slow reading on a new route was quarantined on its own tick. The wipe
+      // never ran, and the node was judged against its old route's normal for
+      // as long as each reading on the new route stayed over that line: on the
+      // reference mesh a node at 61 ms one hop out was held to the 57 ms line
+      // of its old direct route, and the recommendation sensor named it for a
+      // repeater. The route block now runs first, and a quarantined sample
+      // still folds nothing; a route change still leaves the timeout rate
+      // alone. A quarantined sample makes no entry for a node with none: there
+      // is nothing to wipe, and the first sample it folds adopts the route.
+      const n = quarantined ? map.get(nodeId) : nodeOf(nodeId);
+      if (n == null) return;
+      // rssi/rtt — reset on a route change (a new route legitimately shifts
+      // both); folded below from FRESH observations only.
       //
       // BOTH ENDPOINTS MUST BE KNOWN (v0.47.0). This was a bare `!==`, and the
       // driver reports statistics with NO `lwr` at all — `routeKeyOfLwr`
@@ -361,7 +396,25 @@ export function createBaselineStore(opts: BaselineStoreOptions): BaselineStore {
       // not moved. A first observation adopts the key without wiping, because
       // there is nothing yet to wipe.
       if (s.routeKey != null) {
+        if (s.routeKey === n.routeKey) pendingRoute.delete(nodeId);
         if (n.routeKey != null && s.routeKey !== n.routeKey) {
+          // TWO TRANSMISSIONS WHILE QUARANTINED, EACH ON ITS OWN SAMPLE
+          // (v0.80.1). One sample is not a new route: our own verification or
+          // confirmation read can fail over once on a suspect node and come
+          // straight back, and a wipe on that sample could let a real breach go
+          // against the 300 ms ceiling and the slow readings be learned on the
+          // stored route. A fresh sample that carried a transmission records the
+          // route as pending, a second such sample on it confirms, and a sample
+          // back on the stored route (above) drops it. A non-fresh sample, or a
+          // fresh one with no transmission known, neither records nor confirms
+          // one: the node's own report still carries the failover route, since
+          // the driver rewrites `lwr` only from TX reports. Unquarantined, the
+          // first sample still wipes.
+          if (quarantined && (!(s.fresh && (s.dTx ?? 0) > 0) || pendingRoute.get(nodeId) !== s.routeKey)) {
+            if (s.fresh && (s.dTx ?? 0) > 0) pendingRoute.set(nodeId, s.routeKey);
+            return;
+          }
+          pendingRoute.delete(nodeId);
           for (let b = 0; b < N_BANDS; b++) {
             n.rssi[b] = emptyHist(RSSI_NBINS);
             n.rtt[b] = emptyHist(RTT_EDGES.length - 1);
@@ -371,6 +424,14 @@ export function createBaselineStore(opts: BaselineStoreOptions): BaselineStore {
           n.routeKey = s.routeKey;
           dirty = true;
         }
+      }
+      if (quarantined) return; // don't chase the pathology
+      const band = bandOf(s.t);
+      // Timeout RATE — only valid windows WITH traffic (a null/zero-tx window
+      // carries no rate information).
+      if (s.dTx != null && s.dTx > 0 && s.dTimeout != null) {
+        foldRate(n.timeout[band], s.dTimeout, s.dTx, s.t);
+        dirty = true;
       }
       if (s.fresh && s.rssi != null) {
         foldHist(n.rssi[band], rssiBin(s.rssi), s.t);
@@ -401,16 +462,19 @@ export function createBaselineStore(opts: BaselineStoreOptions): BaselineStore {
     },
 
     resetNode(nodeId): void {
+      pendingRoute.delete(nodeId);
       if (map.delete(nodeId)) dirty = true;
     },
     reset(): void {
       map.clear();
+      pendingRoute.clear();
       dirty = true;
       this.save();
     },
 
     load(): void {
       map.clear();
+      pendingRoute.clear();
       try {
         if (!existsSync(path)) return;
         const parsed = JSON.parse(readFileSync(path, 'utf8')) as Partial<Persisted>;

@@ -83,7 +83,11 @@ configuration:
       propio sondeo de vida o de verificación del complemento hacia él sigue
       sin respuesta: nada
       lo recupera, así que se sondea de inmediato y, cuando se recupera, no
-      recibe sondeos de vida ni de verificación durante 15 minutos.
+      recibe sondeos de vida ni de verificación durante 15 minutos. También
+      limita cuánto tiempo binary_sensor.zwave_tui_degraded puede dejar fuera
+      el node-down de un nodo mientras ese primer ping está pendiente: unos 3,5
+      minutos más que este valor desde que el nodo se lee caído (Dead) por
+      primera vez.
   auto_ping_max_attempts:
     name: Seguridad · Intentos de ping automático por caída
     description: >-

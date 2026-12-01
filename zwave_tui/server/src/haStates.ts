@@ -117,6 +117,10 @@ export interface HaStatesOptions {
   writeActions: boolean;
   /** When this add-on started — the recommendation's persistence clock. */
   startedAt?: number;
+  /** A monotonic clock (ms) that times a publish outage for the recovery line
+   *  (v0.80.1). Defaults to `performance.now`, which a wall-clock step does
+   *  not move. */
+  clock?: () => number;
 }
 
 /** What buildStates needs beyond the data (v0.72.0). */
@@ -167,6 +171,15 @@ export function buildStates(data: DataProvider, now: number = Date.now(), bo: Bu
     .filter((n) => n.gaveUp || n.launchGaveUp)
     .map((n) => n.nodeId);
 
+  // A NODE-DOWN WAITS FOR THE LADDER'S FIRST ATTEMPT (v0.80.1). The engine
+  // judges which node-downs the alarm holds on the tick that produced these
+  // symptoms (zwave/nodeDownHold.ts), so this publisher and /api/health read
+  // one answer. Only the alarm and its reason leave them out (a node-down is
+  // critical); the symptom count below still counts them.
+  const held = new Set(data.nodeDownHeld?.() ?? []);
+  const heldDown = syms.filter((s) => s.kind === 'node-down' && s.nodeId != null && held.has(s.nodeId));
+  const critAlarm = crit - heldDown.length;
+
   // The engine's own one-word state. `suppressed:<why>` is deliberately NOT
   // collapsed to "off": `storm` and `no-capability-data` mean opposite things
   // to whoever is woken up by this — one is the mesh failing, the other is the
@@ -184,7 +197,8 @@ export function buildStates(data: DataProvider, now: number = Date.now(), bo: Bu
   // DEGRADED is the single boolean worth an automation, and it is deliberately
   // NOT "any symptom exists" — a warn-level symptom on one node is the normal
   // resting state of a real 39-node mesh, and an alert that is always on is not
-  // an alert. It fires on: a summons, a critical symptom, or the engine being
+  // an alert. It fires on: a summons, a critical symptom (a node-down only
+  // while the engine is not holding it, above), or the engine being
   // structurally unable to do its job.
   // THE ENGINE GOING BLIND is the strongest case of "structurally unable to do
   // its job", and it was the one case nothing published. A zwave_js config-entry
@@ -218,7 +232,7 @@ export function buildStates(data: DataProvider, now: number = Date.now(), bo: Bu
   const trialState = tv == null || !tv.enabled ? 'off' : tv.latch != null ? 'latched' : tv.phase;
   const trialLatched = tv != null && tv.enabled && tv.latch != null;
   const degraded = summonsNodes.length > 0
-    || crit > 0
+    || critAlarm > 0
     || ident != null
     || statsBlind
     || pauseOverdue
@@ -267,8 +281,8 @@ export function buildStates(data: DataProvider, now: number = Date.now(), bo: Bu
             ? `statistics feed silent ${Math.round((statsSilentMs ?? 0) / 60_000)}m — the engine is blind`
             : summonsNodes.length > 0
             ? `${summonsNodes.length} node(s) need a human`
-            : crit > 0
-              ? `${crit} critical symptom(s)`
+            : critAlarm > 0
+              ? `${critAlarm} critical symptom(s)`
               // A storm or a blind add-on names itself (third review): an
               // overdue pause must not hide what the mesh is doing.
               : pauseOverdue && ap?.suppressed !== 'storm' && ap?.suppressed !== 'no-capability-data'
@@ -279,6 +293,11 @@ export function buildStates(data: DataProvider, now: number = Date.now(), bo: Bu
                     : tv!.latch!.clear === 'move-file-aside' ? 'move /data/refresh_trial.json aside to clear'
                       : tv!.latch!.clear === 'set-trial-path' ? 'TRIAL_PATH is unset' : 'make /data writable'}`
                   : `auto-ping ${engineState}`,
+        // v0.80.1: the nodes whose node-down the alarm is holding while
+        // auto-ping's first revive attempt for them is pending (above), in
+        // the symptoms' order; empty when none is held. The symptoms sensor
+        // still counts each one in `critical`.
+        node_down_held: heldDown.map((s) => s.nodeId),
       },
     },
     {
@@ -460,7 +479,12 @@ export function startHaStates(
   const doFetch = opts.fetchImpl ?? fetch;
   const base = opts.baseUrl ?? 'http://supervisor/core/api';
   const startedAt = opts.startedAt ?? Date.now();
+  const clock = opts.clock ?? ((): number => performance.now());
   let lastErr: string | null = null;
+  /** The publish outage under way (v0.80.1): how many ticks in a row have
+   *  failed, and when the first of them started. */
+  let failedTicks = 0;
+  let failingSince = 0;
 
   const publishOnce = async (): Promise<void> => {
     if (!opts.token) return;
@@ -471,6 +495,7 @@ export function startHaStates(
     // binary_sensor.zwave_tui_degraded would be sent off once. /api/health
     // asks the same question (v0.79.5).
     if (!conclusionsReady(opts.data)) return;
+    const tickAt = clock();
     let tickErr: string | null = null;
     let failed = 0;
     let total = 0;
@@ -493,7 +518,19 @@ export function startHaStates(
         tickErr ??= e instanceof Error ? e.message : String(e);
       }
     }
-    if (tickErr == null) { lastErr = null; return; }
+    if (tickErr == null) {
+      // RECOVERY IS LOGGED (v0.80.1). Only the failure was, so one WARNING
+      // line stood for a one-minute Core restart and for a publisher stuck
+      // for hours alike. The first tick that publishes every entity after a
+      // failed one says how long it has been since the first failed tick
+      // began, measured as the line is logged, and how many ticks failed.
+      if (failedTicks > 0) log(`ha-states: publish recovered after ${Math.round((clock() - failingSince) / 1000)} s (${failedTicks} tick(s) failed)`);
+      failedTicks = 0;
+      lastErr = null;
+      return;
+    }
+    if (failedTicks === 0) failingSince = tickAt;
+    failedTicks += 1;
     // Report only when the message CHANGES: a Core restart makes every tick
     // fail, and a line per tick would bury the log this add-on spent three
     // releases making readable (cf. the store save-failure latch). The latch is

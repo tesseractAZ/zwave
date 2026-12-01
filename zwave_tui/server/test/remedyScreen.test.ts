@@ -1085,7 +1085,7 @@ test('the open-episode disclosure keeps its ENGINE pointer at every width (v0.55
 /** A ladder entry for one node; every field the runner reports. */
 const apNode = (o: Partial<AutoPingNodeState>): AutoPingNodeState => ({
   nodeId: 6, deadSinceMs: null, attempts: 0, nextEligibleMs: null, missStreak: 0, launchFailures: 0, pending: 0,
-  gaveUp: false, launchGaveUp: false, talkingWhileDead: false, reads: 0, readOwed: false, readRevivals24h: 0,
+  gaveUp: false, launchGaveUp: false, talkingWhileDead: false, reads: 0, readOwed: false, firstPingOut: false, readRevivals24h: 0,
   probeKills24h: 0, probeHeldUntilMs: null, ...o,
 });
 /** A running auto-ping's snapshot — non-null is what "a runner exists" means. */

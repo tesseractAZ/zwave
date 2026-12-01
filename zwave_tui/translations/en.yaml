@@ -82,6 +82,9 @@ configuration:
       Not applied when a node goes Dead while the add-on's own sweep or
       verification probe to it is unanswered: nothing heals that, so it is
       probed at once — and once it revives it gets no sweep or verification probe for 15 minutes.
+      It also bounds how long binary_sensor.zwave_tui_degraded can leave a
+      node's node-down out while that first ping is pending: about this many
+      minutes plus 3.5 after the node first reads Dead.
   auto_ping_max_attempts:
     name: Safety · Auto-ping attempts per outage
     description: >-

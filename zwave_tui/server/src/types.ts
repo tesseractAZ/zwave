@@ -563,6 +563,11 @@ export interface DataProvider {
   controlArm(kind: SymptomKind): { n: number; ok: number; bad: number; nodes: number; minN: number } | null;
   /** Auto-ping's live runtime state (v0.41), or null when the feature is off. */
   autoPingState(): AutoPingSnapshot | null;
+  /** The node ids whose node-down the degraded alarm holds while auto-ping's
+   *  first revive attempt is pending (v0.80.1), judged on the engine tick that
+   *  produced symptoms(). Optional so the screen fixtures need not grow it;
+   *  absent, nothing is held. */
+  nodeDownHeld?(): number[];
   /** The refresh trial's state (v0.75.0), null when none is attached.
    *  Optional so the screen fixtures need not grow it. */
   refreshTrial?(now?: number): TrialView | null;

@@ -775,10 +775,14 @@ export function detectSymptoms(input: DetectInput, state: SymptomState): Symptom
 
     // node-down — the ordinary outage (v0.37). Dead is set REACTIVELY by the
     // driver (only on a failed transmission), so this is a measured verdict
-    // about the node, not an inference from silence. Deliberately dwelled
-    // SHORTER than auto-ping's probe threshold so the episode is already open
-    // when the probe fires and the M5 ledger can attribute it — the whole point
-    // of the kind is that the one autonomous action becomes measurable.
+    // about the node, not an inference from silence. Dwelled SHORTER than
+    // auto-ping's probe threshold at its default (10 minutes), so the card and
+    // the symptom count show the outage before the first ping goes out, except
+    // after a death on this add-on's own sweep or verification probe, which
+    // skips auto-ping's dwell. It opens no episode (zwaveData
+    // updateEpisodes, v0.37), so the ledger does not attribute that ping to
+    // it, and the degraded alarm can hold it back while auto-ping's first
+    // revive attempt for the node is pending (nodeDownHold.ts, v0.80.1).
     {
       const b = node.status === NS.Dead;
       // NOT markDegrading: a dead node contributes no RF readings, and feeding
