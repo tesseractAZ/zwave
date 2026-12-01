@@ -603,3 +603,85 @@ test('/api/health and the publisher share one gate: the roster and the first tic
     assert.equal(posts > 0, c.want, `publisher: ${JSON.stringify(c)}`);
   }
 });
+
+// ── v0.80.1: a node-down waits for auto-ping's first revive attempt ─────────
+// On the reference mesh one node was flagged Dead by the morning commands and
+// revived by the first ladder ping 10 minutes later; node-down's 5-minute dwell
+// had set degraded for the 5 to 6 minutes in between, while auto-ping logged
+// that no human was needed. The engine judges the hold (nodeDownHold.test.ts);
+// buildStates reads its answer, so the publisher and /api/health share it.
+const nodeDown = (nodeId = 6): Symptom => sym({ kind: 'node-down' as never, nodeId, severity: 'crit' as never });
+const SYMPTOMS = 'sensor.zwave_tui_symptoms';
+
+test('a node-down the engine holds is left out of the degraded alarm and its reason and named in node_down_held; the symptoms sensor still counts it, and /api/health agrees (v0.80.1)', () => {
+  const bo = { writeActions: false, startedAt: 0 };
+  const d = data({ symptoms: () => [nodeDown()], nodeDownHeld: () => [6] });
+  const s = buildStates(d);
+  assert.equal(by(s, ENTITY_DEGRADED).state, 'off', 'the alarm waits');
+  assert.equal(by(s, ENTITY_DEGRADED).attrs.reason, 'none');
+  assert.deepEqual(by(s, ENTITY_DEGRADED).attrs.node_down_held, [6], 'and says which node-down it holds');
+  assert.equal(by(s, SYMPTOMS).attrs.critical, 1, 'the symptom count stays truthful');
+  assert.equal(healthConclusions(d, 1e12, bo).degraded, false, '/api/health agrees with Home Assistant');
+  // Not held, or no hold reported at all: raised as before.
+  for (const [label, over] of [['held: none', { nodeDownHeld: () => [] }], ['no hold reported', {}]] as const) {
+    const d2 = data({ symptoms: () => [nodeDown()], ...over });
+    assert.equal(by(buildStates(d2), ENTITY_DEGRADED).state, 'on', label);
+    assert.equal(by(buildStates(d2), ENTITY_DEGRADED).attrs.reason, '1 critical symptom(s)', label);
+    assert.deepEqual(by(buildStates(d2), ENTITY_DEGRADED).attrs.node_down_held, [], label);
+    assert.equal(healthConclusions(d2, 1e12, bo).degraded, true, `${label}: /api/health agrees`);
+  }
+});
+
+test('the hold is node-down\'s alone: another critical kind on the same node raises the alarm, the reason counts only what is not held, and a held id with no node-down holds nothing (v0.80.1)', () => {
+  const d = data({
+    symptoms: () => [nodeDown(), sym({ kind: 'dead-flap' as never, nodeId: 6, severity: 'crit' as never })],
+    nodeDownHeld: () => [6],
+  });
+  const s = buildStates(d);
+  assert.equal(by(s, ENTITY_DEGRADED).state, 'on');
+  assert.equal(by(s, ENTITY_DEGRADED).attrs.reason, '1 critical symptom(s)', 'the dead-flap, not the held node-down');
+  assert.equal(by(s, SYMPTOMS).attrs.critical, 2, 'the symptom count keeps both');
+  assert.deepEqual(by(s, ENTITY_DEGRADED).attrs.node_down_held, [6]);
+  assert.equal(healthConclusions(d, 1e12, { writeActions: false, startedAt: 0 }).degradedReason, '1 critical symptom(s)', '/api/health agrees');
+  const gone = buildStates(data({ symptoms: () => [nodeDown(9)], nodeDownHeld: () => [6] }));
+  assert.equal(by(gone, ENTITY_DEGRADED).state, 'on', 'node 9\'s node-down is not node 6\'s');
+  assert.deepEqual(by(gone, ENTITY_DEGRADED).attrs.node_down_held, []);
+});
+
+test('the first full publish after a failure logs the recovery: how long it lasted and how many ticks failed (v0.80.1)', async () => {
+  // Only the failure was logged, so a one-minute Core restart and a publisher
+  // stuck for hours left the same single WARNING line.
+  let clockMs = 0;
+  let failing: 'all' | 'one' | null = null;
+  const plain: string[] = [], warned: string[] = [];
+  const log = Object.assign((m: string) => plain.push(m), { warn: (m: string) => warned.push(m) });
+  // Each POST takes a second on this clock, so the line, logged after the
+  // recovering tick's POSTs, is measured there and not at the tick's start.
+  const h = startHaStates({
+    writeActions: false,
+    data: data(), token: 't', log, intervalMs: 1_000_000, clock: () => clockMs,
+    fetchImpl: (async (url: string) => {
+      const failed = failing === 'all' || (failing === 'one' && url.endsWith(ENTITY_DEGRADED));
+      clockMs += 1_000;
+      return failed ? { ok: false, status: 502 } : { ok: true, status: 200 };
+    }) as never,
+  });
+  try {
+    await h.publishNow();
+    assert.deepEqual(plain, [], 'a healthy publish says nothing');
+    failing = 'all';
+    clockMs = 30_000; await h.publishNow();
+    clockMs = 60_000; await h.publishNow();
+    failing = 'one';
+    clockMs = 90_000; await h.publishNow();
+    failing = null;
+    clockMs = 117_000; await h.publishNow();
+    clockMs = 147_000; await h.publishNow();
+  } finally { h.stop(); }
+  assert.equal(warned.length, 1, 'fixture guard: one outage, one warning');
+  // From the first failed tick's start (30 s) to the line, after the six
+  // POSTs of the tick that started at 117 s: 93 s, not the 87 s between the
+  // two ticks' starts.
+  assert.deepEqual(plain, ['ha-states: publish recovered after 93 s (3 tick(s) failed)'],
+    'one line, at info, on the first tick that published every entity — a partly failed tick is a failed tick');
+});

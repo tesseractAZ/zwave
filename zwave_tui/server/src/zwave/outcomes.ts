@@ -74,6 +74,10 @@ export interface WindowMetrics {
   rttMedian: number | null; // median of FRESH rtt readings — rtt-degraded recovery
   rttN: number; // COUNT of non-null fresh rtt readings behind rttMedian (its evidence floor)
   rateKbpsMin: number | null; // worst FRESH negotiated rate seen — rate-fallback recovery (null = no fresh sample carried a rate)
+  /** The newest FRESH sample's time, or the newest sample's when none is
+   *  fresh (v0.80.1), so the closure line can say how old the before-window's
+   *  readings are; absent when no sample carried a time. */
+  endMs?: number;
 }
 
 /** An open episode as a screen sees it (v0.41). */
@@ -492,8 +496,11 @@ export function windowMetrics(samples: EvidenceSample[], minTx = 5, seedRtt: num
   const rssis: number[] = [], rtts: number[] = [];
   let prevRtt: number | null = seedRtt;
   let rateKbpsMin: number | null = null;
+  let endMs: number | undefined;
+  let freshEndMs: number | undefined;
   for (const s of samples) {
     n++;
+    if (endMs == null || s.t > endMs) endMs = s.t;
     if (s.dTx != null) tx += s.dTx;
     if (s.dRx != null) rx += s.dRx;
     if (s.dTimeout != null) timeouts += s.dTimeout;
@@ -518,6 +525,7 @@ export function windowMetrics(samples: EvidenceSample[], minTx = 5, seedRtt: num
     // manufacture a metric from stale carry-forwards.
     if (s.fresh) {
       freshN++;
+      if (freshEndMs == null || s.t > freshEndMs) freshEndMs = s.t;
       if (s.rssi != null) rssis.push(s.rssi);
       // The raw round trips since the last sample, not the running average
       // (v0.74.3); a sample with no new transmission adds nothing.
@@ -533,6 +541,7 @@ export function windowMetrics(samples: EvidenceSample[], minTx = 5, seedRtt: num
     rssiMedian: median(rssis), rssiN: rssis.length,
     rttMedian: median(rtts), rttN: rtts.length,
     rateKbpsMin,
+    ...((freshEndMs ?? endMs) != null ? { endMs: freshEndMs ?? endMs } : {}),
   };
 }
 
@@ -1321,7 +1330,14 @@ export function createOutcomeStore(opts: OutcomeStoreOptions = {}): OutcomeStore
         ? ` (refresh trial: ${ep.trial}${ep.action ? ', refresh sent' : ''} — filed by the trial, in no arm here)`
         : ep.action ? ` after ${ep.action.kind} (${ep.action.origin ?? 'you'})` : ' (no action)';
       const killed = ep.killedAfter ? ` (node went Dead ≤${KILLED_AFTER_MS / 60_000}m after the action)` : '';
-      log(`episode ${k} ${ep.verdict}${who} live=${liveM}m [before ${win(ep.before)} | after ${win(ep.after)}]${tag}${killed}`);
+      // THE BEFORE-WINDOW'S AGE (v0.80.1): from its newest fresh sample (its
+      // newest sample when none is fresh) to this close. refineBefore keeps
+      // the window with the most fresh readings, so a long episode can compare
+      // readings a day apart: on the reference mesh the only `worse` verdict
+      // in 66 h set an after-window against a before-window 19.5 h older,
+      // which nothing on the line said.
+      const beforeAge = ep.before?.endMs == null ? '' : ` age=${Math.round((resolvedMs - ep.before.endMs) / 60_000)}m`;
+      log(`episode ${k} ${ep.verdict}${who} live=${liveM}m [before ${win(ep.before)}${beforeAge} | after ${win(ep.after)}]${tag}${killed}`);
       return ep;
     },
 

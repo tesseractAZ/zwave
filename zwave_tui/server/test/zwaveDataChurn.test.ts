@@ -28,6 +28,8 @@ import { renderEngine } from '../src/telnet/screens/engine';
 import { mockData, mkView, mkNode } from './_logHelpers';
 import type { DataProvider, Symptom } from '../src/types';
 import type { AutoPingSnapshot } from '../src/zwave/autoPing';
+import { buildZwaveDataSource, createTuiDataProvider } from '../src/telnet/dataProvider';
+import { buildStates, healthConclusions, ENTITY_DEGRADED } from '../src/haStates';
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 /** A running auto-ping's snapshot, every field set (v0.79.9): non-null is what
@@ -2602,7 +2604,7 @@ test('a routed read targets the node\'s own switch value, and nothing that merel
 
 /** A zwaveData with an evidence store and a ledger, plus the private handles
  *  the v0.71.0 tests drive. */
-async function rerouteZd(prefix: string) {
+async function rerouteZd(prefix: string, extra: Record<string, unknown> = {}) {
   const ha = fakeHa();
   const dir = mkdtempSync(join(tmpdir(), prefix));
   const logged: string[] = [];
@@ -2610,7 +2612,7 @@ async function rerouteZd(prefix: string) {
     refreshMs: 80, routePollMs: 120, evidenceSampleMs: 80,
     evidencePath: join(dir, 'evidence.json'), baselinesPath: join(dir, 'baselines.json'),
     outcomesPath: join(dir, 'outcomes.json'), driverWsUrl: null,
-    log: (m: string) => { logged.push(m); },
+    log: (m: string) => { logged.push(m); }, ...extra,
   });
   await waitFor(() => zd.snapshot().some((n: NodeSnapshot) => n.nodeId === 7), 4000);
   const priv = zd as unknown as {
@@ -3506,7 +3508,7 @@ test('the refresh trial rides the engine tick: decided at 10 minutes live, froze
     // The death tap reads the real clock: anchor the episode in the recent past.
     const t0 = Date.now() - 25 * MIN;
     let tickNow = t0;
-    zd.setAutoPingSnapshot(() => ({ lastTickMs: tickNow, suppressed: 'none' }) as never);
+    zd.setAutoPingSnapshot(() => ({ lastTickMs: tickNow, suppressed: 'none', config: { staleMs: 0 } }) as never);
     const sends: number[] = [];
     const trial = createRefreshTrial({
       enabled: true, path: join(dir, 'refresh_trial.json'),
@@ -3572,7 +3574,9 @@ test('the trial\'s live gates reach it from the data layer: the refresh profile,
     shadow.lastHomeId = 4242;
     const t0 = 1_800_000_000_000;
     let tickNow = t0;
-    zd.setAutoPingSnapshot(() => ({ lastTickMs: tickNow, suppressed: 'none' }) as never);
+    // A config (v0.80.1): the 80 ms evidence timer can run an engine pass, which
+    // reads `config.staleMs`; without one that pass threw now and then.
+    zd.setAutoPingSnapshot(() => ({ lastTickMs: tickNow, suppressed: 'none', config: { staleMs: 0 } }) as never);
     const sends: number[] = [];
     const trial = createRefreshTrial({
       enabled: true, path: join(dir, 'refresh_trial.json'),
@@ -4122,7 +4126,7 @@ test('the refresh trial decides only on LIVE rtt-degraded evidence: a held breac
       shadow.driverRefreshQueries.set(7, 2);
       const t0 = 1_800_000_000_000;
       let tickNow = t0;
-      zd.setAutoPingSnapshot(() => ({ lastTickMs: tickNow, suppressed: 'none' }) as never);
+      zd.setAutoPingSnapshot(() => ({ lastTickMs: tickNow, suppressed: 'none', config: { staleMs: 0 } }) as never);
       const trial = createRefreshTrial({
         enabled: true, path: join(dir, 'refresh_trial.json'),
         handle: trialHandle(async () => ({ ok: true, message: 'ok' }), () => null),
@@ -4372,5 +4376,408 @@ test('an unverifiable closure names its subtype right after the verdict, and LOG
     const rows = renderLog({ view: mkView({ screen: 'log', cols: 80, rows: 24 }), data: mockData({ events: [ev], nodes: [n7] }),
       visibleNodes: [n7], filtering: false, actionsEnabled: true }).map((l) => l.replace(/\x1b\[[0-9;]*m/g, ''));
     assert.ok(rows.some((l) => l.includes(`${kind} closed unverifiable: ${sub}`)), `${kind}: the subtype survives 80 columns:\n${rows.slice(2, 5).join('\n')}`);
+  }
+});
+
+/* ── v0.80.1: a route change while quarantined, and every same-hop failover ── */
+
+/** The engine with real baselines and a 25±8 ms RTT normal learned on r4 in
+ *  every time-of-day band for node 7 (line 57), driven one evidence tick at a
+ *  time (v0.80.1). */
+async function learnedLineRig(prefix: string) {
+  const ha = fakeHa();
+  const dir = mkdtempSync(join(tmpdir(), prefix));
+  const zd = await bootedZwaveData(ha, {
+    refreshMs: 60_000, routePollMs: 60_000, evidenceSampleMs: 10_000,
+    evidencePath: join(dir, 'evidence.json'), baselinesPath: join(dir, 'baselines.json'),
+    outcomesPath: join(dir, 'outcomes.json'), driverWsUrl: null,
+  });
+  const priv = zd as unknown as {
+    runEngine: (now: number) => void;
+    lastNodes: NodeSnapshot[];
+    snapshot: () => NodeSnapshot[];
+    symptomState: Map<string, unknown>;
+    lastSymptoms: { kind: string; nodeId: number | null; evidence: { label: string; value: string }[] }[];
+    baselines: {
+      observe: (id: number, s: Record<string, unknown>, quarantined: boolean) => void;
+      rttNormal: (id: number, at: number) => { median: number; scale: number; ready: boolean; days: number } | null;
+    };
+    evidenceStore: { record: (id: number, stats: NodeSnapshot['stats'], status: NodeStatus, extras: { fresh: boolean }, at: number) => void };
+  };
+  const roster = priv.snapshot().map((n) => (n.nodeId === 7 ? { ...n, status: NodeStatus.Alive, isListening: true } : n));
+  priv.snapshot = () => roster;
+  zd.setAutoPingSnapshot(() => runningAutoPing());
+  let t = 1_800_000_000_000;
+  for (let d = 1; d <= 4; d++) {
+    for (let m = 0; m < 24 * 60; m += 30) {
+      priv.baselines.observe(7, { t: t - d * 86_400_000 + m * 60_000, fresh: true, rtt: 25, rssi: -76, routeKey: 'r4', dTx: 1, dTimeout: 0 }, false);
+    }
+  }
+  const base = roster.find((n) => n.nodeId === 7)!;
+  const st = { tx: 100, rx: base.stats.commandsRX, avg: 25, lwr: { repeaters: [4], protocolDataRate: 3, rssi: -76, repeaterRSSI: [-70], routeFailedBetween: null } as unknown };
+  const step = (fresh: boolean) => {
+    const stats = { ...base.stats, commandsTX: st.tx, commandsRX: st.rx, rtt: st.avg, rssi: -60, lwr: st.lwr } as NodeSnapshot['stats'];
+    t += 10_000;
+    priv.evidenceStore.record(7, stats, NodeStatus.Alive, { fresh }, t);
+    priv.lastNodes = roster.map((n) => (n.nodeId === 7 ? { ...n, stats } : n));
+    priv.runEngine(t);
+  };
+  /** One round trip at `raw` ms, folded into the driver's 0.75/0.25 average. */
+  const trip = (raw: number) => { st.tx += 1; st.avg = Math.round((0.75 * st.avg + 0.25 * raw) * 10) / 10; step(true); };
+  const idle = (ms: number) => { for (let i = 0; i < ms / 10_000; i++) step(false); };
+  /** The node's own report: RX only, so a fresh sample with no transmission,
+   *  its route and average those of its last TX report. */
+  const report = () => { st.rx += 1; step(true); };
+  const live = () => priv.lastSymptoms.find((s) => s.kind === 'rtt-degraded' && s.nodeId === 7);
+  const norm = () => priv.baselines.rttNormal(7, t);
+  /** A breach against the learned line: a slow round trip, its confirmation slow too. */
+  const breach = () => {
+    for (let i = 0; i < 4; i++) trip(25);
+    assert.equal(norm()?.ready, true, 'fixture guard: a graduated normal');
+    assert.equal(norm()!.median + 4 * norm()!.scale, 57, 'fixture guard: line 57');
+    trip(300);
+    zd.drainVerifyRequests(t);
+    idle(60_000);
+    trip(280);
+    idle(310_000);
+    assert.ok(live(), 'fixture guard: rtt-degraded is live against the learned line');
+  };
+  return {
+    zd, priv, st, trip, idle, report, live, norm, breach,
+    stop: () => { zd.stop(); rmSync(dir, { recursive: true, force: true }); },
+  };
+}
+
+test('a node held to a learned 25 ms line that re-routes while over it is judged against the 300 ms ceiling once the new route has carried a second reading, and its rtt-degraded breach lets go (v0.80.1)', async () => {
+  // On the reference mesh node 3 left a direct route (25±8 ms, line 57) for one
+  // hop via node 6, where its round trips ran about 61 ms. Every reading on the
+  // new route was over the old line, so the node was quarantined on each tick,
+  // the route reset never ran, and the recommendation sensor named it for a
+  // repeater from the old route's normal.
+  const R = await learnedLineRig('zwtui-reroute-q-');
+  try {
+    R.breach();
+    // Re-routed while over the line: round trips via node 6 at 61 ms.
+    R.st.lwr = { repeaters: [6], protocolDataRate: 3, rssi: -69, repeaterRSSI: [-69], routeFailedBetween: null };
+    R.trip(61);
+    assert.equal(R.norm()?.ready, true, 'one reading on r6 is not yet a route change: the r4 normal stays');
+    R.idle(10_000);
+    assert.ok(R.live(), 'and the breach with it');
+    R.trip(61);
+    assert.ok(R.st.avg > 57 && R.st.avg < 300, `fixture guard: the average (${R.st.avg}) is over the old line and under the ceiling`);
+    assert.equal(R.norm()?.ready, false, 'the second r6 reading emptied the RTT bands although the node was quarantined');
+    R.idle(10_000);
+    assert.equal(R.zd.rttYardstick(7)?.basis, 'ceiling', 'judged against the ceiling until r6 has a normal');
+    assert.equal(R.live(), undefined, 'so the breach lets go');
+    assert.equal(R.priv.symptomState.has('7:rtt-degraded'), false, 'and nothing is left arming');
+  } finally { R.stop(); }
+});
+
+test('one failover reading during a real rtt-degraded breach keeps the learned 25±8 ms normal and the breach (v0.80.1)', async () => {
+  // A wipe on the first reading of a new route let such an excursion (our own
+  // read failing over once on a suspect node) drop a real breach to the 300 ms
+  // ceiling, release it, and let the slow readings be learned on the stored
+  // route as its normal.
+  const R = await learnedLineRig('zwtui-excursion-');
+  try {
+    R.breach();
+    const r4 = R.st.lwr;
+    for (let k = 0; k < 5; k++) { R.idle(60_000); R.trip(150); }
+    assert.ok(R.live(), 'fixture guard: still slow on r4, still breached');
+    R.st.lwr = { repeaters: [], protocolDataRate: 3, rssi: -80, repeaterRSSI: [], routeFailedBetween: [4, 7] };
+    R.trip(150);
+    R.st.lwr = r4;
+    R.idle(10_000);
+    R.trip(150);
+    R.idle(10_000);
+    const n = R.norm();
+    assert.equal(n?.ready, true, 'the r4 normal survives the one-reading excursion');
+    assert.equal(n!.median + 4 * n!.scale, 57, 'line 57 still');
+    assert.equal(R.zd.rttYardstick(7)?.basis, 'learned');
+    assert.ok(R.live(), 'and the breach is still live against it');
+    for (let k = 0; k < 5; k++) { R.idle(60_000); R.trip(150); }
+    assert.equal(R.norm()!.median, 25, 'five more slow readings on r4: nothing slow has been learned');
+    assert.ok(R.live(), 'and the breach holds');
+  } finally { R.stop(); }
+});
+
+test('one failover transmission during a real rtt-degraded breach keeps the learned normal and the breach though the node\'s own reports still carry the failover route (v0.80.1)', async () => {
+  // The driver rewrites `lwr` only from TX reports, so a report the node sends
+  // on its own after the failover is a fresh sample with no transmission that
+  // still reads the failover route. Taken as the route's second sample, it
+  // emptied the bands on a single failover TX and released the breach.
+  const R = await learnedLineRig('zwtui-excursion-rx-');
+  try {
+    R.breach();
+    const r4 = R.st.lwr;
+    for (let k = 0; k < 5; k++) { R.idle(60_000); R.trip(150); }
+    assert.ok(R.live(), 'fixture guard: still slow on r4, still breached');
+    R.st.lwr = { repeaters: [], protocolDataRate: 3, rssi: -80, repeaterRSSI: [], routeFailedBetween: [4, 7] };
+    R.trip(150);
+    R.idle(10_000);
+    R.report();
+    R.idle(10_000);
+    R.report();
+    const n0 = R.norm();
+    assert.equal(n0?.ready, true, 'the node\'s own reports on the failover route do not confirm it: the r4 normal stays');
+    R.st.lwr = r4;
+    R.idle(10_000);
+    R.trip(150);
+    R.idle(10_000);
+    const n = R.norm();
+    assert.equal(n?.ready, true, 'back on r4, the normal is still ready');
+    assert.equal(n!.median + 4 * n!.scale, 57, 'line 57 still');
+    assert.equal(R.zd.rttYardstick(7)?.basis, 'learned', 'judged against the learned line, not the ceiling');
+    assert.ok(R.live(), 'and the breach is still live against it');
+  } finally { R.stop(); }
+});
+
+test('the engine judges the node-down hold on its own tick, latched once counted, and the provider the add-on runs on hands it to the degraded alarm and /api/health alike (v0.80.1)', async () => {
+  const ha = fakeHa();
+  const dir = mkdtempSync(join(tmpdir(), 'zwtui-downhold-'));
+  const zd = await bootedZwaveData(ha, {
+    refreshMs: 60_000, routePollMs: 60_000, evidenceSampleMs: 60_000,
+    evidencePath: join(dir, 'evidence.json'), baselinesPath: join(dir, 'baselines.json'),
+    outcomesPath: join(dir, 'outcomes.json'), driverWsUrl: null,
+  });
+  const tdp = createTuiDataProvider({ zwaveData: buildZwaveDataSource(zd as never), refreshMs: 60_000, log: () => {} } as never);
+  try {
+    await waitFor(() => zd.snapshot().some((n: NodeSnapshot) => n.nodeId === 7), 4000);
+    const priv = zd as unknown as { runEngine: (now: number) => void; lastNodes: NodeSnapshot[] };
+    const dead = zd.snapshot().map((n) => (n.nodeId === 7 ? { ...n, status: NodeStatus.Dead, isListening: true } : n));
+    let t = Date.now();
+    const node7 = { nodeId: 7, deadSinceMs: t, attempts: 0, nextEligibleMs: null, missStreak: 0, launchFailures: 0, pending: 0,
+      gaveUp: false, launchGaveUp: false, talkingWhileDead: false, reads: 0, readOwed: false, firstPingOut: false,
+      readRevivals24h: 0, probeKills24h: 0, probeHeldUntilMs: null };
+    let ap: AutoPingSnapshot = { ...runningAutoPing(), nodes: [node7] };
+    zd.setAutoPingSnapshot(() => ap);
+    const tick = () => { t += 10_000; priv.lastNodes = dead; priv.runEngine(t); };
+    const bo = { writeActions: false, startedAt: 0 };
+    const alarm = () => {
+      const deg = buildStates(tdp.provider, t, bo).find((s) => s.entity === ENTITY_DEGRADED)!;
+      const h = healthConclusions(tdp.provider, t, bo);
+      assert.equal(h.conclusionsReady, true, 'fixture guard: the conclusions are ready');
+      assert.equal(h.degraded, deg.state === 'on', '/api/health reads the same hold');
+      return { state: deg.state, held: deg.attrs.node_down_held };
+    };
+    for (let i = 0; i <= 30; i++) tick();
+    assert.ok(zd.symptoms().some((s) => s.kind === 'node-down' && s.nodeId === 7), 'fixture guard: node-down raised after 5 minutes Dead');
+    assert.deepEqual(zd.nodeDownHeld(), [7], 'held on the tick that raised it: no attempt made yet');
+    assert.deepEqual(alarm(), { state: 'off', held: [7] }, 'and the add-on\'s provider carries the hold to the alarm');
+    ap = { ...ap, nodes: [{ ...node7, attempts: 1, readOwed: true }] };
+    tick();
+    assert.deepEqual(zd.nodeDownHeld(), [], 'the first ping judged unanswered: counted');
+    assert.deepEqual(alarm(), { state: 'on', held: [] });
+    ap = { ...ap, nodes: [{ ...node7, deadSinceMs: t }] };
+    tick();
+    assert.deepEqual(zd.nodeDownHeld(), [], 'auto-ping restarting its episode does not withdraw it');
+    assert.equal(alarm().state, 'on');
+  } finally {
+    tdp.stop();
+    zd.stop();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('two failovers on the same hop with a return to the stored route between them are two route failures; a repeated event, the next report\'s leading half and a route that blinks out are none (v0.80.1)', async () => {
+  // The latch compared each pair with the previous event's `lwr ?? nlwr`, and
+  // the driver parks the failing route in `nlwr` when the node goes back to
+  // its stored one, so the second failover matched it and was never recorded:
+  // on the reference mesh 6 failovers on the add-on's own reads were logged in
+  // 66 h and 1 was recorded, while the sensor's lower_bound said the count was
+  // complete. Each TX report below comes as the throttle sends it on a quiet
+  // node: the counter at once with the old route, the route 250 ms later.
+  const R = await rerouteZd('zwtui-rfail-');
+  try {
+    const stored = { repeaters: ['dev-9'], rssi: -70, repeater_rssi: [-68], route_failed_between: null, protocol_data_rate: 3 };
+    const failover = { repeaters: [], rssi: -80, repeater_rssi: [], route_failed_between: ['dev-9', DEV_ID], protocol_data_rate: 3 };
+    const ev = (tx: number, lwr: Record<string, unknown> | null, nlwr: Record<string, unknown> | null) =>
+      pushStats(R.ha, statsEvent({ commands_tx: tx, commands_rx: tx, lwr, nlwr }));
+    ev(20, stored, R.direct);
+    const n0 = R.zd.routeFailures(7).length;
+    const got = () => R.zd.routeFailures(7).slice(n0).map((f) => f.between);
+    ev(21, stored, R.direct);
+    ev(21, failover, stored);
+    assert.deepEqual(got(), [[0, 7]], 'the first failover is recorded');
+    ev(21, failover, stored);
+    assert.deepEqual(got(), [[0, 7]], 'the same event again records nothing');
+    ev(22, failover, stored);
+    ev(22, stored, failover);
+    assert.deepEqual(got(), [[0, 7]], 'back on the stored route: the next report\'s leading half still carries the failover, unchanged');
+    ev(23, stored, failover);
+    ev(23, failover, stored);
+    assert.deepEqual(got(), [[0, 7], [0, 7]], 'the second failover on the same hop is recorded too');
+    ev(23, null, null);
+    ev(23, failover, stored);
+    assert.deepEqual(got(), [[0, 7], [0, 7]], 'and the same report after its route blinked out is not recorded again');
+    // Two in a row with no other report between them, in one event each: the
+    // next one's route statistics differ in their readings.
+    ev(24, { ...failover, rssi: -83, repeater_rssi: [] }, stored);
+    assert.deepEqual(got(), [[0, 7], [0, 7], [0, 7]], 'a failover straight after a failover is recorded by its new readings');
+  } finally { R.stop(); }
+});
+
+test('a new driver\'s failover is recorded even at the TX count the old driver\'s last one was recorded at; a first event\'s replayed failover is not (v0.80.1)', async () => {
+  const R = await rerouteZd('zwtui-rfail-reset-');
+  try {
+    const stored = { repeaters: ['dev-9'], rssi: -70, repeater_rssi: [-68], route_failed_between: null, protocol_data_rate: 3 };
+    const failover = { repeaters: [], rssi: -80, repeater_rssi: [], route_failed_between: ['dev-9', DEV_ID], protocol_data_rate: 3 };
+    const ev = (tx: number, lwr: Record<string, unknown> | null) =>
+      pushStats(R.ha, statsEvent({ commands_tx: tx, commands_rx: tx, lwr, nlwr: null }));
+    const n0 = R.zd.routeFailures(7).length;
+    ev(30, stored);
+    ev(31, failover);
+    assert.equal(R.zd.routeFailures(7).length - n0, 1, 'fixture guard: recorded at TX 31');
+    ev(1, null); // counters backwards: a new driver
+    ev(30, stored);
+    ev(31, failover);
+    assert.equal(R.zd.routeFailures(7).length - n0, 2, 'the new driver\'s TX 31 is another report');
+  } finally { R.stop(); }
+  // The first event is a replay of driver state: its failover may be old.
+  const ha = fakeHa();
+  const dir = mkdtempSync(join(tmpdir(), 'zwtui-rfail-replay-'));
+  const zd = await bootedZwaveData(ha, { refreshMs: 80, evidencePath: join(dir, 'evidence.json'), driverWsUrl: null });
+  try {
+    await waitFor(() => zd.snapshot().some((n: NodeSnapshot) => n.nodeId === 7), 4000);
+    const failover = { repeaters: [], rssi: -80, repeater_rssi: [], route_failed_between: ['dev-9', DEV_ID], protocol_data_rate: 3 };
+    pushStats(ha, statsEvent({ commands_tx: 40, commands_rx: 40, lwr: failover, nlwr: null }));
+    pushStats(ha, statsEvent({ commands_tx: 40, commands_rx: 40, lwr: null, nlwr: null }));
+    pushStats(ha, statsEvent({ commands_tx: 40, commands_rx: 40, lwr: failover, nlwr: null }));
+    assert.equal(zd.routeFailures(7).length, 0, 'the replay records nothing, and marks its report as seen');
+  } finally {
+    zd.stop();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('a failover the statistics throttle folded into the return to the stored route is recorded once, from nlwr; the same parked route again, after a blink or after it was seen in lwr, is not (v0.80.1)', async () => {
+  // Two TX reports inside one 250 ms throttle window, the failover and the
+  // return to the stored route, arrive as one event: `lwr` the stored route,
+  // `nlwr` the failover. v0.80.0 recorded it through its `lwr ?? nlwr`
+  // fallback; reading `lwr` alone missed it.
+  const R = await rerouteZd('zwtui-rfail-coal-');
+  try {
+    const stored = { repeaters: ['dev-9'], rssi: -70, repeater_rssi: [-68], route_failed_between: null, protocol_data_rate: 3 };
+    const other = { repeaters: [], rssi: -75, repeater_rssi: [], route_failed_between: null, protocol_data_rate: 3 };
+    const failover = { repeaters: [], rssi: -80, repeater_rssi: [], route_failed_between: ['dev-9', DEV_ID], protocol_data_rate: 3 };
+    const ev = (tx: number, lwr: Record<string, unknown> | null, nlwr: Record<string, unknown> | null) =>
+      pushStats(R.ha, statsEvent({ commands_tx: tx, commands_rx: tx, lwr, nlwr }));
+    ev(50, stored, other);
+    const n0 = R.zd.routeFailures(7).length;
+    const got = () => R.zd.routeFailures(7).length - n0;
+    ev(52, stored, failover);
+    assert.equal(got(), 1, 'the folded failover is recorded');
+    ev(52, stored, failover);
+    ev(53, stored, failover);
+    assert.equal(got(), 1, 'the same event again, and the next report with the failover still parked, record nothing');
+    ev(53, null, null);
+    ev(54, stored, failover);
+    assert.equal(got(), 1, 'nor does the parked route after its statistics blink out');
+    // The split shape: seen in lwr, recorded there, then parked — one record.
+    const second = { ...failover, rssi: -82 };
+    ev(55, stored, failover);
+    ev(55, second, stored);
+    ev(56, second, stored);
+    ev(56, stored, second);
+    assert.equal(got(), 2, 'a failover seen in lwr and then parked is one failure');
+    // Two folded into one event, neither seen in lwr: both are recorded.
+    ev(58, { ...failover, rssi: -84 }, { ...failover, rssi: -83 });
+    assert.equal(got(), 4, 'a failover in lwr and an unseen one parked in nlwr are two');
+    ev(58, { ...failover, rssi: -84 }, { ...failover, rssi: -83 });
+    assert.equal(got(), 4, 'and that event again records nothing');
+    // The first event after the statistics cache is dropped is a replay: a
+    // failover parked in it is old.
+    (R.zd as unknown as { forgetSwappedDevice: (id: number, now: number) => void }).forgetSwappedDevice(7, Date.now());
+    const n1 = R.zd.routeFailures(7).length;
+    ev(60, stored, { ...failover, rssi: -86 });
+    assert.equal(R.zd.routeFailures(7).length - n1, 0, 'a replay\'s parked failover is not recorded');
+  } finally { R.stop(); }
+});
+
+test('a route-failure mark goes with the node\'s statistics cache: after a device swap, a home-id change, a re-discovered entry or an eviction, a failover at the old mark\'s TX count is recorded (v0.80.1)', async () => {
+  // The mark outlived the cache it described. The next event then had no
+  // previous one, so no counters could go backwards and clear it, and a
+  // failover at exactly the marked TX count was dropped as already recorded.
+  const stored = { repeaters: ['dev-9'], rssi: -70, repeater_rssi: [-68], route_failed_between: null, protocol_data_rate: 3 };
+  const failover = { repeaters: [], rssi: -80, repeater_rssi: [], route_failed_between: ['dev-9', DEV_ID], protocol_data_rate: 3 };
+  const node8 = { node_id: 8, status: 4, ready: true, is_routing: true, is_secure: false };
+  type Rig = Awaited<ReturnType<typeof rerouteZd>>;
+  const paths: Array<[string, Record<string, unknown>, (R: Rig) => Promise<void>]> = [
+    ['a device swap', {}, async (R) => { (R.zd as unknown as { forgetSwappedDevice: (id: number, now: number) => void }).forgetSwappedDevice(7, Date.now()); }],
+    ['a home-id change', {}, async (R) => {
+      homeOverride = HOME + 1;
+      await (R.zd as unknown as { refresh: () => Promise<void> }).refresh();
+      await waitFor(() => R.logged.some((l) => /network changed/.test(l)));
+    }],
+    // Only a discovered entry is re-discovered: none is seeded here.
+    ['a re-discovered entry', { entryId: undefined }, async (R) => {
+      failNetworkStatus = 'HA WS error: boom';
+      await waitFor(() => R.logged.some((l) => /re-discovering zwave_js entry/.test(l)), 4000);
+      failNetworkStatus = null;
+    }],
+    ['an eviction', { evictAfterMs: 1 }, async (R) => {
+      rosterNodes = [NODE7, node8];
+      await waitFor(() => R.zd.snapshot().some((n: NodeSnapshot) => n.nodeId === 8), 4000);
+      rosterNodes = [node8];
+      await waitFor(() => R.zd.events().some((e) => /node 7 .*left the network|left the network.*node 7/.test(e.text)), 4000);
+      rosterNodes = [NODE7, node8];
+      await waitFor(() => R.zd.snapshot().some((n: NodeSnapshot) => n.nodeId === 7), 4000);
+    }],
+  ];
+  for (const [label, extra, drop] of paths) {
+    const R = await rerouteZd('zwtui-rfail-stale-', extra);
+    try {
+      const ev = (tx: number, lwr: Record<string, unknown> | null, nlwr: Record<string, unknown> | null) =>
+        pushStats(R.ha, statsEvent({ commands_tx: tx, commands_rx: tx, lwr, nlwr }));
+      const n0 = R.zd.routeFailures(7).length;
+      ev(30, stored, null);
+      ev(31, failover, stored);
+      assert.equal(R.zd.routeFailures(7).length - n0, 1, `${label}: fixture guard, recorded at TX 31`);
+      await drop(R);
+      const n1 = R.zd.routeFailures(7).length;
+      ev(30, stored, null); // the first event after the cache was dropped: a replay
+      ev(31, failover, stored);
+      assert.equal(R.zd.routeFailures(7).length - n1, 1, `${label}: the failover at TX 31 is another TX report`);
+    } finally {
+      homeOverride = null;
+      failNetworkStatus = null;
+      rosterNodes = [NODE7];
+      R.stop();
+    }
+  }
+});
+
+test('an engine closure line gives its before-window\'s age from the readings that window was built on (v0.80.1)', async () => {
+  const ha = fakeHa();
+  const dir = mkdtempSync(join(tmpdir(), 'zwtui-beforeage-'));
+  const logged: string[] = [];
+  const zd = await bootedZwaveData(ha, {
+    refreshMs: 60_000, routePollMs: 60_000, evidenceSampleMs: 60_000,
+    evidencePath: join(dir, 'evidence.json'), baselinesPath: join(dir, 'baselines.json'),
+    outcomesPath: join(dir, 'outcomes.json'), driverWsUrl: null, log: (m: string) => { logged.push(m); },
+  });
+  try {
+    const real = zd.snapshot();
+    const shadow = zd as unknown as {
+      snapshot: () => NodeSnapshot[]; updateEpisodes: (s: unknown[], now: number) => void;
+      evidenceStore: { record: (id: number, stats: NodeSnapshot['stats'], status: NodeStatus, extras: { fresh: boolean }, at: number) => void };
+    };
+    const asListening = real.map((n) => (n.nodeId === 7 ? { ...n, isListening: true } : n));
+    shadow.snapshot = () => asListening;
+    const base = real.find((n) => n.nodeId === 7)!;
+    const t0 = 1_800_000_000_000;
+    // Four slow readings, the newest at t0.
+    for (let i = 0; i < 4; i++) {
+      shadow.evidenceStore.record(7, { ...base.stats, commandsTX: 100 + i, rtt: 400, rssi: -60 }, NodeStatus.Alive, { fresh: true }, t0 - 3 * 60_000 + i * 60_000);
+    }
+    const symptom = { kind: 'rtt-degraded', nodeId: 7, severity: 'watch', sinceMs: t0 - 4 * 60_000, basis: 'measured', evidence: [], narrative: 'n' };
+    shadow.updateEpisodes([symptom], t0);
+    shadow.updateEpisodes([], t0 + 60_000);
+    shadow.updateEpisodes([], t0 + 12 * 60_000);
+    const line = logged.find((l) => /episode 7:rtt-degraded/.test(l)) ?? '';
+    assert.match(line, / age=12m \| after /, `twelve minutes from the newest before reading to the close: ${line}`);
+  } finally {
+    zd.stop();
+    rmSync(dir, { recursive: true, force: true });
   }
 });

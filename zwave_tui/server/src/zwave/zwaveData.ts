@@ -75,6 +75,7 @@ import { sleeperWatch, latchWatch, type Declared, type SleeperWatch, type WatchL
 import { detectSymptoms, symptomaticNodes, armingNodes, heldSymptoms, nodeDownCarry, seedNodeDown, type DriverStart, windowTimeoutRate, rttFoldResidue, rttYardstick, type RttYardstick, WINDOW_MS as SYMPTOM_WINDOW_MS, DWELL_MS as SYMPTOM_DWELL_MS, WEAK_EVENT_LOOKBACK_MS, CHRONIC_DAYS_MS, type Symptom, type SymptomKind, type SymptomState, type Severity } from './symptoms';
 import { createOutcomeStore, windowMetrics, degradedSpan, confirmBurstDue, planEpisodeLifecycle, type OutcomeStore, type Efficacy, rttSeedBefore } from './outcomes';
 import { isPingCandidate, ANSWER_GRACE_MS, type AutoPingSnapshot } from './autoPing';
+import { createNodeDownHold } from './nodeDownHold';
 import type { ActionRefusal, ActionOrigin, ActionEffect } from './zwaveActions';
 import type { DriverWsState, LogGap, S2LaneFault } from './driverWsClient';
 import { KILLED_AFTER_MS, type OpenEpisodeView, type ActorArmView, type LiveSpanView } from './outcomes';
@@ -536,6 +537,9 @@ export interface ZwaveData {
   getEntryId(): string | null;
   /** Engine-detected symptoms (M3), ranked. */
   symptoms(): Symptom[];
+  /** The node ids whose node-down the degraded alarm holds, judged on the
+   *  engine tick that produced symptoms() (v0.80.1, nodeDownHold). */
+  nodeDownHeld(): number[];
   /** Engine enabled + graduated-baseline count (M3 Remedy empty state). */
   engineStatus(): EngineStatus;
   /** The mesh-identity decision waiting on the operator, or null (v0.64.0). */
@@ -941,6 +945,13 @@ class ZwaveDataImpl implements ZwaveData {
    *  (`txAt`), held open for the trailing statistics emit that carries its route,
    *  until the counters move again or `until` passes (v0.71.0). */
   private readonly ourTxReport = new Map<number, { at: number; txAt: number; lane: 'sweep' | 'verify'; frame: ProbeFrameLite; sinceMs: number; until: number }>();
+  /** nodeId → what the route-failure latch has taken (v0.80.1, see
+   *  onNodeStats): `tx`, the TX count (`commandsTX + commandsDroppedTX`) of the
+   *  TX report whose failure in `lwr` was last recorded, or seen on a first
+   *  event's replay; `route`, the newest failed-over route seen in `lwr` or
+   *  taken from `nlwr`, as its JSON. Dropped with the node's statistics cache,
+   *  and when the counters go backwards (a new driver). */
+  private readonly routeFailMark = new Map<number, { tx: number | null; route: string | null }>();
   /** Nodes whose route our own routed read changed since the last engine pass
    *  (v0.71.0) — consumed by the confound guard in updateEpisodes. */
   private readonly measurementReroutes = new Set<number>();
@@ -1138,6 +1149,10 @@ class ZwaveDataImpl implements ZwaveData {
   private readonly baselines: BaselineStore | null;
   private readonly symptomState: SymptomState = new Map();
   private lastSymptoms: Symptom[] = [];
+  /** The degraded alarm's node-down hold (v0.80.1), judged once per engine
+   *  tick, and what it held on the last one. */
+  private readonly nodeDownHold = createNodeDownHold();
+  private lastNodeDownHeld: number[] = [];
   /** Keys of symptoms already logged, so only NEW ones emit a log line. */
   /** What was last LOGGED about each live symptom (v0.45.0) — a Map, not a Set,
    *  because a Set cannot tell a `watch` that became `crit` from one that never
@@ -1867,6 +1882,7 @@ class ZwaveDataImpl implements ZwaveData {
       this.symptomState,
     );
     this.lastSymptoms = symptoms;
+    this.lastNodeDownHeld = this.nodeDownHold.judge(symptoms, this.autoPingState(), now);
     // v0.79.3: a raised node-down, a start death or a driver restart seen —
     // what a crash restart or a power cut must not lose — reaches disk within
     // a minute, not at the next 15-minute flush. A node-down still on its
@@ -2779,6 +2795,10 @@ class ZwaveDataImpl implements ZwaveData {
     return this.lastSymptoms;
   }
 
+  nodeDownHeld(): number[] {
+    return this.lastNodeDownHeld;
+  }
+
   /** M6 interference view — memoized on the ~10s sample cadence. The diurnal
    *  aggregation folds every node's coarse buckets (~26k), so it must NOT run
    *  per render frame (the screen redraws at 1 Hz). */
@@ -3123,6 +3143,7 @@ class ZwaveDataImpl implements ZwaveData {
         // frozen stats and re-subscribe once the new registry loads (below).
         this.statsSubscribed = false;
         this.statsByNode.clear();
+        this.routeFailMark.clear();
         this.batteryByNode.clear();
         this.firmwareByNode.clear();
         // v0.22 live-state + config caches are keyed by the OLD network's
@@ -3391,6 +3412,7 @@ class ZwaveDataImpl implements ZwaveData {
           // learning.
           this.forgetNodeBaselines(id);
           this.statsByNode.delete(id);
+          this.routeFailMark.delete(id);
           this.histByNode.delete(id);
           this.histLongByNode.delete(id);
           this.coarseAccum.delete(id);
@@ -3551,6 +3573,7 @@ class ZwaveDataImpl implements ZwaveData {
       if (this.lastHomeId != null && homeId !== this.lastHomeId) {
         this.log(`controller home_id ${this.lastHomeId} → ${homeId} (network changed) — resetting caches + registries`);
         this.statsByNode.clear();
+        this.routeFailMark.clear();
         this.batteryByNode.clear();
         this.histByNode.clear();
         this.histLongByNode.clear();
@@ -3991,6 +4014,7 @@ class ZwaveDataImpl implements ZwaveData {
     for (const k of [...this.loggedSymptomKeys.keys()]) if (k.startsWith(`${nodeId}:`)) this.loggedSymptomKeys.delete(k);
     this.forgetNodeBaselines(nodeId);
     this.statsByNode.delete(nodeId);
+    this.routeFailMark.delete(nodeId);
     this.prevSampleSig.delete(nodeId);
     this.histByNode.delete(nodeId);
     this.histLongByNode.delete(nodeId);
@@ -5265,15 +5289,61 @@ class ZwaveDataImpl implements ZwaveData {
       lastSeen: moved ? Date.now() : prev?.lastSeen ?? null,
     };
     this.statsByNode.set(nodeId, stats);
-    // routeFailedBetween is TRANSIENT (overwritten on the next OK transmission)
-    // — latch it into the evidence store the moment it appears/changes (DR).
-    const rf = stats.lwr?.routeFailedBetween ?? stats.nlwr?.routeFailedBetween ?? null;
-    const prevRf = prev?.lwr?.routeFailedBetween ?? prev?.nlwr?.routeFailedBetween ?? null;
-    // `prev` required: the first event per connection is a REPLAY of driver
-    // state — latching its (possibly old) pair would fabricate a fresh
-    // failure timestamp on every restart (review).
-    if (prev && rf && (!prevRf || rf[0] !== prevRf[0] || rf[1] !== prevRf[1])) {
-      this.evidenceStore?.recordRouteFailure(nodeId, rf);
+    // routeFailedBetween is TRANSIENT: the driver rewrites `lwr` from every TX
+    // report, so the pair rides only the events between a failed-over TX
+    // report and the next one — latch it into the evidence store as it
+    // arrives (DR).
+    //
+    // ONE RECORD PER TX REPORT (v0.80.1). This recorded a pair only when it
+    // differed from the previous event's `lwr ?? nlwr` pair, and the driver
+    // moves the failing route into `nlwr` when the node goes back to its
+    // stored route — so the next failover on the same hop matched the parked
+    // pair and was never recorded. On the reference mesh 6 failovers on this
+    // add-on's own reads were logged in 66 h and 1 was recorded, while the
+    // sensor's `lower_bound` said the count was complete. Now: the pair on
+    // THIS event's `lwr`, recorded when the route statistics were rewritten in
+    // this event and nothing has been recorded at this TX count yet. The
+    // throttle can send the counter first, with the old route, and the route
+    // 250 ms later with the counters unchanged (OUR READ, below), so the TX
+    // count is compared with the last recorded failure's, not the previous
+    // event's; the leading half of the next TX report still carries the old
+    // route, unchanged, and records nothing. A repeated event changes neither.
+    //
+    // …and a failover only `nlwr` carries: two TX reports inside one 250 ms
+    // throttle window, the failover and the return to the stored route, reach
+    // this add-on as one event whose `lwr` is the stored route and whose `nlwr`
+    // is the failover. Its pair is recorded when `nlwr` was rewritten in this
+    // event and is not the newest failover this add-on saw in `lwr` or took
+    // from `nlwr`; a failover parked after it was seen in `lwr` (the split
+    // shape above) is that route, so it records nothing more, and neither does
+    // the same parked route again after a blink. Still read as one: a failover
+    // whose readings are identical to the previous failover's, with no other
+    // failover between them (two in a row, or one the throttle folded into a
+    // return to the stored route).
+    //
+    // `prev` required: the first event after the node's statistics cache is
+    // empty (this add-on's first for the node, or the first after the cache
+    // was dropped) is a REPLAY of driver state — latching its (possibly old)
+    // pair would fabricate a fresh failure timestamp on every restart
+    // (review). The replay still marks what it carries, so a later event that
+    // carries the same report again records nothing either.
+    const rf = stats.lwr?.routeFailedBetween ?? null;
+    const parkedRf = stats.nlwr?.routeFailedBetween ?? null;
+    if (counterReset) this.routeFailMark.delete(nodeId);
+    if (rf || parkedRf) {
+      const mark = this.routeFailMark.get(nodeId) ?? { tx: null, route: null };
+      const parked = JSON.stringify(stats.nlwr);
+      if (parkedRf && !sameRouteStat(prev?.nlwr ?? null, stats.nlwr) && parked !== mark.route) {
+        if (prev) this.evidenceStore?.recordRouteFailure(nodeId, parkedRf);
+        mark.route = parked;
+      }
+      const rfTx = counters.tx + counters.dropTx;
+      if (rf && !sameRouteStat(prev?.lwr ?? null, stats.lwr) && mark.tx !== rfTx) {
+        if (prev) this.evidenceStore?.recordRouteFailure(nodeId, rf);
+        mark.tx = rfTx;
+      }
+      if (rf) mark.route = JSON.stringify(stats.lwr);
+      this.routeFailMark.set(nodeId, mark);
     }
 
     // Append to the rolling history (skip RSSI sentinels 125/126/127), and
@@ -5488,6 +5558,13 @@ export function mapRouteRaw(r: unknown, resolve: (dev: unknown) => number): Rout
 /** Coerce to a finite number or null. */
 function num(x: unknown): number | null {
   return typeof x === 'number' && Number.isFinite(x) ? x : null;
+}
+
+/** Two mapped routes are the same statistics (v0.80.1): every field, the
+ *  failed pair and the signal readings included. `mapRouteRaw` builds each in
+ *  one key order, so their JSON compares. */
+function sameRouteStat(a: RouteStat | null, b: RouteStat | null): boolean {
+  return JSON.stringify(a) === JSON.stringify(b);
 }
 
 /**

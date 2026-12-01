@@ -177,6 +177,10 @@ export interface ZwaveDataSource {
    *  silently omit it (v0.14: it did, and the whole Remedy screen read "engine
    *  disabled" even though the engine was running). */
   symptoms(): Symptom[];
+  /** The node ids whose node-down the degraded alarm holds, judged on the
+   *  engine tick that produced symptoms() (v0.80.1). REQUIRED, for the same
+   *  reason: omitted, the alarm would hold nothing. */
+  nodeDownHeld(): number[];
   /** Engine enabled + baseline-readiness (for the Remedy empty state). REQUIRED. */
   engineStatus(): EngineStatus;
   /** M5 learned action efficacy (null when the ledger is off / no estimate). REQUIRED. */
@@ -245,6 +249,7 @@ export function buildZwaveDataSource(zd: ZwaveDataSource): ZwaveDataSource {
     history: (n) => zd.history?.(n) ?? { rssi: [], rtt: [] },
     historyLong: (n) => zd.historyLong?.(n) ?? { rssi: [], rtt: [] },
     symptoms: () => zd.symptoms?.() ?? [],
+    nodeDownHeld: () => zd.nodeDownHeld?.() ?? [],
     engineStatus: () => zd.engineStatus?.() ?? { enabled: false, ready: 0, total: 0, timeoutReady: 0, rttReady: 0, rttCeiling: 0, rssiReady: 0, band: 0, bands: 0 },
     efficacyFor: (k, a) => zd.efficacyFor?.(k, a) ?? null,
     interference: () => zd.interference?.() ?? null,
@@ -439,6 +444,7 @@ export function createTuiDataProvider(opts: CreateTuiDataProviderOptions): {
     ready: () => cachedReady,
     lastError: () => cachedError,
     symptoms: () => zwaveData.symptoms?.() ?? [],
+    nodeDownHeld: () => zwaveData.nodeDownHeld?.() ?? [],
     engineStatus: () => zwaveData.engineStatus?.() ?? { enabled: false, ready: 0, total: 0, timeoutReady: 0, rttReady: 0, rttCeiling: 0, rssiReady: 0, band: 0, bands: 0 },
     efficacyFor: (kind, action) => zwaveData.efficacyFor?.(kind, action) ?? null,
     interference: () => zwaveData.interference(),

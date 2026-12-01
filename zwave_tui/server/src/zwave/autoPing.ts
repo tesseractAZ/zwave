@@ -466,6 +466,10 @@ export function unpendProbe(state: AutoPingState, nodeId: number, t: number): vo
  *  our measurement read inside the same window. */
 export const ANSWER_GRACE_MS = 90_000;
 
+/** The runner's tick when `tickMs` is not given, as production runs it
+ *  (v0.80.1: exported for the degraded alarm's node-down hold). */
+export const AUTO_PING_TICK_MS = 60_000;
+
 /** How long a node revived from a death on our own measurement probe gets no
  *  sweep or verification probe (v0.71.0). Longer than `dead-flap`'s 10-minute
  *  window, so a kill and its revival — two crossings — cannot be joined by a
@@ -1429,6 +1433,9 @@ export interface AutoPingNodeState {
   reads: number;
   /** An unanswered ladder ping is waiting on its one routed read (v0.70.0). */
   readOwed: boolean;
+  /** The episode's first ladder ping is out, awaiting judgment (v0.80.1). A
+   *  probe on any other lane — a manual ping, the routed read — is not it. */
+  firstPingOut: boolean;
   /** Times a routed read revived this node in the last 24 h (v0.70.0). */
   readRevivals24h: number;
   /** Deaths on our own sweep or verification probes in the last 24 h (v0.71.0). */
@@ -1458,7 +1465,7 @@ export function startAutoPing(o: AutoPingRunnerOptions): {
   const startedAt = now();
   // v0.79.1: one tick's probes go out spaced (PROBE_SPACING_MS).
   const spacingMs = Math.max(0, o.probeSpacingMs ?? PROBE_SPACING_MS);
-  const spreadMaxMs = Math.floor((o.tickMs ?? 60_000) * PROBE_SPREAD_OF_TICK);
+  const spreadMaxMs = Math.floor((o.tickMs ?? AUTO_PING_TICK_MS) * PROBE_SPREAD_OF_TICK);
   const later = o.setTimer ?? ((fn: () => void, ms: number): void => { setTimeout(fn, ms).unref?.(); });
   let stopped = false;
   const state = createAutoPingState();
@@ -2197,6 +2204,7 @@ export function startAutoPing(o: AutoPingRunnerOptions): {
         talkingWhileDead: state.talkingAnnounced.has(nodeId),
         reads: state.reads.get(nodeId) ?? 0,
         readOwed: state.readOwed.has(nodeId),
+        firstPingOut: attempts === 1 && (state.awaitingAnswer.get(nodeId) ?? []).some((p) => p.lane === 'dead'),
         readRevivals24h: lastTickMs == null ? 0 : readRevivalsWithin(state, nodeId, lastTickMs),
         probeKills24h: lastTickMs == null ? 0 : probeKillsWithin(state, nodeId, lastTickMs),
         probeHeldUntilMs: lastTickMs != null && inProbeHold(state, nodeId, lastTickMs)
@@ -2219,7 +2227,7 @@ export function startAutoPing(o: AutoPingRunnerOptions): {
     };
   };
 
-  const timer = setInterval(tick, o.tickMs ?? 60_000);
+  const timer = setInterval(tick, o.tickMs ?? AUTO_PING_TICK_MS);
   // Node keeps the process alive for a bare interval; this one must not.
   if (typeof timer.unref === 'function') timer.unref();
   // `tick` is exposed so a test can drive the runner deterministically instead

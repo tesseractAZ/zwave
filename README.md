@@ -56,7 +56,7 @@ health endpoint.
 | --- | --- |
 | Server | about 32,000 lines of TypeScript; 9 screens; SSH, browser and Home Assistant entity interfaces |
 | Detection | 14 per-node detectors, 2 cross-node correlations, controller serial-link health |
-| Verification | 2,018 tests; a mutation-testing harness of 2,194 hand-written mutants (19 labelled equivalent), run in full on each release |
+| Verification | 2,053 tests; a mutation-testing harness of 2,288 hand-written mutants (19 labelled equivalent), run in full on each release |
 | Integration | Home Assistant Core WebSocket (roster, statistics, gated actions) plus a read-only Z-Wave JS driver WebSocket (noise floor, capabilities, log stream) |
 
 ![The Overview screen: a live node table sorted worst-health-first, with per-node health scores, SNR margin, RTT, timeout rate, hop count, data rate and triage flags](docs/screenshots/overview.svg)
@@ -401,11 +401,11 @@ re-asserted every 30 seconds:
 
 | entity | state | notable attributes |
 | --- | --- | --- |
-| `binary_sensor.zwave_tui_degraded` | `on` / `off` | `reason`, `published_at` |
+| `binary_sensor.zwave_tui_degraded` | `on` / `off` | `reason`, `published_at`, `node_down_held` (the nodes whose `node-down` waits for auto-ping's first revive attempt, v0.80.1) |
 | `sensor.zwave_tui_engine` | `awaiting-identity-decision` / `disabled` / `no-auto-ping` / `running` / `suppressed:<why>` | `detectors_ready`, `detectors_unmeasured`, `detectors_total`, `rtt_ready`, `rtt_ceiling_only`, `paused_by`, `paused_since`, `auto_remediation`, `sleepers_watched`, `sleepers_total`, `refresh_trial` and its six counts (`refresh_trial_treated`, `…_treated_improved`, `…_treated_deaths`, `refresh_trial_held`, `…_held_improved`, `…_held_deaths`), and since v0.76.1 the driver log lane: `driver_log_level`, `s2_lane`, `silence_watchdog` |
 | `sensor.zwave_tui_summons` | count of nodes needing a person | `node_ids` |
 | `sensor.zwave_tui_symptoms` | live symptom count | `critical`, `warning`, `kinds` |
-| `sensor.zwave_tui_route_failures` | route failures in the last 7 days (`unknown` while the feed is blind or while the roster holds only the controller) | `links` (ranked), `node_ids`, `last_failure_at`, `lower_bound` |
+| `sensor.zwave_tui_route_failures` | route failures in the last 7 days (`unknown` while the feed is blind or while the roster holds only the controller) | `links` (ranked, at most 10), `link_count`, `node_ids`, `last_failure_at`, `lower_bound` |
 | `sensor.zwave_tui_recommendation` | `summons` / `action` / `physical` / `none` | `node_id`, `node_name`, `symptom`, `since`, `headline`, `recommendation`, `action`, `automatic` (always `false`), … |
 
 The engine sensor's states are listed in the order the code checks them:
@@ -430,15 +430,17 @@ Assistant does not restore states posted through its REST API) — and
 degraded mesh is not a broken add-on, and conflating them would make an
 existing uptime check flap on a single symptom.
 
-**`degraded` is deliberately not "any symptom exists."** A warning-level symptom
-on one node is the resting state of a real mesh, and an alert that is always on
-is not an alert. It fires on a summons (the remediation ladder has spent its
-budget and is asking for a person), a critical symptom, the engine being
-structurally unable to do its job, a dead-node storm with `auto_ping_enabled`
-and `write_actions_enabled` both on (at least a quarter of the listening nodes,
-and at least 4, Dead at once), a pause on automatic writes older than 24 hours
-while auto-ping is running for it to stop, or a latched refresh trial while
-`refresh_trial_enabled` is on.
+**`degraded` is deliberately not "any symptom exists."** A warning-level
+symptom on one node is the resting state of a real mesh, and an alert that is
+always on is not an alert. It fires on a summons (the remediation ladder has
+spent its budget and is asking for a person), a critical symptom (since v0.80.1
+a `node-down` only while the engine is not holding it: the alarm can leave one
+out while auto-ping's first revive attempt for the node is pending, and
+`node_down_held` lists it), the engine being structurally unable to do its job,
+a dead-node storm with `auto_ping_enabled` and `write_actions_enabled` both on
+(at least a quarter of the listening nodes, and at least 4, Dead at once), a
+pause on automatic writes older than 24 hours while auto-ping is running for it
+to stop, or a latched refresh trial while `refresh_trial_enabled` is on.
 
 **There is no built-in notifier, on purpose.** The add-on could call
 `notify.mobile_app_*` directly — it has the permission — but that hardcodes a

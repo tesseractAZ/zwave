@@ -49,6 +49,8 @@ const BASE_BACKOFF_MS = 1_000;
  *  connect→auth→drop cycle of a restarting Core. */
 const STABLE_AFTER_MS = 60_000;
 const MAX_BACKOFF_MS = 30_000;
+/** How long a socket may take to open and authenticate before it is terminated. */
+const AUTH_TIMEOUT_MS = 15_000;
 
 /** Minimal shape of an inbound HA WebSocket frame. */
 export interface HaMessage {
@@ -84,6 +86,10 @@ export interface HaWsClientOptions {
   token?: string | null;
   /** Line logger (defaults to a no-op). */
   log?: Logger;
+  /** How long a socket may take to open and authenticate before it is
+   *  terminated (v0.80.1: settable so a test need not wait). Defaults to
+   *  15 s. */
+  authTimeoutMs?: number;
 }
 
 export interface HaSubscription {
@@ -146,6 +152,32 @@ function errMsg(e: unknown): string {
 }
 
 /**
+ * Why the socket wait gave up (v0.80.1), for the error its caller logs. The
+ * error said `auth timeout` whatever the cause: on the reference install the
+ * upgrade was refused with HTTP 502 through each Home Assistant Core restart,
+ * and the log read `refresh failed: HA WS not ready (auth timeout)` — a
+ * pointer at the token — while Core was down. It names the cause now:
+ *  · a socket that is open has passed the upgrade and waits for `auth_ok`:
+ *    `auth timeout`, or `last error: auth_invalid: …` when a token rejection
+ *    is the last failure recorded (an older connect failure is stale);
+ *  · otherwise the socket's last failure: an upgrade refused with a 5xx status
+ *    (`Core unreachable: HTTP 502`, the refusal seen through each Core restart
+ *    on the reference install) or another status (`upgrade refused: HTTP
+ *    401`); the handshake timer fired on an open socket (`auth timeout`); any
+ *    other failure (`last error: …`, `upgrade handshake timeout` among them
+ *    when the timer fired before the upgrade was answered); or none (`not
+ *    connected`).
+ */
+export function notReadyCause(lastErr: string | null, socketOpen: boolean): string {
+  if (socketOpen) return lastErr?.startsWith('auth_invalid') ? `last error: ${lastErr}` : 'auth timeout';
+  const http = lastErr == null ? null : /^Unexpected server response: (\d{3})$/.exec(lastErr);
+  if (http != null) return http[1].startsWith('5') ? `Core unreachable: HTTP ${http[1]}` : `upgrade refused: HTTP ${http[1]}`;
+  if (lastErr === 'auth handshake timeout') return 'auth timeout';
+  if (lastErr != null) return `last error: ${lastErr}`;
+  return 'not connected';
+}
+
+/**
  * Resolve the bearer token: explicit → SUPERVISOR_TOKEN (set by HA) → an
  * optional dev token (non-production only).
  *
@@ -191,6 +223,7 @@ class HaWebSocketClient implements HaWsClient {
   private readonly url: string;
   private readonly token: string | null;
   private readonly log: Logger;
+  private readonly authTimeoutMs: number;
 
   private ws: WebSocket | null = null;
   private nextId = 1;
@@ -227,6 +260,7 @@ class HaWebSocketClient implements HaWsClient {
     this.url = resolveUrl(opts.url);
     this.token = resolveToken(opts.token);
     this.log = opts.log ?? (() => {});
+    this.authTimeoutMs = opts.authTimeoutMs ?? AUTH_TIMEOUT_MS;
   }
 
   start(): void {
@@ -403,14 +437,25 @@ class HaWebSocketClient implements HaWsClient {
     this.ws = ws;
     // If the socket opens but auth_ok never arrives (or it never opens at all),
     // don't wedge forever — force it closed so the normal reconnect kicks in.
+    //
+    // THE TIMEOUT IS THE CAUSE (v0.80.1). terminate() on a socket still
+    // CONNECTING aborts the upgrade, and ws emits that abort as an 'error'
+    // ("WebSocket was closed before the connection was established") on a
+    // later tick, which overwrote the timeout as this socket's last failure.
+    // The handler below leaves it alone once the timer has fired. An upgrade
+    // that never answered is named apart from an auth that never finished:
+    // it is the HTTP side (Core, or the Supervisor's proxy to it) that did
+    // not answer, and calling it auth would point at the token.
+    let timedOut = false;
     this.clearAuthTimer();
     this.authTimer = setTimeout(() => {
       if (!this.authenticated && this.ws === ws) {
-        this.lastErr = 'auth handshake timeout';
-        this.log('auth handshake timeout — terminating socket');
+        timedOut = true;
+        this.lastErr = ws.readyState === WebSocket.CONNECTING ? 'upgrade handshake timeout' : 'auth handshake timeout';
+        this.log(`${this.lastErr} — terminating socket`);
         try { ws.terminate(); } catch { /* ignore */ }
       }
-    }, 15_000);
+    }, this.authTimeoutMs);
     ws.on('open', () => {
       this.log(`connected to ${this.url}; awaiting auth`);
     });
@@ -419,8 +464,8 @@ class HaWebSocketClient implements HaWsClient {
       this.pongReceived = true;
     });
     ws.on('error', (err: Error) => {
-      this.lastErr = errMsg(err);
-      this.log(`ws error: ${this.lastErr}`);
+      if (!timedOut) this.lastErr = errMsg(err);
+      this.log(`ws error: ${errMsg(err)}`);
       // A 'close' event follows; reconnect is scheduled there to avoid double-scheduling.
     });
     ws.on('close', (code: number) => this.handleClose(code));
@@ -638,7 +683,7 @@ class HaWebSocketClient implements HaWsClient {
       };
       timer = setTimeout(() => {
         this.readyWaiters.delete(entry);
-        reject(new Error('HA WS not ready (auth timeout)'));
+        reject(new Error(`HA WS not ready (${notReadyCause(this.lastErr, this.ws?.readyState === WebSocket.OPEN)})`));
       }, timeoutMs);
       this.readyWaiters.add(entry);
     });

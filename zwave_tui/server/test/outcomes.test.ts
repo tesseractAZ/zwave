@@ -1895,3 +1895,35 @@ test('every kind a refusal can indict has no recovery metric, so the stamp a ref
     assert.equal(metricOf(k), 'none', `${k} is refusal-indictable and scored: a refusal would move its credited closure`);
   }
 });
+
+/* ── v0.80.1: the closure line says how old its before-window was ───────── */
+
+test('the closure line gives the before-window\'s age at the close, so a verdict across a day reads as one (v0.80.1)', () => {
+  // On the reference mesh the only `worse` closure in 66 h (580.3 against
+  // 372.8 ms) compared a before-window from the opening burst with readings
+  // 19.5 h later, and nothing on the line said so.
+  const logged: string[] = [];
+  const o = createOutcomeStore({ releaseRate: 0.075, minEffect: 0.05, minEpisodes: 4, decay: 0, log: (m: string) => logged.push(m) });
+  const t0 = 1_800_000_000_000;
+  o.open(57, 'rtt-degraded', t0, { ...WT(372.8), endMs: t0 - 60_000 });
+  o.resolve(57, 'rtt-degraded', t0 - 60_000 + (19 * 60 + 31) * 60_000, { ...WT(580.3), endMs: t0 + 70_000_000 });
+  const line = logged.find((l) => /episode 57:rtt-degraded/.test(l));
+  assert.ok(line, 'the closure is logged');
+  assert.match(line!, /\[before fresh=6 rtt=6\/372\.8ms .* tmo=[^ ]+ age=1171m \| after fresh=6 rtt=6\/580\.3ms [^\]]*tmo=[^ \]]+\]/,
+    `the before-window's age closes its half, and the after-window has none: ${line}`);
+  // A window that carries no time (a caller without sample times) prints none.
+  o.open(58, 'rtt-degraded', t0, WT(372.8));
+  o.resolve(58, 'rtt-degraded', t0 + 60_000, WT(372.8));
+  assert.doesNotMatch(logged.find((l) => /episode 58:rtt-degraded/.test(l))!, /age=/);
+});
+
+test('windowMetrics carries its newest FRESH sample\'s time, the newest sample\'s when none is fresh, and none without times (v0.80.1)', () => {
+  assert.equal(windowMetrics([smp(1_000), smp(3_000), smp(2_000)]).endMs, 3_000, 'the newest, not the last listed');
+  // A sample is recorded on every sampling tick, counters moved or not: a
+  // before-window taken at the open ends on the open tick's re-sample, which
+  // is no reading. Its age is from the newest reading.
+  const stale = (t: number) => ({ ...smp(t), fresh: false }) as EvidenceSample;
+  assert.equal(windowMetrics([smp(1_000), smp(2_000), stale(9_000)]).endMs, 2_000, 'a newer non-fresh sample is not a reading');
+  assert.equal(windowMetrics([stale(4_000), stale(6_000), stale(5_000)]).endMs, 6_000, 'none fresh: the newest sample');
+  assert.equal('endMs' in windowMetrics([{ dTx: 1 } as unknown as EvidenceSample]), false);
+});
