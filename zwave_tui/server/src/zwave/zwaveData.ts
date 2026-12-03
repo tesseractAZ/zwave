@@ -1911,8 +1911,9 @@ class ZwaveDataImpl implements ZwaveData {
     this.flapsThisTick.clear();
     this.measurementReroutes.clear();
     // Fold the freshest sample per node into the baselines, quarantining nodes
-    // that are SYMPTOMATIC OR ARMING (any active dwell) — folding the pre-dwell
-    // breach would ratchet the baseline toward the pathology (v0.14 review).
+    // that are SYMPTOMATIC OR ARMING (any live dwell, see armingNodes) —
+    // folding the pre-dwell breach would ratchet the baseline toward the
+    // pathology (v0.14 review).
     // RETAINED, not just used (v0.48.0). The tick computed these two sets every
     // pass and discarded them, so DETAIL rendered "still learning · 3d so far"
     // for a node whose learning is FROZEN — the baseline is deliberately not
@@ -1922,7 +1923,7 @@ class ZwaveDataImpl implements ZwaveData {
     // Kept APART so the screen can say WHICH hold applies; the union below is
     // built exactly as before, so folding is bit-identical.
     const qSym = symptomaticNodes(symptoms);
-    const qArm = new Set(armingNodes(this.symptomState));
+    const qArm = new Set(armingNodes(this.symptomState, now));
     // An RTT average over the line is held out whether or not its breach has
     // started (v0.78.0). Until then the average alone armed the dwell, which is
     // what kept it out; one slow round trip no longer arms it, and the tail it

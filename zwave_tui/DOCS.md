@@ -2676,6 +2676,8 @@ AND cHits >= CHRONIC_MIN_HITS (400)                   // actually observed bad 4
 
 Because its dwell is advanced only inside the `if (w)` (evaluable-window) block, `hits` accrue only when the rate could actually be measured — so a node quiet for two days then briefly bad is **not** called "chronic since setup".
 
+**An unmeasured window ages a return-path dwell out (v0.80.2).** On a window under `MIN_WINDOW_TX` neither detector calls `dwell()`, so neither can advance or clear its entry. Until v0.80.2 nothing else did either: an entry armed before the node's traffic fell kept the node in `armingNodes` (§7.4), its baselines held out and DETAIL reading `arming`, until its next measured window, with nothing published. The `else` branch of that block now drops a `return-path-degraded` entry once no tick has judged it breaching for longer than the dwell (`now - lastSeen > DWELL_MS`). A dip under the floor shorter than that keeps the entry, so a node hovering about 20 sends still matures; an entry carried across a longer gap can no longer mature on the first measured breach after it, dated from before the gap, the case for which `s2-desync` drops an armed entry on a dark lane. The `chronic-return-path` entry is kept, `since` and `hits` unchanged, because its verdict is built from measured bursts across days; `armingNodes` leaves it out of the quarantine on the same `lastSeen` test. The cost: the node's samples in the gap are folded into its baselines, including the few timeouts a sweep sees on a return path that is still bad.
+
 **`rate-fallback` — same-route regression below 100k (watch/warn, measured).**
 Fires only on a `!node.isLongRange` node whose rate run (`evidenceStore.rateRun`, §5.7) is on the node's **current** `routeKey`, has seen that route carry an acknowledged transmission at ≥ 100 kbps, and has counted at least `RATE_FALLBACK_MIN_TX` (2) separate below-100k readings since that route's newest 100k reading (v0.64.6):
 
@@ -2931,7 +2933,7 @@ if (meshEventId) for (const s of out)
 **Quarantine (feedback to baselines).** Two exported helpers and one detector callback define which nodes must not be learned from:
 
 - `symptomaticNodes(symptoms)` — node ids with a *surfaced* symptom.
-- `armingNodes(state)` — node ids with *any* active dwell entry, matured or not.
+- `armingNodes(state, now)` — node ids with *any* dwell entry, arming, matured or held, except a `chronic-return-path` entry no tick has judged breaching for longer than `DWELL_MS` (v0.80.2): it is kept across unmeasured windows for its verdict (§7.2.4), not because the node is breaching now.
 - `rttOverLine(id)` (v0.78.0) — told for every node whose RTT average is over the `rtt-degraded` line, whether or not its dwell has started. Until v0.78.0 that average alone armed the dwell, so `armingNodes` held it; one slow round trip no longer arms, and `baselineHold` names this hold `rtt-over-line` where no dwell is running.
 
 `armingNodes` is the load-bearing set (v0.14 review): the DESIGN invariant is that windows *inside* a symptom's dwell are excluded from the baseline, and the 5-minute **arming window** (breach before emission) is exactly "inside the dwell". Folding those bad samples would ratchet the baseline toward the pathology and desensitize the very detector meant to catch it. The caller passes the union of these sets as the `quarantined` flag into `baselines.observe()` — closing the M3 loop. The union is the one v0.77.3 folded with.

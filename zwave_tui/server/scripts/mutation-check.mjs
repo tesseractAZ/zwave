@@ -10528,6 +10528,38 @@ const MUTANTS = [
     find: "            if (s.fresh && (s.dTx ?? 0) > 0) pendingRoute.set(nodeId, s.routeKey);",
     repl: "            if (s.fresh && (s.dTx ?? 1) > 0) pendingRoute.set(nodeId, s.routeKey);",
     what: "a sample whose transmissions are unknown (dTx null) does not record a pending route (v0.80.1 round 3)" },
+  /* ── return-path dwell through an undecidable window ───────────────── */
+  { id: 'rp-undecidable-drops-stale-degraded', file: 'src/zwave/symptoms.ts', tests: ['symptoms', 'zwaveDataChurn'],
+    // The defect itself: nothing touched the entry below 20 sends in 10 min.
+    // `false` here would not compile (an always-falsy condition).
+    find: '        if (r && now - r.lastSeen > DWELL_MS) state.delete(rk);',
+    repl: '        if (r && now - r.lastSeen > Infinity) state.delete(rk);',
+    what: 'a return-path-degraded dwell unjudged for longer than the dwell is dropped: it neither holds the node out of learning nor matures across the gap' },
+  { id: 'rp-undecidable-grace', file: 'src/zwave/symptoms.ts', tests: ['symptoms'],
+    // The tempting simplification: drop it at the first thin tick.
+    find: '        if (r && now - r.lastSeen > DWELL_MS) state.delete(rk);',
+    repl: '        if (r) state.delete(rk);',
+    what: 'a window under the floor for less than the dwell keeps the return-path-degraded dwell it armed' },
+  { id: 'rp-undecidable-keeps-chronic', file: 'src/zwave/symptoms.ts', tests: ['symptoms'],
+    // Expiring the chronic entry the same way: two days of near-continuous
+    // traffic before it can mature, so a sweep-only node never would.
+    find: '        if (r && now - r.lastSeen > DWELL_MS) state.delete(rk);',
+    repl: "        for (const kk of [rk, key(id, 'chronic-return-path')]) { const x = state.get(kk); if (x && now - x.lastSeen > DWELL_MS) state.delete(kk); }",
+    what: 'the chronic-return-path verdict survives an undecidable gap (v0.14 review: built from separate evaluable bursts)' },
+  { id: 'rp-arming-skips-stale-chronic', file: 'src/zwave/symptoms.ts', tests: ['symptoms', 'zwaveDataChurn'],
+    find: '    if (k.endsWith(CHRONIC_RP_SUFFIX) && now - e.lastSeen > DWELL_MS) continue;',
+    repl: '    if (k.endsWith(CHRONIC_RP_SUFFIX) && now - e.lastSeen > Infinity) continue;',
+    what: 'a chronic-return-path entry kept across an undecidable gap does not hold the node out of learning' },
+  { id: 'rp-arming-exclusion-scoped', file: 'src/zwave/symptoms.ts', tests: ['symptoms'],
+    // A held rtt-degraded or s2-desync entry is stale by design and must
+    // keep its hold.
+    find: '    if (k.endsWith(CHRONIC_RP_SUFFIX) && now - e.lastSeen > DWELL_MS) continue;',
+    repl: "    if ((k.endsWith(CHRONIC_RP_SUFFIX) || k.includes(':')) && now - e.lastSeen > DWELL_MS) continue;",
+    what: 'only a stale chronic-return-path entry leaves the quarantine; held and armed entries of other kinds stay' },
+  { id: 'rp-arming-exclusion-grace', file: 'src/zwave/symptoms.ts', tests: ['symptoms'],
+    find: '    if (k.endsWith(CHRONIC_RP_SUFFIX) && now - e.lastSeen > DWELL_MS) continue;',
+    repl: '    if (k.endsWith(CHRONIC_RP_SUFFIX) && now - e.lastSeen > 0) continue;',
+    what: 'a chronic-return-path entry judged breaching within the dwell still quarantines its node' },
 ];
 
 const only = process.argv.find((a) => a.startsWith('--only='))?.slice('--only='.length);

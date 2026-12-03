@@ -1,7 +1,7 @@
 import type { SleeperWatch } from '../src/zwave/missedReport';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { detectSymptoms, heldSymptoms, windowTimeoutRate, rttRestartResidue, rttFoldResidue, rttYardstick, RTT_SEED_MAX_MS, RTT_CEILING_MS, RTT_HOLD_MARGIN_MS, NODE_DOWN_START_DWELL_MS, NODE_DOWN_START_WINDOW_MS, type DetectInput, type Symptom, type SymptomState } from '../src/zwave/symptoms';
+import { detectSymptoms, heldSymptoms, windowTimeoutRate, rttRestartResidue, rttFoldResidue, rttYardstick, RTT_SEED_MAX_MS, RTT_CEILING_MS, RTT_HOLD_MARGIN_MS, DWELL_MS, NODE_DOWN_START_DWELL_MS, NODE_DOWN_START_WINDOW_MS, type DetectInput, type Symptom, type SymptomState } from '../src/zwave/symptoms';
 import { planEpisodeLifecycle } from '../src/zwave/outcomes';
 import { diffSymptomLog } from '../src/zwave/zwaveData';
 import type { RateNormal, ContNormal, BaselineStore } from '../src/zwave/baselines';
@@ -247,7 +247,7 @@ test('armingNodes returns nodes with ANY active dwell (arming OR fired) — the 
   const inp = (now: number) => input({ nodes, recent: new Map([[6, window(now, 12, { dTx: 100, dTimeout: 40 })]]), now });
   // After ONE tick, #6 is ARMING (breach recorded, not yet emitted).
   detectSymptoms(inp(T), state);
-  assert.ok(armingNodes(state).has(6), 'an arming (pre-dwell) node is in the quarantine set');
+  assert.ok(armingNodes(state, T).has(6), 'an arming (pre-dwell) node is in the quarantine set');
   assert.equal(detectSymptoms(inp(T), state).filter((s) => s.kind === 'return-path-degraded').length, 0, 'not yet surfaced');
 });
 
@@ -587,6 +587,105 @@ test('return-path-degraded: a rate whose bad half went quiet de-asserts (recency
   assert.equal(fired.filter((s) => s.kind === 'return-path-degraded').length, 0, 'cold timeout burst must not mature');
 });
 
+test('return-path-degraded armed before an undecidable gap does not mature on the first breach after it', () => {
+  // Armed, then fewer than 20 sends in 10 minutes for an hour: dwell() is
+  // never called, so the entry keeps its pre-gap `since`. The first evaluable
+  // breach after the gap then matured at once, dated an hour back: a dwell
+  // nobody watched (the shape s2-desync drops on a dark lane's resume).
+  const nodes = [node(1), node(6)];
+  const timeline: EvidenceSample[] = [];
+  // 15 good sends, then 9 minutes on 6 sends with 4 timeouts: 21 sends, 19 %.
+  const burst = (at: number) => {
+    timeline.push(ev({ t: at, dTx: 15, dTimeout: 0 }));
+    timeline.push(ev({ t: at + 9 * MIN, dTx: 6, dTimeout: 4 }));
+  };
+  const inp = (now: number) => input({ nodes, recent: new Map([[6, timeline.filter((s) => s.t <= now)]]), now });
+  const state: SymptomState = new Map();
+  const rpd = (out: Symptom[]) => out.filter((s) => s.kind === 'return-path-degraded' && s.nodeId === 6);
+
+  burst(T);
+  assert.equal(rpd(detectSymptoms(inp(T + 9 * MIN), state)).length, 0);
+  assert.ok(state.has('6:return-path-degraded'), 'precondition: armed');
+  // The 15-send sample leaves the window at T + 11: undecidable for an hour,
+  // the sweep's one answered ping every 10 minutes.
+  for (let m = 10; m <= 70; m++) {
+    if (m % 10 === 0) timeline.push(ev({ t: T + m * MIN, dTx: 1, dTimeout: 0 }));
+    assert.equal(rpd(detectSymptoms(inp(T + m * MIN), state)).length, 0);
+  }
+  // The same burst again: one evaluable breaching window.
+  const resume = T + 71 * MIN;
+  burst(resume - 9 * MIN);
+  const first = rpd(detectSymptoms(inp(resume), state));
+  assert.deepEqual(first.map((s) => s.sinceMs), [],
+    `matured on the first evaluable tick after an hour unseen, dated ${first.length ? (resume - first[0].sinceMs) / MIN : 0} min back`);
+});
+
+test('return-path-degraded keeps its dwell through a window under the floor for less than the dwell', () => {
+  // A node whose traffic hovers about the 20-send floor: thin for three
+  // minutes mid-dwell, then breaching again. The dwell it armed holds.
+  const nodes = [node(1), node(6)];
+  const timeline: EvidenceSample[] = [
+    ev({ t: T, dTx: 15, dTimeout: 0 }),
+    ev({ t: T + 9 * MIN, dTx: 6, dTimeout: 4 }),
+  ];
+  const inp = (now: number) => input({ nodes, recent: new Map([[6, timeline.filter((s) => s.t <= now)]]), now });
+  const state: SymptomState = new Map();
+  const rpd = (out: Symptom[]) => out.filter((s) => s.kind === 'return-path-degraded' && s.nodeId === 6);
+  // Evaluable at T+9 and T+10 (21 sends); 6 sends from T+11.
+  for (let m = 9; m <= 13; m++) assert.equal(rpd(detectSymptoms(inp(T + m * MIN), state)).length, 0);
+  assert.equal(state.get('6:return-path-degraded')?.since, T + 9 * MIN, 'precondition: armed at T+9, kept through T+11..T+13');
+  timeline.push(ev({ t: T + 14 * MIN, dTx: 16, dTimeout: 4 }));
+  const fired = rpd(detectSymptoms(inp(T + 14 * MIN), state));
+  assert.deepEqual(fired.map((s) => s.sinceMs), [T + 9 * MIN], 'matures on its own dwell, dated from when it armed');
+});
+
+test('chronic-return-path keeps its verdict across an undecidable gap without holding the node out of learning through it', () => {
+  // The chronic dwell is built from evaluable bursts days apart (v0.14
+  // review), so a gap between them is part of it. The node is quarantined
+  // only while a tick has judged the entry breaching within the dwell.
+  const nodes = [node(1), node(6)];
+  const timeline: EvidenceSample[] = [];
+  const burst = (at: number) => {
+    timeline.push(ev({ t: at, dTx: 15, dTimeout: 0 }));
+    timeline.push(ev({ t: at + 9 * MIN, dTx: 6, dTimeout: 4 }));
+  };
+  const inp = (now: number) => input({ nodes, recent: new Map([[6, timeline.filter((s) => s.t <= now)]]), now });
+  const state: SymptomState = new Map();
+  const chronic = () => ({ ...state.get('6:chronic-return-path') });
+  burst(T);
+  burst(T + 62 * MIN);
+  detectSymptoms(inp(T + 9 * MIN), state);
+  detectSymptoms(inp(T + 10 * MIN), state);
+  const armed = { since: T + 9 * MIN, lastSeen: T + 10 * MIN, hits: 2 };
+  assert.deepEqual(chronic(), armed, 'precondition: 19 % over 21 sends, judged twice');
+  for (let m = 11; m <= 15; m++) {
+    detectSymptoms(inp(T + m * MIN), state);
+    assert.ok(armingNodes(state, T + m * MIN).has(6), `T+${m}: judged breaching within the dwell, still arming`);
+  }
+  for (let m = 16; m <= 70; m++) {
+    detectSymptoms(inp(T + m * MIN), state);
+    assert.deepEqual([...state.keys()].filter((k) => k.startsWith('6:')), ['6:chronic-return-path'], `T+${m}`);
+    assert.equal(armingNodes(state, T + m * MIN).has(6), false, `T+${m}: unjudged for longer than the dwell, not arming`);
+  }
+  assert.deepEqual(chronic(), armed, 'the chronic entry is kept as it stood');
+  detectSymptoms(inp(T + 71 * MIN), state);
+  assert.deepEqual(chronic(), { since: T + 9 * MIN, lastSeen: T + 71 * MIN, hits: 3 }, 'the next evaluable burst extends the same chronic dwell');
+  assert.ok(armingNodes(state, T + 71 * MIN).has(6), 'and arms the node again');
+});
+
+test('armingNodes leaves out only a chronic-return-path entry unjudged for longer than the dwell', () => {
+  const stale = { since: T - 60 * MIN, lastSeen: T - DWELL_MS - 1, hits: 5 };
+  const state: SymptomState = new Map([
+    ['6:chronic-return-path', { ...stale }],
+    ['7:chronic-return-path', { ...stale, lastSeen: T - DWELL_MS }],
+    ['8:rtt-degraded', { ...stale, held: true as const }],
+    ['9:s2-desync', { ...stale, held: true as const }],
+    ['10:node-down', { ...stale }],
+    ['11:return-path-degraded', { ...stale }],
+  ]);
+  assert.deepEqual([...armingNodes(state, T)].sort((a, b) => a - b), [7, 8, 9, 10, 11]);
+});
+
 test('rtt-degraded: one old in-window outlier does not arm; a RECENT outlier does where no confirmation can reach the node', () => {
   const nodes = [node(1), node(6)];
   // Newest FRESH rtt reading is a 300ms outlier — but it is 7 minutes old.
@@ -754,7 +853,7 @@ test('rtt-degraded: a seed-sized reading right after a driver restart neither fi
   const early = rttRun(3, 600);
   assert.equal(early.fired, undefined, 'the restart seed alone explains it');
   assert.equal(early.state.has('6:rtt-degraded'), false, 'no dwell is kept');
-  assert.equal(armingNodes(early.state).has(6), false, 'so the node is not arming, and its baselines are not frozen');
+  assert.equal(armingNodes(early.state, T + 6 * MIN).has(6), false, 'so the node is not arming, and its baselines are not frozen');
   assert.ok(rttFires(500, 600), 'a settled average that high is the link');
 });
 

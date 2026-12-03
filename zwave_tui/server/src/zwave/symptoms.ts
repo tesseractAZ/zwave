@@ -954,6 +954,25 @@ export function detectSymptoms(input: DetectInput, state: SymptomState): Symptom
             narrative: `${node.name} has been chronically slow to respond for days — bad since it was set up, not a recent change. Consider repeater coverage or relocating the device.`,
           });
         }
+      } else {
+        // UNDECIDABLE: under MIN_WINDOW_TX sends in WINDOW_MS neither detector
+        // can judge the node, and dwell() is not called. Without this branch
+        // an entry armed before the window went quiet was neither advanced nor
+        // cleared: it held the node in zwaveData's quarantine (qArm, every
+        // baseline frozen) until its next busy window, and a
+        // return-path-degraded entry carried over the gap matured on the first
+        // evaluable breach after it, dated from before the gap — a dwell
+        // nobody watched, the case s2-desync drops an armed entry for.
+        // The relative entry goes once no tick has judged it breaching for
+        // longer than the dwell itself. Not at the first thin tick: a node
+        // whose traffic hovers about the floor would never mature.
+        // The chronic entry stays: its verdict is built from separate
+        // evaluable bursts days apart (v0.14 review), so a gap is part of its
+        // dwell. armingNodes() leaves it out of the quarantine once it is that
+        // stale.
+        const rk = key(id, 'return-path-degraded');
+        const r = state.get(rk);
+        if (r && now - r.lastSeen > DWELL_MS) state.delete(rk);
       }
     }
 
@@ -1459,9 +1478,19 @@ export function seedNodeDown(state: SymptomState, carried: readonly NodeDownCarr
 }
 const NODE_DOWN_SUFFIX = ':node-down';
 
-export function armingNodes(state: SymptomState): Set<number> {
+const CHRONIC_RP_SUFFIX = ':chronic-return-path';
+
+/**
+ * Nodes with a dwell entry: the arming half of zwaveData's quarantine, whose
+ * baselines are not folded. Every entry counts, armed, matured or held, but a
+ * chronic-return-path entry no tick has judged breaching for longer than the
+ * dwell: detectSymptoms keeps it across windows too thin to judge, so its
+ * days-long verdict survives them, and it says nothing about the node now.
+ */
+export function armingNodes(state: SymptomState, now: number): Set<number> {
   const s = new Set<number>();
-  for (const k of state.keys()) {
+  for (const [k, e] of state) {
+    if (k.endsWith(CHRONIC_RP_SUFFIX) && now - e.lastSeen > DWELL_MS) continue;
     const idPart = k.slice(0, k.indexOf(':'));
     const id = Number(idPart);
     if (Number.isInteger(id) && id > 0) s.add(id);
