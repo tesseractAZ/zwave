@@ -1,5 +1,52 @@
 # Changelog
 
+## 0.80.2
+
+A node whose traffic falls under the 20 sends in 10 minutes a timeout rate
+needs no longer stays held out of learning on a return-path dwell that no tick
+can judge. A `return-path-degraded` dwell no tick has judged breaching for
+longer than the 5-minute dwell is dropped, so it no longer matures on the first
+measured breach after a gap, dated from before it. A `chronic-return-path`
+dwell keeps its verdict across the gap, and holds the node out of learning only
+while a tick has judged it breaching within the dwell. Nothing stored on disk
+changes.
+
+### Fixed — a return-path dwell on a window too thin to judge held the node out of learning with no symptom shown (0.14.0)
+
+- Both return-path detectors advance or clear their dwell only on a window of
+  at least 20 sends in 10 minutes; under that the rate is unmeasured, and the
+  dwell was neither advanced nor cleared. `armingNodes()` counts every node
+  with a dwell entry, and the engine holds those nodes out of every baseline
+  (timeout rate, RSSI and RTT) while DETAIL reads `arming`. So a node whose
+  last measured window breached, and whose traffic then fell to the liveness
+  sweep, stayed held until its next window of 20 sends, with no symptom
+  published. Any breaching window followed by quiet left a
+  `chronic-return-path` dwell this way, since that detector has no recency
+  conjunct; a `return-path-degraded` dwell was left when its burst's last 5
+  minutes held under 20 sends.
+- On a window under 20 sends a `return-path-degraded` dwell is now dropped
+  once no tick has judged it breaching for longer than `DWELL_MS` (5 minutes).
+  A node whose traffic dips under the floor for less than that keeps its
+  dwell, so one hovering about the floor still matures, and a dwell carried
+  across a longer gap no longer matures on the first measured breach after it,
+  dated from before the gap.
+- A `chronic-return-path` dwell is kept across such a window, its `since` and
+  `hits` unchanged: its two-day verdict is built from measured bursts that can
+  be hours apart. `armingNodes(state, now)` leaves it out of the quarantine
+  once no tick has judged it breaching for longer than `DWELL_MS`. Held
+  `rtt-degraded` and `s2-desync` entries, and every other kind, keep their
+  hold as before.
+- The cost: while the window is too thin to judge, the node's samples are
+  folded into its baselines, so a return path that is still bad moves the
+  timeout normal toward the fault by the few timeouts the sweep sees.
+
+### Tests
+
+- 2,058 tests, 5 new: 4 in `symptoms.test.ts` and one in
+  `zwaveDataChurn.test.ts`; 2 tests in `symptoms.test.ts` pass the new `now`
+  argument to `armingNodes`. 2,294 mutation-harness entries (19 labelled
+  equivalent): 6 new.
+
 ## 0.80.1
 
 A node that re-routes while the engine holds its baseline out is judged against
@@ -320,165 +367,6 @@ ping was answered. The stored files keep their format.
   `remedy-ceiling-note-partial`, `remedy-ceiling-note-learning`,
   `remedy-learning-names-learned-detectors`, `remedy-may-go-unflagged` and
   `remedy-gave-up-whole-forms`.
-
-## 0.79.9
-
-Screens no longer state what the engine never measured. With no auto-ping
-runner no verification probe is booked, and REMEDY says none is sent instead
-of calling a score pending; with one, REMEDY no longer says the engine only
-recommends. A node-down card whose ladder gave up says so, and neither it nor
-the summons says the node was not tested after a ping went unanswered; the
-quiet-node card and narrative state only what the detector checked, and the
-all-clear claims only that no symptom is firing. A driver refusal after a ping
-still indicts the detector, and ENGINE shows ghost-suspect's refusals.
-Interference names the driver link's state instead of saying to set
-`driver_ws_url`, Controller names it beside `not reported by HA`, and the Log
-names its in-memory ring wherever the ring does not reach back to the range
-start. The stored files keep their format.
-
-### Fixed — verification probes counted as owed, and the score called pending, with no auto-ping runner (0.47.0)
-
-- Only the auto-ping runner drains the verification queue, and it is started
-  only with auto-ping and write actions both on, both off by default. Every
-  episode on a listening node still booked a five-probe burst, so REMEDY's
-  card read `N verification probes still owed — the score is pending, not
-  absent` and DETAIL `N verification probes owed — episode evidence is not yet
-  confirmed for this node` (0.62.0) for probes nothing would send. No probe is
-  booked with no runner now, and a card of a kind with a recovery metric reads
-  `○ auto-ping is off — no verification probes are sent; any score must come
-  from the node’s other traffic`, in whole shorter forms at 60 and 40 columns:
-  each kind's evidence floor counts readings of its own signal from any
-  traffic, not only probe replies, so an episode of a kind with a recovery
-  metric can still be scored. A card of a kind whose metric is `none`
-  (`ghost-suspect`, `chatty-device`, `edge-cluster`) gets no such line.
-
-### Fixed — REMEDY said the engine only recommends while auto-ping could write on its own (0.30.0)
-
-- The summary line ended `the engine only recommends; you run the actions`
-  and the all-clear `advisory-first, nothing is acted on` whatever the add-on
-  ran, while auto-ping's ladder, sweep and verification probes and the
-  refresh trial write with no keypress. With an auto-ping runner they read
-  `the engine can also write on its own; see ENGINE` (the pointer shed, then
-  the clause, whole, where the row is narrow) and `New symptoms surface here;
-  the engine can also write on its own (ENGINE).`: a capability, true while
-  auto-ping is paused or suppressed. Without one the all-clear keeps its
-  words, shortened whole to `New symptoms surface here; nothing is acted on.`
-  and `Advisory-first: nothing is acted on.` where the row is narrow, and the
-  summary's tail sheds the same way, to `the engine only recommends` and then
-  whole: cut blind, the all-clear ended `surface here — adv` at 40 columns and
-  one warning's row `you run the acti` at 60.
-
-### Fixed — a node-down card kept "a ping often revives it" after the ladder gave up (0.37.0)
-
-- The planner's headline is true before auto-ping's ladder runs and false once
-  it has spent its attempts; the recommendation sensor has led a summons with
-  what the ladder did since 0.72.1, and REMEDY did not. A node-down card whose
-  ladder gave up now leads with the sensor's words: `Node is DOWN — auto-ping
-  gave up after N unanswered attempts`, or that its pings could not be sent,
-  and with shorter whole forms of them where they do not fit. At 40 columns
-  those are `DOWN — auto-ping gave up (N tries)` (or without the count where
-  it does not fit), `DOWN — N unanswered, then unsent` once a ping went
-  unanswered, and `DOWN — auto-ping pings not sent` only where none left.
-
-### Fixed — a summons said the node was not tested after its pings had gone unanswered (0.72.1)
-
-- `sensor.zwave_tui_recommendation` led the summons of a ladder whose
-  launches ran out with `auto-ping could not send its pings, so the node
-  itself was not tested`, whatever had gone before. A failed launch gives its
-  attempt back, and the launch-failure count is cleared only by a recovery or
-  the node's departure, so the launches can run out after a ping left and went
-  unanswered: that ping tested the node. With `attempts` above 0 the sensor's
-  headline, and the REMEDY card's, reads `Node is DOWN — auto-ping could not
-  send its pings after N unanswered attempts`; `not tested` stays for a ladder
-  none of whose pings left.
-
-### Fixed — the quiet-node card said no traffic was attempted, and its narrative cited a sweep that was not running (0.38.0)
-
-- The ping card's grounding line read `but no traffic was attempted`, while
-  with the sweep on every mains node is asked once a cadence and quiet-node
-  fires only after three of them. It reads `yet it is not marked Dead`, the
-  detector's own test. The narrative named the liveness sweep's cadence with
-  no sweep running and said the driver `still reports it Alive` of a node the
-  detector also admits when Unknown: the sweep is named only when one runs,
-  and it says the driver has not marked the node Dead.
-
-### Fixed — the all-clear said no node is anomalous where no detector could judge one (0.14.0)
-
-- `and none is currently anomalous` followed a branch that checks only that no
-  symptom is firing, on a fleet where a node whose 10-minute window holds
-  fewer than 20 sends is skipped by both return-path detectors. It reads `and
-  no symptom is firing`, and such nodes are counted beneath it with no verdict
-  word beside the ✓: `(N of T: too little traffic in 10 min to rate
-  timeouts.)`.
-
-### Fixed — ENGINE never showed a refusal of ghost-suspect, the one kind a refusal indicts (0.41.0)
-
-- LEARNED iterated only the scored kinds, which never held `ghost-suspect`, so
-  its refusal tally reached REMEDY's card and no ENGINE row, while two code
-  comments said two screens showed it. A kind outside the scored set that a
-  refusal can indict, derived from the planner's own table, gets two rows of
-  its own when its tally is above zero: `ghost-suspect` and `○ N refused as
-  misdiagnosis`, whole at 40 columns. The `n≈` legend renders only where a
-  LEARNED row shows a weight, so a block of refusal or unscoreable tallies
-  alone no longer explains a notation it does not show, and at 40 columns it
-  is a whole form, `n≈ decays, caps ~33; nodes cumulative`.
-
-### Fixed — a driver refusal after a ping on the same episode was dropped (0.43.1)
-
-- First action per episode wins the attribution, so a ping before `x` — the
-  operator's, or the ladder's, which starts again with the add-on and pings a
-  Dead mains ghost after its dwell — took the stamp, and the refused
-  `removeFailed` that followed filed nothing. A refusal claims no credit: it
-  now replaces an unrefused stamp on the episodes in its scope
-  (`ghost-suspect`, whose metric is `none`, so the stamp it replaces scored
-  nothing; a test holds every kind a refusal can indict to that metric). A
-  later success still takes no earlier action's credit, and a second refusal
-  keeps the first.
-
-### Fixed — Interference said to set `driver_ws_url` in every driver-link state (0.17.0)
-
-- With no fresh background-RSSI reading the screen printed `◷ unavailable —
-  the read-only driver-WS client is not connected.` and `(HA strips
-  backgroundRSSI; set driver_ws_url to enable this.)` whether the link was
-  live, connecting, retrying, dormant, stopped or absent, though the option
-  ships set. It names the state now: `not configured` and the hint only when
-  the option is empty; `no background-RSSI reading from the driver in 90 s`
-  for a live link; the link connecting, starting up, retrying, dormant or
-  stopped `(see ENGINE)`, with `(check driver_ws_url.)` below a link that is
-  retrying or stopped; and a homeId mismatch on a row of its own, its advice
-  moved to the next row where the fault does not fit, and the fault wrapped at
-  its ` — ` onto the rows below where it still does not, as at 40 columns.
-  Every other line has whole forms for 60 and 40 columns.
-- The Controller's empty per-channel row read `not reported by HA`, true and
-  silent about the driver link that would carry the reading (0.13.0). The
-  link's state rides beside it as one whole token, shed with `+1` where the
-  row has no room; a live link is only named there (`see INTERFERENCE`),
-  because that row is also empty when a reading lacks channel 0. The head
-  has a whole short form, `per-channel floor: not from HA`, taken where only
-  it carries the token or leaves room for the `+1`: cut blind at 40 columns,
-  the long head lost its last word, `HA`.
-
-### Fixed — the Log blamed the filters over an in-memory ring that did not reach back to the range (0.41.0)
-
-- The disclosure that the ring is in memory only rendered for the yesterday,
-  24-hour and seven-day ranges alone, so an empty ring — after a restart, or
-  with Home Assistant unreachable at boot — left today, the last hour and an
-  errors-only all-time list saying only that no event matched the filters. It
-  renders wherever the ring does not reach back to the range start, and not
-  where it covers the whole range.
-
-### Tests
-
-- 1,995 tests, 23 new: 8 in `remedyScreen.test.ts`, 3 in
-  `zwaveDataChurn.test.ts` and 3 in `interferenceScreen.test.ts`, 2 each in
-  `engineScreen.test.ts` and `outcomes.test.ts`, and one each in
-  `planner.test.ts`, `symptoms.test.ts`, `recommendation.test.ts`,
-  `controllerHeatmapScreen.test.ts` and `logScreen.test.ts`; 18 fixtures in
-  `zwaveDataChurn.test.ts` and 1 in `remedyScreen.test.ts` that use the
-  verification queue now model a running auto-ping, the 18 with one complete
-  snapshot. 2,114 mutation-harness entries (19 labelled equivalent): 47 new,
-  and 2 re-anchored to whole-form text: `remedy-advisory-claim` and
-  `legend-only-with-a-weight`.
 
 ## Older releases
 

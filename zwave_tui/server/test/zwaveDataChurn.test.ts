@@ -1677,6 +1677,81 @@ test('the engine tick RETAINS the quarantine it builds (v0.48.0)', async () => {
   }
 });
 
+test('a return-path dwell left armed when the window turns undecidable does not hold the node out of learning for hours', async () => {
+  // The return-path block calls dwell() only inside `if (w)`, and the window
+  // is null under MIN_WINDOW_TX (20) sends in 10 minutes. Armed and then
+  // starved, the two entries are neither advanced nor cleared, and qArm is
+  // every node with any entry: the node read "arming" in DETAIL, with no
+  // symptom, and its baselines folded nothing until its next busy window.
+  // Here: 15 good sends, then 9 minutes on 6 sends with 4 reply timeouts
+  // (21 sends, 19 %: both detectors arm), then six hours on the 10-minute
+  // sweep, every ping answered.
+  const ha = fakeHa();
+  const dir = mkdtempSync(join(tmpdir(), 'zwtui-rpstarve-'));
+  const zd = await bootedZwaveData(ha, {
+    refreshMs: 60_000, routePollMs: 60_000, evidenceSampleMs: 60_000,
+    evidencePath: join(dir, 'evidence.json'), baselinesPath: join(dir, 'baselines.json'),
+    outcomesPath: join(dir, 'outcomes.json'), driverWsUrl: null,
+  });
+  try {
+    const priv = zd as unknown as {
+      runEngine: (now: number) => void;
+      lastNodes: NodeSnapshot[];
+      lastQuarantineArm: Set<number>;
+      symptomState: Map<string, { since: number; lastSeen: number }>;
+      baselines: {
+        observe: (id: number, s: unknown, q: boolean) => void;
+        timeoutNormal: (id: number, at: number) => { rate: number; trials: number; ready: boolean; days: number } | null;
+      };
+      evidenceStore: { record: (id: number, stats: NodeSnapshot['stats'], status: NodeStatus, extras: { fresh: boolean }, at: number) => void };
+    };
+    // A learned 2 % timeout normal, so the relative detector can arm too.
+    priv.baselines.timeoutNormal = () => ({ rate: 0.02, trials: 500, ready: true, days: 5 });
+    const quarantined: boolean[] = [];
+    const observe = priv.baselines.observe.bind(priv.baselines);
+    priv.baselines.observe = (id, s, q) => {
+      if (id === 7) quarantined.push(q);
+      observe(id, s, q);
+    };
+    const roster = zd.snapshot();
+    const base = roster.find((n) => n.nodeId === 7)!;
+    let t = Date.now();
+    let tx = 100;
+    let to = 0;
+    const published: string[] = [];
+    const tick = (dTx: number, dTo: number, stepMs: number) => {
+      tx += dTx;
+      to += dTo;
+      t += stepMs;
+      const stats = { ...base.stats, commandsTX: tx, timeoutResponse: to, rtt: 30, rssi: -60 };
+      priv.evidenceStore.record(7, stats, NodeStatus.Alive, { fresh: dTx > 0 }, t);
+      priv.lastNodes = roster.map((n) => (n.nodeId === 7 ? { ...n, stats } : n));
+      priv.runEngine(t);
+      for (const s of zd.symptoms()) if (s.nodeId === 7) published.push(`${s.kind}@${t}`);
+    };
+
+    tick(0, 0, 60_000); // counters seen once: no deltas yet
+    tick(15, 0, 60_000);
+    for (let m = 0; m < 8; m++) tick(0, 0, 60_000);
+    tick(6, 4, 60_000);
+    const armed = [...priv.symptomState.keys()].filter((k) => k.startsWith('7:')).sort();
+    assert.deepEqual(armed, ['7:chronic-return-path', '7:return-path-degraded'],
+      'precondition: the 21-send window at 19 % arms both return-path dwells');
+    tick(0, 0, 60_000);
+    // The 15-send sample leaves the window: 6 sends, undecidable from here on.
+    for (let m = 0; m < 36; m++) tick(1, 0, 10 * 60_000);
+
+    assert.deepEqual(published, [], 'nothing was ever published for node 7');
+    assert.notEqual(zd.baselineHold(7), 'arming',
+      `six hours of undecidable windows on a node answering every sweep still hold it as arming — entries ${JSON.stringify([...priv.symptomState.entries()].filter(([k]) => k.startsWith('7:')))}`);
+    assert.equal(priv.lastQuarantineArm.has(7), false, 'qArm no longer holds it');
+    assert.equal(quarantined[quarantined.length - 1], false, 'and its baselines fold again');
+  } finally {
+    zd.stop();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 /** A booted ZwaveData whose engine tick can be driven by hand, with node 7's
  *  baseline fold recorded (v0.77.1). */
 async function seedFoldRig(prefix: string) {
