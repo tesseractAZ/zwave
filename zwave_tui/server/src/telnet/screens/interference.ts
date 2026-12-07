@@ -152,8 +152,13 @@ export function renderInterference(ctx: ScreenCtx): string[] {
 
   // ── NOISE FLOOR ─────────────────────────────────────────────────────────
   push(c.label('NOISE FLOOR') + c.grey(' — 900 MHz background RSSI (driver-measured)'));
+  // A channel 2 that copies channel 1 is counted once in the median (v0.80.3,
+  // medianNoiseFloor): it is drawn as `=ch1`, so the readings shown are the ones
+  // the floor beside them is the median of.
   const chans = iv.noise.channels
-    .map((v, i) => c.grey(`ch${i} `) + (v == null ? c.grey('—') : c.white(padStart(dbm(v), 4))))
+    .map((v, i) => c.grey(`ch${i} `) + (v == null ? c.grey('—')
+      : iv.noise.real && i === 2 && v === iv.noise.channels[1] ? c.grey('=ch1')
+      : c.white(padStart(dbm(v), 4))))
     .join('  ');
   if (!iv.noise.real && iv.noise.channels.some((v) => v != null)) {
     // Connected, but no channel is a reading (v0.75.2, health.ts noiseReading):

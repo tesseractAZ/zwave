@@ -65,7 +65,6 @@ import {
   type ProbeClassLite,
   type ProbeFrameLite,
   type RttSeed,
-  type RttFrame,
 } from './evidenceStore';
 import { createDriverWsClient, type DriverWsClient, type BgRssiChannels, type DriverLogWatch } from './driverWsClient';
 import { createBaselineStore, bandOf, N_BANDS, RTT_MAD_FLOOR, type BaselineStore } from './baselines';
@@ -937,6 +936,9 @@ class ZwaveDataImpl implements ZwaveData {
    *  measurementSent, kept after the probe's report is matched, so an episode's
    *  close can wait for that probe's outcome. */
   private readonly lastProbeAt = new Map<number, number>();
+  /** nodeId → when its route change was last logged, and the changes held
+   *  back since (v0.80.3, see logRouteChange). */
+  private readonly routeLog = new Map<number, { at: number; held: { n: number; firstAt: number; lastAt: number; lwr: RouteStat | null } | null }>();
   /** Slot time of the latest PLANNED measurement probe per node (v0.79.2), kept
    *  apart from lastProbeAt so withdrawing a plan never erases the sent probe
    *  before it. The settle guard waits for whichever is later. */
@@ -1733,6 +1735,9 @@ class ZwaveDataImpl implements ZwaveData {
   }
 
   private sampleEvidence(): void {
+    // Before the stale-cache guard below: a held route change is a log line,
+    // not evidence, and is due whether or not this tick samples.
+    this.flushRouteLog(Date.now());
     if (!this.evidenceStore) return;
     const now = Date.now();
     // Wedge guard: don't synthesize samples out of a stale cache.
@@ -1824,7 +1829,7 @@ class ZwaveDataImpl implements ZwaveData {
     const bl = this.baselines;
     // One slow round trip the detector wants a second look at, and every node
     // whose RTT average is over the line (v0.78.0).
-    const suspects = new Map<number, RttFrame>();
+    const suspects = new Map<number, { t: number; raw: number | null }>();
     const rttOver = new Set<number>();
     // The tick that takes a restored carry (v0.79.5): its write-out does not start the prompt save's minute.
     let tookCarry = false;
@@ -1874,6 +1879,11 @@ class ZwaveDataImpl implements ZwaveData {
         // FLiRS node read Dead at a known driver start dwells longer (v0.79.3:
         // known starts only — never this add-on's own).
         ownRerouteAt: (id) => this.measurementRerouteAt.get(id) ?? null,
+        // v0.80.3: when our sweep or verification probe last left for the node,
+        // so an answer the driver counted no transmission for can be told
+        // apart from the node's own report.
+        measuredProbeAt: (id) => this.lastProbeAt.get(id) ?? null,
+        probeAnswerSpanMs: this.probeSettleSpanMs(),
         driverStarts: this.driverStarts(now),
         recordingSince: () => ev.recordingSince(),
         sleeperWatch: (n) => this.sleeperWatchFor(n, now),
@@ -2623,14 +2633,15 @@ class ZwaveDataImpl implements ZwaveData {
    * ledger, the owner's pause, no runner). A node already owed any probe is left alone:
    * that probe answers the same question, and a confirmation must never cut a
    * burst short. At most one is handed out per slow round trip
-   * (RTT_CONFIRM_COOLDOWN_MS); the owed entry carries the round trip's time.
+   * (RTT_CONFIRM_COOLDOWN_MS); the owed entry carries the round trip's time,
+   * or the unmeasured answer's (v0.80.3).
    * An owed confirmation the detector no longer asks for (the node's own
    * traffic answered, the frame aged out, the breach started or ended) is
    * withdrawn before it is sent. Since v0.79.2 the detector also asks here, in
    * a matured breach, about one normal round trip or one slow one read across a
    * route change: the same one probe, the same rules.
    */
-  private requestRttConfirms(suspects: Map<number, RttFrame>, now: number): void {
+  private requestRttConfirms(suspects: Map<number, { t: number; raw: number | null }>, now: number): void {
     for (const [id, st] of this.verifyOwed) if (st.confirm && !suspects.has(id)) this.verifyOwed.delete(id);
     for (const [id, f] of suspects) {
       if (f.t <= (this.restoredUntil.get(id) ?? -Infinity)) continue;
@@ -2639,7 +2650,8 @@ class ZwaveDataImpl implements ZwaveData {
         if (at != null && now - at <= RTT_CONFIRM_COOLDOWN_MS) continue;
         this.requestVerification(id, 1);
       }
-      // Owed now or still: it asks about the newest lone slow round trip.
+      // Owed now or still: it asks about the newest frame the detector named
+      // (a lone round trip, or an unmeasured answer, v0.80.3).
       const owed = this.verifyOwed.get(id);
       if (owed?.confirm) owed.frameAt = f.t;
     }
@@ -3002,6 +3014,8 @@ class ZwaveDataImpl implements ZwaveData {
     // First: the evidence save below reads it (v0.79.5), so the shutdown save writes the dwells still waiting.
     this.stopped = true;
     this.started = false;
+    // A route change still held back is logged, not lost with the process (v0.80.3).
+    this.flushRouteLog(Date.now(), true);
     if (this.pollTimer) {
       clearTimeout(this.pollTimer);
       this.pollTimer = null;
@@ -3440,6 +3454,8 @@ class ZwaveDataImpl implements ZwaveData {
           this.plannedProbeAt.delete(id);
           this.ourTxReport.delete(id);
           this.measurementReroutes.delete(id);
+          // A held route change is the departed node's, not its successor's.
+          this.routeLog.delete(id);
           this.subStatus.delete(id);
           // Its count starts again with the next node on the id (v0.79.8),
           // and its deaths still queued for the auto-ping runner go: no
@@ -3599,6 +3615,8 @@ class ZwaveDataImpl implements ZwaveData {
         this.ourTxReport.clear();
         this.measurementReroutes.clear();
         this.deadEvents = [];
+        // Held route changes are the old network's.
+        this.routeLog.clear();
         this.subStatus.clear();
         this.countedStatus.clear();
         this.prevSampleSig.clear();
@@ -4718,7 +4736,13 @@ class ZwaveDataImpl implements ZwaveData {
     const sent = this.lastProbeAt.get(nodeId);
     const planned = this.plannedProbeAt.get(nodeId);
     const at = sent == null ? planned : planned == null ? sent : Math.max(sent, planned);
-    return at == null ? null : at + Math.max(PROBE_SETTLE_MS, 2 * this.evidenceSampleMs);
+    return at == null ? null : at + this.probeSettleSpanMs();
+  }
+
+  /** How long after a probe is sent its outcome can reach the evidence
+   *  (v0.75.3; shared with the rtt-degraded detector in v0.80.3). */
+  private probeSettleSpanMs(): number {
+    return Math.max(PROBE_SETTLE_MS, 2 * this.evidenceSampleMs);
   }
 
   /** The probe stamped at `at` never left — HA refused it (v0.71.0). Its stamp
@@ -5429,6 +5453,7 @@ class ZwaveDataImpl implements ZwaveData {
       this.ourTxReport.delete(nodeId);
       this.pushEvent('net', 'info', 'route', nodeId, `route → ${fmtRoute(stats.lwr)}` +
         (ours ? ` (our ${lane} routed read failed over ${Math.round(ourFrame!.sinceMs / 1000)}s after it went out)` : ''));
+      this.logRouteChange(nodeId, prev?.lwr ?? null, stats.lwr, Date.now());
       if (ours) {
         // Not route CHURN: route-churn fires at four changes in ten minutes,
         // and a verification burst whose reads keep failing over between two
@@ -5442,6 +5467,44 @@ class ZwaveDataImpl implements ZwaveData {
       } else {
         this.routeChangeAccum.set(nodeId, (this.routeChangeAccum.get(nodeId) ?? 0) + 1);
       }
+    }
+  }
+
+  /**
+   * Log a route change (v0.80.3), at most one line per node per
+   * ROUTE_LOG_SPACING_MS. The Log screen's `route →` event lives only in the
+   * in-memory ring, and the coarse tier keeps no route, so a spell read back
+   * from the archive could not be tied to the route it ran on. A change inside
+   * the spacing is held back and counted; the newest one is logged when the
+   * spacing has passed, or at shutdown (flushRouteLog), so a burst's last line
+   * is the route the node settled on.
+   */
+  private logRouteChange(nodeId: number, from: RouteStat | null, to: RouteStat | null, now: number): void {
+    // A held change whose spacing has passed is logged first, in order.
+    this.flushRouteLog(now);
+    const e = this.routeLog.get(nodeId);
+    if (e == null || now - e.at >= ROUTE_LOG_SPACING_MS) {
+      this.routeLog.set(nodeId, { at: now, held: null });
+      this.log(`route: node ${nodeId} ${routeWords(to)} (was ${routeWords(from)})`);
+      return;
+    }
+    e.held = { n: (e.held?.n ?? 0) + 1, firstAt: e.held?.firstAt ?? now, lastAt: now, lwr: to };
+  }
+
+  /** Log the newest held-back route change of each node whose spacing has
+   *  passed, or of every node at `force` (shutdown); forget nodes with
+   *  nothing held whose spacing has passed (v0.80.3). */
+  private flushRouteLog(now: number, force = false): void {
+    for (const [id, e] of this.routeLog) {
+      if (e.held == null) {
+        if (now - e.at >= ROUTE_LOG_SPACING_MS) this.routeLog.delete(id);
+        continue;
+      }
+      if (!force && now - e.at < ROUTE_LOG_SPACING_MS) continue;
+      const h = e.held;
+      this.log(`route: node ${id} ${routeWords(h.lwr)} since ${utcClock(h.lastAt)} — the newest of ${h.n} change${h.n === 1 ? '' : 's'} ` +
+        `from ${utcClock(h.firstAt)} held back by the one-line-per-${ROUTE_LOG_SPACING_MS / 60_000}-min spacing`);
+      this.routeLog.set(id, { at: now, held: null });
     }
   }
 
@@ -5967,6 +6030,23 @@ export function mapConfigParams(raw: Record<string, RawConfigParam> | null | und
 function fmtRoute(r: RouteStat | null): string {
   if (!r) return 'unknown';
   return r.repeaters.length ? r.repeaters.join('→') : 'direct';
+}
+
+/** How often one node's route changes are logged one by one (v0.80.3): a
+ *  burst of re-routes writes its first change and then the newest. */
+const ROUTE_LOG_SPACING_MS = 10 * 60_000;
+const ROUTE_RATE_LABEL: Record<number, string> = { 1: '9.6k', 2: '40k', 3: '100k', 4: 'LR' };
+
+/** A route for the log (v0.80.3): `via 7→13 at 9.6k`, `direct at 100k`. */
+function routeWords(r: RouteStat | null): string {
+  if (!r) return 'on an unknown route';
+  const rate = r.protocolDataRate != null ? ROUTE_RATE_LABEL[r.protocolDataRate] : undefined;
+  return (r.repeaters.length ? `via ${r.repeaters.join('→')}` : 'direct') + (rate ? ` at ${rate}` : '');
+}
+
+/** HH:MM:SSZ. */
+function utcClock(t: number): string {
+  return `${new Date(t).toISOString().slice(11, 19)}Z`;
 }
 
 /** Construct and start the Z-Wave data layer. The caller owns `stop()`. */

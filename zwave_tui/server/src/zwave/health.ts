@@ -224,11 +224,20 @@ export function noiseReading(v: number | null | undefined): number | null {
 
 /** The representative noise floor: the median of the noise readings in the
  *  LEADING contiguous run of channels (a null ends the run — the driver's own
- *  convention for absent trailing channels), or null when there is none. */
+ *  convention for absent trailing channels), or null when there is none.
+ *
+ *  A channel 2 identical to channel 1 is counted once (v0.80.3). The reference
+ *  controller reports channel 2 as a copy of channel 1 on every sample, and
+ *  counted twice that one reading held the median of four: with channel 0 at
+ *  -90, channels 1 and 2 at -102 and channel 3 at -94 the floor read -98,
+ *  "clean", where the three channels read -94, "elevated". Only that pair is
+ *  merged: two other channels that read the same are two readings. */
 export function medianNoiseFloor(channels: readonly (number | null | undefined)[]): number | null {
   const v: number[] = [];
-  for (const ch of channels) {
+  for (let i = 0; i < channels.length; i++) {
+    const ch = channels[i];
     if (ch == null) break;
+    if (i === 2 && ch === channels[1]) continue;
     const r = noiseReading(ch);
     if (r != null) v.push(r);
   }

@@ -353,8 +353,11 @@ function backgroundBlock(
     // ROUNDED FOR DISPLAY at the source (v0.54.0), so the per-channel numbers
     // here spell the same reading OVERVIEW and INTERFERENCE show. The raw
     // values stay untouched everywhere margins are computed.
+    // A channel 2 that copies channel 1 is counted once in the floor below
+    // (v0.80.3, medianNoiseFloor), so it is drawn as the copy, as INTERFERENCE does.
+    const copy = (i: number): boolean => i === 2 && data.hasRealNoise() && ctrl.backgroundRSSI[2] === ctrl.backgroundRSSI[1];
     const tokens = ctrl.backgroundRSSI.map(shownDbm).map(
-      (r, i) =>
+      (r, i) => copy(i) ? c.grey('ch2 =ch1') :
         c.grey(`ch${i} `) +
         // Fill AND colour from the same reading: gauge()'s default zoneColor
         // grades the quietness fraction on a different ramp than the label's

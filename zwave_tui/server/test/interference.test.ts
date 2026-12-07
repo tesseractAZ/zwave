@@ -24,8 +24,8 @@ function inp(over: Partial<InterferenceInput> = {}): InterferenceInput {
 }
 
 test('noise floor = MEDIAN of valid channels (matches the masthead); band classifies', () => {
-  const v = computeInterference(inp({ bgChannels: [-101, -103, -103, -95] }));
-  assert.equal(v.noise.floor, -102, 'median of [-95,-101,-103,-103] = (-101 + -103)/2 = -102');
+  const v = computeInterference(inp({ bgChannels: [-101, -104, -103, -95] }));
+  assert.equal(v.noise.floor, -102, 'median of [-95,-101,-103,-104] = (-101 + -103)/2 = -102');
   assert.equal(v.noise.real, true);
   assert.equal(v.noise.band, 'clean'); // <= -98
   assert.equal(computeInterference(inp({ bgChannels: [-92, -94, -93, -95] })).noise.band, 'elevated');
@@ -33,12 +33,15 @@ test('noise floor = MEDIAN of valid channels (matches the masthead); band classi
 });
 
 test('floor uses the LEADING channel run (matches the masthead) — a middle null truncates it', () => {
-  // leadingRun([-101, null, -103, -95]) = [-101] → floor -101, NOT the
+  // leadingRun([-101, null, -103, -105]) = [-101] → floor -101, NOT the
   // all-valid median (-103). This is exactly what the masthead does, so the two
   // screens can never disagree on the noise floor.
-  assert.equal(computeInterference(inp({ bgChannels: [-101, null, -103, -95] })).noise.floor, -101);
-  // All channels present → median of all four (the live-mesh common case).
-  assert.equal(computeInterference(inp({ bgChannels: [-101, -103, -103, -95] })).noise.floor, -102);
+  assert.equal(computeInterference(inp({ bgChannels: [-101, null, -103, -105] })).noise.floor, -101);
+  // All channels present → median of all four.
+  assert.equal(computeInterference(inp({ bgChannels: [-101, -104, -103, -95] })).noise.floor, -102);
+  // The live-mesh shape, channel 2 a copy of channel 1: counted once (v0.80.3),
+  // the median of three.
+  assert.equal(computeInterference(inp({ bgChannels: [-101, -103, -103, -95] })).noise.floor, -101);
 });
 
 test('no live bg reading → floor null, real false, band unknown; sentinels ignored', () => {
