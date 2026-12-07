@@ -35,6 +35,21 @@ test('medianNoiseFloor: the median of the readings in the leading run of channel
   assert.equal(medianNoiseFloor([]), null);
 });
 
+test('medianNoiseFloor: a channel 2 that repeats channel 1 is one reading, counted once (v0.80.3)', () => {
+  // The 12-01→12-04 archive: channel 2 equalled channel 1 in every one of 240
+  // controller samples, and 100 of them read "clean" only because of it.
+  assert.equal(medianNoiseFloor([-90, -102, -102, -94]), -94, 'the median of the three channels, not of four');
+  const band = (channels: number[]) => computeInterference({
+    now: 0, bgChannels: channels, controllerSamples: [], controllerCoarse: [], coarseByNode: new Map(), symptoms: [],
+  }).noise.band;
+  assert.equal(band([-90, -102, -102, -94]), 'elevated', 'one channel 12 dB up is not hidden behind the copy');
+  assert.equal(medianNoiseFloor([-103, -101, -101]), -102, 'without a long-range channel too');
+  assert.equal(medianNoiseFloor([-104, -104, -101, -93]), -102.5, 'channels 0 and 1 reading the same are two readings');
+  assert.equal(medianNoiseFloor([-104, -100, -104, -94]), -102, 'and so are channels 0 and 2');
+  assert.equal(medianNoiseFloor([-90, -102, -98, -94]), -96, 'a channel 2 of its own counts');
+  assert.equal(medianNoiseFloor([-128, -128, -128, -95]), -95, 'a copied stand-in is still no reading');
+});
+
 const CASES: { name: string; channels: (number | null)[] }[] = [
   { name: 'live floor', channels: [-104, -104, -101, -93] },
   { name: 'one channel at "no signal detected"', channels: [-125, -104, -101, -93] },

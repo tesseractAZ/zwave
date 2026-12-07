@@ -532,6 +532,20 @@ test('the per-channel noise gauge fills with its own band colour', () => {
   assert.equal(bar[1], want, 'the gauge fill uses a different band than its own number');
 });
 
+test('a channel 2 that copies channel 1 is drawn as =ch1, as on INTERFERENCE: the floor below does not count it (v0.80.3)', () => {
+  const block = (channels: number[], real = true, cols = 120): string[] => {
+    const data: DataProvider = { ...mockData(), controller: () => ({ ...mkCtrl(NO_ERRORS), backgroundRSSI: channels }), hasRealNoise: () => real, noiseFloor: () => -94 };
+    return renderController({ view: mkView({ screen: 'controller', cols, rows: 40 }), data, visibleNodes: [], filtering: false } as ScreenCtx).map(strip);
+  };
+  const copied = block([-90, -102, -102, -94]).join('\n');
+  assert.match(copied, /ch0 .*-90dBm.*ch1 .*-102dBm.*ch2 =ch1.*ch3 .*-94dBm/s);
+  assert.equal(copied.match(/-102dBm/g)?.length, 1, 'the reading is shown once');
+  assert.match(block([-90, -102, -101, -94]).join('\n'), /ch2 (?!=).*-101dBm/, 'a channel 2 of its own keeps its gauge');
+  assert.match(block([-102, -90, -102, -94]).join('\n'), /ch2 (?!=).*-102dBm/, 'equal to channel 0: its own reading');
+  assert.doesNotMatch(block([-128, -128, -128], false).join('\n'), /=ch1/, 'with no reading the stand-ins are shown as they are');
+  for (const cols of [40, 60, 80, 100]) for (const l of block([-90, -102, -102, -94], true, cols)) assert.ok(l.length <= cols, `${cols}: ${l}`);
+});
+
 test('an empty per-channel row names the driver link\'s state beside "not reported by HA" (v0.79.9)', () => {
   // HA never carries the field, so "not reported by HA" is true — and silent
   // about the driver link that would. The state rides as one whole token.

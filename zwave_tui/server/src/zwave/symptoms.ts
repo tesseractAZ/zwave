@@ -21,7 +21,7 @@ import type { SleeperWatch } from './missedReport';
 import { repeatsFrames, type Burst } from './repeatedFrames';
 import type { NodeSnapshot, ControllerSnapshot, NodeStatus } from '../types';
 import { NodeStatus as NS } from '../types';
-import { rawRttFrames, type EvidenceSample, type ControllerSample, type NodeCoverage, type RateRun, type RttSeed, type RttFrame } from './evidenceStore';
+import { rawRttFrames, type EvidenceSample, type ControllerSample, type NodeCoverage, type RateRun, type RttSeed } from './evidenceStore';
 import type { BaselineStore, ContNormal } from './baselines';
 import { medianNoiseFloor, DEFAULT_NOISE_FLOOR } from './health';
 
@@ -136,7 +136,7 @@ export interface DwellEntry {
    *  allowance, its time, and the two newest raw round trips — kept so the
    *  breach can be held and shown through the silence between sweeps, which
    *  outlasts the fine ring. */
-  rtt?: { avg: number; judged: number; residue: number; t: number; raw: number[] };
+  rtt?: { avg: number; judged: number; residue: number; t: number; raw: number[]; answeredAt?: number };
   /** rtt-degraded (v0.79.2): a round trip that may end or stretch the hold
    *  and is waiting for its confirmation probe. `normal`: a normal one with no
    *  normal one behind it; while it waits, silence does not hold the breach.
@@ -191,9 +191,11 @@ export interface DetectInput {
   /** Told when the average breaches on ONE slow round trip that nothing backs
    *  yet, on a node a confirmation can reach (v0.78.0) — and, in a matured
    *  breach that can still be held, about one normal round trip or one slow
-   *  one read across a route change (v0.79.2). The caller decides whether a
-   *  probe may be owed for it; the detector only says so. */
-  rttSuspect?: (nodeId: number, frame: RttFrame) => void;
+   *  one read across a route change (v0.79.2) — and about our probe's answer
+   *  that the driver counted no transmission for (v0.80.3), whose frame has
+   *  no round trip (`raw` null). The caller decides whether a probe may be
+   *  owed for it; the detector only says so. */
+  rttSuspect?: (nodeId: number, frame: { t: number; raw: number | null }) => void;
   /** Told on every tick a node's RTT average is over the line, started or not
    *  (v0.78.0). Until then the average alone armed the dwell, and arming is
    *  what kept such a reading out of the baseline; the caller now holds it out
@@ -209,6 +211,14 @@ export interface DetectInput {
    *  route change in the sample, and its round trip carries the failed first
    *  attempt. Absent reads as never. */
   ownRerouteAt?: (nodeId: number) => number | null;
+  /** When our own measurement probe (sweep or verification) was last sent to
+   *  this node (v0.80.3). An answered probe whose frame the driver counted no
+   *  transmission for carries no round trip; this tells such an answer apart
+   *  from the node's own receive-only report. Absent reads as never. */
+  measuredProbeAt?: (nodeId: number) => number | null;
+  /** How long after such a probe its answer can land on a sample (v0.80.3):
+   *  the engine's probe settle span. Absent: PROBE_ANSWER_SPAN_MS. */
+  probeAnswerSpanMs?: number;
   /** When the Z-Wave JS driver is KNOWN to have started (v0.79.3), each as the
    *  span it started within. A node auto-ping does not probe that this run
    *  first sees Dead inside a span, or up to NODE_DOWN_START_WINDOW_MS after
@@ -322,7 +332,9 @@ export const RTT_CEILING_MS = 300;
  * 43 % of it.
  *
  * Held, the breach stands on its last slow round trip. The hold ends at the
- * configured sweep cadence plus this margin after that round trip; a newer
+ * configured sweep cadence plus this margin after that round trip, or, once
+ * per kept reading, after our own probe's answer that the driver counted no
+ * transmission for (v0.80.3, unmeasuredProbeAnswer); a newer
  * round trip decides it sooner, and the breach lets go as before. A read that
  * comes after the deadline (a pause, a probe hold, a long sweep queue) finds it
  * let go, and the pair rule starts it again. With the sweep off, or on a node
@@ -532,6 +544,36 @@ function routeChangedOn(samples: EvidenceSample[], t: number, ownRerouteAt: numb
   return samples.some((s) => s.t >= t && s.t - t <= ROUTE_READ_SPAN_MS && (s.dRouteChanges ?? 0) > 0);
 }
 const ROUTE_READ_SPAN_MS = 15_000;
+
+/**
+ * How long after our probe is sent its answer can still land on a sample
+ * (v0.80.3), when the caller does not say: the reply arrives within seconds,
+ * and the next evidence sample (10 s by default) carries it. The engine passes
+ * its own probe settle span, which grows with a slower sample cadence.
+ */
+export const PROBE_ANSWER_SPAN_MS = 30_000;
+
+/**
+ * Whether `s` is our own probe's answer that the driver counted no
+ * transmission for (v0.80.3): the node replied, but no round trip was
+ * measured, so the reply cannot refresh a held breach's reading.
+ *
+ * `s` is the newest fresh sample in the window; `probeAt` is when our last
+ * sweep or verification probe to the node was sent (null: none known);
+ * `keptT` is the time of the held reading's last counted round trip;
+ * `spanMs` is how long after the probe its answer can land on a sample.
+ */
+export function unmeasuredProbeAnswer(s: EvidenceSample, probeAt: number | null, keptT: number, spanMs = PROBE_ANSWER_SPAN_MS): boolean {
+  // A probe at or before the kept round trip is the one that measured it: its
+  // answer is already counted, and extending from it would chain on old evidence.
+  if (probeAt == null || probeAt <= keptT) return false;
+  // The answer lands on a sample after the probe left, inside the span; a reply
+  // later than that is the node's own report, not ours.
+  if (s.t < probeAt || s.t - probeAt > spanMs) return false;
+  // Answered (a frame came back) with no transmission counted. An unknown
+  // count (dTx null: a counter reset or an implausible window) is not a zero.
+  return s.fresh && s.dTx === 0 && (s.dRx ?? 0) > 0;
+}
 
 /** The newest sample within the window that is FRESH and has a usable value —
  *  so a dwell gated on a per-tick freshness flag isn't reset every non-fresh
@@ -1064,8 +1106,9 @@ export function detectSymptoms(input: DetectInput, state: SymptomState): Symptom
       const rk = key(id, 'rtt-degraded');
       // HELD THROUGH SILENCE (v0.79.1, RTT_HOLD_MARGIN_MS). A matured breach
       // with no fresh reading left in the window stands on its last SLOW round
-      // trip, judged against the yardstick of now, for at most the sweep's
-      // cadence plus the margin after it, and not on a Dead node (node-down
+      // trip, judged against the yardstick of now, for the sweep's cadence plus
+      // the margin after it (or, once, after an unmeasured answer to our probe,
+      // v0.80.3), and not on a Dead node (node-down
       // owns that one, and the sweep does not read a Dead node). It is shown,
       // marked held: it keeps its episode open and can open none.
       // Only a slow round trip carries a breach into the hold. The driver's
@@ -1079,7 +1122,10 @@ export function detectSymptoms(input: DetectInput, state: SymptomState): Symptom
       const kept = state.get(rk)?.rtt;
       const doubt = state.get(rk)?.rttDoubt;
       const holdMs = confirmable && input.sweepMs ? input.sweepMs + RTT_HOLD_MARGIN_MS : 0;
-      const held = obs == null && kept != null && doubt?.kind !== 'normal' && yard != null && node.status !== NS.Dead && now - kept.t <= holdMs && kept.judged > yard.line;
+      // The deadline runs from the last counted round trip, or once (v0.80.3)
+      // from our probe's answer that the driver counted no transmission for.
+      const deadline = (k: { t: number; answeredAt?: number }): number => (k.answeredAt ?? k.t) + holdMs;
+      const held = obs == null && kept != null && doubt?.kind !== 'normal' && yard != null && node.status !== NS.Dead && holdMs > 0 && now <= deadline(kept) && kept.judged > yard.line;
       const line = b ? yard!.line : Infinity;
       const frames = b ? rawRttFrames(samples).filter((f) => now - f.t <= WINDOW_MS) : [];
       const r1 = frames[frames.length - 1];
@@ -1110,7 +1156,7 @@ export function detectSymptoms(input: DetectInput, state: SymptomState): Symptom
           // the kept reading inside its deadline and over the line of now);
           // elsewhere the v0.79.1 rule stands. A normal answer to a re-route
           // doubt is the second normal round trip: the re-route read was not one.
-          const holdable = e.rtt != null && confirmable && holdMs > 0 && now - e.rtt.t <= holdMs && e.rtt.judged > line;
+          const holdable = e.rtt != null && confirmable && holdMs > 0 && now <= deadline(e.rtt) && e.rtt.judged > line;
           const reroutedBefore = e.rttDoubt?.kind === 'reroute' && r2 != null && r2.t === e.rttDoubt.t;
           // A slow round trip refreshes the reading only once ROUTE_READ_SPAN_MS
           // old: its route change, or our read's failover, can land on the next
@@ -1119,6 +1165,28 @@ export function detectSymptoms(input: DetectInput, state: SymptomState): Symptom
           else if (r1 != null && !slow && r2 != null && (r2.raw <= line || reroutedBefore)) { delete e.rtt; delete e.rttDoubt; }
           else if (r1 != null && holdable) { e.rttDoubt = { t: r1.t, kind: slow ? 'reroute' : 'normal' }; input.rttSuspect?.(id, r1); }
           else if (r1 != null && !slow) { delete e.rtt; delete e.rttDoubt; }
+          else if (r1 == null && holdable) {
+            // ANSWERED, NOT MEASURED (v0.80.3). Our probe was answered but the
+            // driver counted no transmission for it, so no round trip refreshes
+            // the kept reading and its deadline would lapse while the node is
+            // still slow. Once per kept reading, the deadline runs from this
+            // answer instead, and one confirmation probe is asked for, to
+            // measure the node rather than assume it. The ask stands while the
+            // answer is in the window, or the caller withdraws it unsent; the
+            // caller's cooldown, counted from the answer, spends one probe on it.
+            const k = e.rtt!;
+            if (k.answeredAt == null) {
+              const s = latestFresh(samples, now, (x) => x);
+              const probeAt = input.measuredProbeAt?.(id) ?? null;
+              // Not after a Dead crossing since the probe: a NoAck moves no
+              // counter, and what revived the node, its own report included,
+              // cannot be told from our answer (the post-kill probe hold would
+              // also keep the confirmation from being sent).
+              if (s != null && unmeasuredProbeAnswer(s, probeAt, k.t, input.probeAnswerSpanMs) &&
+                !samples.some((x) => x.t >= probeAt! && x.t <= s.t && x.dFlaps > 0)) k.answeredAt = s.t;
+            }
+            if (k.answeredAt != null && now - k.answeredAt <= WINDOW_MS) input.rttSuspect?.(id, { t: k.answeredAt, raw: null });
+          }
         }
         const shown = held ? e.rtt! : live!;
         const ageMin = Math.round((now - shown.t) / 60_000);

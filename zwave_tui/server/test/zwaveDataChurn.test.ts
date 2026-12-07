@@ -10,9 +10,10 @@
  */
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, statSync, existsSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, statSync, existsSync, rmSync, writeFileSync, readFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { join, dirname, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { createZwaveData, s2WindowKnown, type ZwaveData } from '../src/zwave/zwaveData';
 import { bandOf, N_BANDS } from '../src/zwave/baselines';
 import type { OutcomeStore } from '../src/zwave/outcomes';
@@ -1534,6 +1535,9 @@ test('in-flight episodes discarded by a mesh-identity change are COUNTED, not dr
     priv.requestRttConfirms(new Map([[9, { t: Date.now(), raw: 300 }]]), Date.now());
     assert.ok(zd.verifyOwedCount() >= 1, 'fixture guard: a confirmation is owed to the old node 9');
     priv.episodeDwellStart.set('8:rtt-degraded', 1000);
+    // …and a route change of the old node 8 still held back from the log (v0.80.3).
+    const routeLog = (zd as unknown as { routeLog: Map<number, unknown> }).routeLog;
+    routeLog.set(8, { at: Date.now(), held: { n: 1, firstAt: Date.now(), lastAt: Date.now(), lwr: null } });
 
     // Flip the network underneath it, through the real refresh path — the
     // canned controller now reports a different home_id, exactly as a stick
@@ -1550,6 +1554,7 @@ test('in-flight episodes discarded by a mesh-identity change are COUNTED, not dr
     assert.equal(confirmAt.size, 0, 'and its confirmation cooldowns');
     assert.equal(zd.drainVerifyRequests().some((d) => d.confirm), false, 'and its owed confirmations');
     assert.equal(priv.episodeDwellStart.size, 0, 'and its episodes\' dwell starts');
+    assert.equal(routeLog.size, 0, 'and its route changes held back from the log');
   } finally {
     homeOverride = null;
     zd.stop();
@@ -1973,10 +1978,13 @@ test('a departed node discarding its learning is visible IN THE TUI (v0.53.0)', 
     rerouteAt.set(8, Date.now());
     const confirmAt = (zd as unknown as { rttConfirmAt: Map<number, number> }).rttConfirmAt;
     confirmAt.set(8, Date.now());
+    const routeLog = (zd as unknown as { routeLog: Map<number, unknown> }).routeLog;
+    routeLog.set(8, { at: Date.now(), held: { n: 1, firstAt: Date.now(), lastAt: Date.now(), lwr: null } });
     rosterNodes = [NODE7];
     await waitFor(() => zd.events().some((e) => /left the network/.test(e.text)), 4000);
     assert.equal(rerouteAt.has(8), false, 'the departed node takes its reroute stamp with it');
     assert.equal(confirmAt.has(8), false, 'and its confirmation cooldown');
+    assert.equal(routeLog.has(8), false, 'and its route changes held back from the log (v0.80.3)');
     const ev = zd.events().find((e) => /left the network/.test(e.text))!;
     assert.match(ev.text, /node 8/, `the id belongs in the TEXT, frozen at push time: ${ev.text}`);
     assert.match(ev.text, /baselines/, 'the event must name what was discarded');
@@ -2721,6 +2729,93 @@ async function rerouteZd(prefix: string, extra: Record<string, unknown> = {}) {
   return { ha, dir, zd, priv, logged, route, split, direct, failedOver, quietChange,
     stop: () => { zd.stop(); rmSync(dir, { recursive: true, force: true }); } };
 }
+
+test('rtt-degraded is told when our probe last left and how long its answer can take: the probe stamp and the settle span the episode guard uses (v0.80.3)', async () => {
+  for (const [sampleMs, span] of [[80, 30_000], [60_000, 120_000]] as const) {
+    const R = await rerouteZd('zwtui-answer-', { evidenceSampleMs: sampleMs });
+    try {
+      const p = R.zd as unknown as { probeSettleSpanMs: () => number; lastProbeAt: Map<number, number> };
+      assert.equal(p.probeSettleSpanMs(), span, `a ${sampleMs} ms sample: the answer can land ${span} ms after the send`);
+      const at = Date.now() - 1_000;
+      R.zd.noteMeasurementProbe(7, at, 'sweep', 'read');
+      assert.equal(p.lastProbeAt.get(7), at, 'fixture guard: the stamp the detector reads');
+    } finally { R.stop(); }
+  }
+  // The detector's two inputs come from exactly these, on the engine's one call.
+  const here = dirname(fileURLToPath(import.meta.url));
+  const code = readFileSync(resolve(here, '../src/zwave/zwaveData.ts'), 'utf8');
+  assert.match(code, /^ *measuredProbeAt: \(id\) => this\.lastProbeAt\.get\(id\) \?\? null,$/m);
+  assert.match(code, /^ *probeAnswerSpanMs: this\.probeSettleSpanMs\(\),$/m);
+  assert.match(code, /^ *return at == null \? null : at \+ this\.probeSettleSpanMs\(\);$/m, 'the episode settle guard reads the same span');
+});
+
+test('a route change is LOGGED, one line per node per 10 min: the first change of a burst at once, the newest after the spacing, and what is still held at shutdown (v0.80.3)', async () => {
+  const R = await rerouteZd('zwtui-routelog-');
+  try {
+    const lines = () => R.logged.filter((l) => l.startsWith('route: '));
+    R.route(R.quietChange);
+    // The fixture's repeater device is not on its roster, so its node id is not known here.
+    assert.equal(lines().length, 1);
+    assert.match(lines()[0], /^route: node 7 via \d+ at 100k \(was direct at 40k\)$/, 'the real stats path logs it, with the route it left');
+    R.route(R.direct);
+    R.route(R.quietChange);
+    assert.equal(lines().length, 1, 'two more inside the spacing: held back');
+    const p = R.zd as unknown as {
+      routeLog: Map<number, { at: number; held: { n: number; firstAt: number; lastAt: number } | null }>;
+      flushRouteLog: (now: number, force?: boolean) => void;
+      logRouteChange: (id: number, from: unknown, to: unknown, now: number) => void;
+    };
+    const e = p.routeLog.get(7)!;
+    assert.equal(e.held?.n, 2);
+    p.flushRouteLog(e.at + 10 * 60_000 - 1);
+    assert.equal(lines().length, 1, 'not before the spacing has passed');
+    const due = e.at + 10 * 60_000;
+    p.flushRouteLog(due);
+    const last = lines()[1];
+    assert.match(last, /^route: node 7 via \d+ at 100k since \d\d:\d\d:\d\dZ — the newest of 2 changes from \d\d:\d\d:\d\dZ held back by the one-line-per-10-min spacing$/);
+    assert.equal(p.routeLog.get(7)?.held, null, 'and the count starts again');
+    p.flushRouteLog(due + 10 * 60_000);
+    assert.equal(p.routeLog.has(7), false, 'nothing held and the spacing passed: forgotten');
+    // Held, then a change after the spacing: the held one is logged first, in
+    // order, with when the burst began and when its newest change came, and
+    // the new one waits its turn behind the line just written.
+    const r9 = { repeaters: [9], protocolDataRate: 3, rssi: null, repeaterRSSI: [], routeFailedBetween: null };
+    const dir = { repeaters: [], protocolDataRate: 1, rssi: null, repeaterRSSI: [], routeFailedBetween: null };
+    const t = Date.UTC(2026, 11, 3, 18, 40, 0);
+    p.logRouteChange(8, dir, r9, t);
+    p.logRouteChange(8, r9, dir, t + 60_000);
+    p.logRouteChange(8, dir, r9, t + 2 * 60_000);
+    p.logRouteChange(8, r9, dir, t + 3 * 60_000);
+    p.logRouteChange(8, dir, r9, t + 11 * 60_000);
+    assert.deepEqual(lines().slice(2), [
+      'route: node 8 via 9 at 100k (was direct at 9.6k)',
+      'route: node 8 direct at 9.6k since 18:43:00Z — the newest of 3 changes from 18:41:00Z held back by the one-line-per-10-min spacing',
+    ]);
+    assert.equal(p.routeLog.get(8)?.held?.n, 1, 'held: one line per node per spacing');
+    // The evidence sampler's tick logs a held change once its spacing has passed.
+    p.routeLog.set(8, { at: Date.now() - 10 * 60_000, held: { n: 1, firstAt: t + 11 * 60_000, lastAt: t + 11 * 60_000, lwr: r9 } as never });
+    (R.zd as unknown as { sampleEvidence: () => void }).sampleEvidence();
+    assert.equal(lines()[4], 'route: node 8 via 9 at 100k since 18:51:00Z — the newest of 1 change from 18:51:00Z held back by the one-line-per-10-min spacing');
+    // And shutdown logs what is still held.
+    p.logRouteChange(8, r9, dir, Date.now());
+    assert.equal(lines().length, 5);
+  } finally { R.stop(); }
+  assert.match(R.logged.filter((l) => l.startsWith('route: ')).at(-1)!, /^route: node 8 direct at 9\.6k since .* the newest of 1 change /, 'stop() logs the held change');
+});
+
+test('a held route change is logged on the sampler tick even while the stats cache is stale (v0.80.3 review)', async () => {
+  const R = await rerouteZd('zwtui-routelog-stale-');
+  try {
+    const lines = () => R.logged.filter((l) => l.startsWith('route: '));
+    const p = R.zd as unknown as { routeLog: Map<number, unknown>; sampleEvidence: () => void; lastOkAt: number | null };
+    const r9 = { repeaters: [9], protocolDataRate: 3, rssi: null, repeaterRSSI: [], routeFailedBetween: null };
+    const before = lines().length;
+    p.routeLog.set(8, { at: Date.now() - 10 * 60_000, held: { n: 1, firstAt: Date.now() - 60_000, lastAt: Date.now() - 60_000, lwr: r9 } });
+    p.lastOkAt = null; // the wedge guard: this tick takes no sample
+    p.sampleEvidence();
+    assert.equal(lines().length, before + 1, 'the held line is due whether or not the tick samples');
+  } finally { R.stop(); }
+});
 
 test('a SWEEP routed read that fails over is ours: logged, counted into the node\'s reroutes, and kept out of route churn (v0.71.0)', async () => {
   const R = await rerouteZd('zwtui-reroute-');

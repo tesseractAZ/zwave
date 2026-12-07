@@ -56,6 +56,16 @@ test('a clean mesh shows the measured floor, healthy serial, and no correlated d
   assert.ok(/worst 18:00 3\.1%/.test(joined), 'worst diurnal hour surfaced');
 });
 
+test('a channel 2 that copies channel 1 is drawn as =ch1: the cells shown add up to the median beside them (v0.80.3)', () => {
+  const strip = (iv: InterferenceView): string => renderInterference(ctx(120, 30, iv)).map((l) => l.replace(/\x1b\[[0-9;]*m/g, '')).join('\n');
+  const copy = strip(cleanView({ noise: { ...cleanView().noise, channels: [-90, -102, -102, -94], floor: -94, band: 'elevated' } }));
+  assert.match(copy, /ch0 +-90 +ch1 -102 +ch2 =ch1 +ch3 +-94 +median -94 dBm/, 'the copy is marked, the median is of the three readings');
+  const own = strip(cleanView({ noise: { ...cleanView().noise, channels: [-90, -102, -101, -94], floor: -97.5, band: 'clean' } }));
+  assert.match(own, /ch2 -101 +ch3/, 'a channel 2 of its own keeps its reading');
+  const none = strip(cleanView({ noise: { channels: [-128, -128, -128, null], floor: null, real: false, trend: [], trendCoarse: [], trendCoarseMax: [], trendCoarseMin: [], trendCoarseDays: 0, band: 'unknown' } }));
+  assert.match(none, /ch1 -128 +ch2 -128 +ch3 —/, 'with no reading the stand-ins are shown as they are');
+});
+
 test('connected, but every channel a driver stand-in: "no reading", never "not connected" (v0.75.2)', () => {
   const iv = cleanView({ noise: { channels: [-128, -128, 0, null], floor: null, real: false, trend: [], trendCoarse: [], trendCoarseMax: [], trendCoarseMin: [], trendCoarseDays: 0, band: 'unknown' } });
   const joined = renderInterference(ctx(120, 30, iv)).map((l) => l.replace(/\x1b\[[0-9;]*m/g, '')).join('\n');

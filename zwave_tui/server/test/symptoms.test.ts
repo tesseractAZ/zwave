@@ -1,7 +1,7 @@
 import type { SleeperWatch } from '../src/zwave/missedReport';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { detectSymptoms, heldSymptoms, windowTimeoutRate, rttRestartResidue, rttFoldResidue, rttYardstick, RTT_SEED_MAX_MS, RTT_CEILING_MS, RTT_HOLD_MARGIN_MS, DWELL_MS, NODE_DOWN_START_DWELL_MS, NODE_DOWN_START_WINDOW_MS, type DetectInput, type Symptom, type SymptomState } from '../src/zwave/symptoms';
+import { detectSymptoms, heldSymptoms, windowTimeoutRate, rttRestartResidue, rttFoldResidue, rttYardstick, unmeasuredProbeAnswer, RTT_SEED_MAX_MS, RTT_CEILING_MS, RTT_HOLD_MARGIN_MS, PROBE_ANSWER_SPAN_MS, WINDOW_MS, DWELL_MS, NODE_DOWN_START_DWELL_MS, NODE_DOWN_START_WINDOW_MS, type DetectInput, type Symptom, type SymptomState } from '../src/zwave/symptoms';
 import { planEpisodeLifecycle } from '../src/zwave/outcomes';
 import { diffSymptomLog } from '../src/zwave/zwaveData';
 import type { RateNormal, ContNormal, BaselineStore } from '../src/zwave/baselines';
@@ -71,7 +71,7 @@ interface Fixture {
   /** Whether a confirmation probe can reach the node (v0.78.0); absent = no. */
   confirmable?: boolean;
   /** Collects what the detector asks a confirmation for (v0.78.0). */
-  suspects?: { id: number; raw: number }[];
+  suspects?: { id: number; raw: number | null }[];
   /** Collects the nodes whose RTT average is over the line (v0.78.0). */
   overLine?: number[];
   /** The configured sweep cadence (v0.63.0); absent = the sweep is off. */
@@ -79,6 +79,8 @@ interface Fixture {
   /** v0.79.2: our own routed read's failover times, and the driver's start. */
   ownRerouteAt?: Map<number, number>;
   driverStarts?: { from: number; to: number }[];
+  /** v0.80.3: when our last sweep or verification probe left for each node. */
+  probeAt?: Map<number, number>;
 }
 function input(f: Fixture): DetectInput {
   return {
@@ -93,10 +95,11 @@ function input(f: Fixture): DetectInput {
     rateRun: (id) => (f.recent.get(id) ?? []).reduce<RateRun | null>(foldRateRun, null),
     rttSeed: (id) => f.rttSeed?.get(id) ?? null,
     ...(f.confirmable != null ? { rttConfirmable: () => f.confirmable === true } : {}),
-    ...(f.suspects ? { rttSuspect: (id: number, fr: { raw: number }) => { f.suspects!.push({ id, raw: fr.raw }); } } : {}),
+    ...(f.suspects ? { rttSuspect: (id: number, fr: { raw: number | null }) => { f.suspects!.push({ id, raw: fr.raw }); } } : {}),
     ...(f.overLine ? { rttOverLine: (id: number) => { f.overLine!.push(id); } } : {}),
     ...(f.sweepMs != null ? { sweepMs: f.sweepMs } : {}),
     ...(f.ownRerouteAt ? { ownRerouteAt: (id: number) => f.ownRerouteAt!.get(id) ?? null } : {}),
+    ...(f.probeAt ? { measuredProbeAt: (id: number) => f.probeAt!.get(id) ?? null } : {}),
     ...(f.driverStarts !== undefined ? { driverStarts: f.driverStarts } : {}),
     recordingSince: () => T - 30 * 86_400_000,
     sleeperWatch: (n) => f.sleeperWatch?.(n) ?? null,
@@ -1957,4 +1960,184 @@ test('node-down: a death at the driver\'s start on a node auto-ping does not pro
   const r = run(flip, T - MIN, 12);
   assert.equal(r.first, 5, 'raised while it read as listening');
   assert.equal(r.last, true, 'and still raised after its flags changed');
+});
+
+/* ── v0.80.3: our probe answered with no transmission counted ─────────────
+ *
+ * 2.9 % of answered sweeps in the 12-01→12-04 archive counted no transmission
+ * (dTx 0, dRx ≥ 1, the average unchanged), 11.5 % at 40k and 8.1 % at 9.6k.
+ * The hold ran from the last counted round trip only, so it lapsed while the
+ * node was still answering; where the episode's closing burst then found the
+ * node still slow, the pair rule re-armed the slowdown as a new episode.
+ */
+
+test('unmeasuredProbeAnswer: only our own probe\'s answer, after the kept round trip, inside the span, answered with no transmission counted (v0.80.3)', () => {
+  assert.equal(PROBE_ANSWER_SPAN_MS, 30_000);
+  const kept = T;
+  const probe = T + 120 * MIN;
+  const ans = (over: Partial<EvidenceSample> = {}) => ev({ t: probe + 10_000, dTx: 0, dRx: 1, fresh: true, ...over });
+  assert.equal(unmeasuredProbeAnswer(ans(), probe, kept), true);
+  assert.equal(unmeasuredProbeAnswer(ans({ t: probe }), probe, kept), true, 'on the sample stamped at the send');
+  assert.equal(unmeasuredProbeAnswer(ans({ t: probe + PROBE_ANSWER_SPAN_MS }), probe, kept), true, 'at the span\'s end');
+  assert.equal(unmeasuredProbeAnswer(ans({ t: probe + PROBE_ANSWER_SPAN_MS + 1 }), probe, kept), false, 'later: the node\'s own report');
+  assert.equal(unmeasuredProbeAnswer(ans({ t: probe + 90_000 }), probe, kept, 120_000), true, 'the caller\'s span: a slower sample cadence');
+  assert.equal(unmeasuredProbeAnswer(ans({ t: probe - 1 }), probe, kept), false, 'before the probe left');
+  assert.equal(unmeasuredProbeAnswer(ans(), null, kept), false, 'no probe of ours');
+  assert.equal(unmeasuredProbeAnswer(ans({ t: kept + 10_000 }), kept, kept), false, 'the probe that measured the kept round trip');
+  assert.equal(unmeasuredProbeAnswer(ans(), probe, probe + 1), false, 'a probe older than the kept round trip');
+  assert.equal(unmeasuredProbeAnswer(ans({ dTx: 1 }), probe, kept), false, 'a transmission counted: a round trip, not this');
+  assert.equal(unmeasuredProbeAnswer(ans({ dTx: null }), probe, kept), false, 'an unknown count is not a zero');
+  assert.equal(unmeasuredProbeAnswer(ans({ dRx: 0 }), probe, kept), false, 'nothing came back');
+  assert.equal(unmeasuredProbeAnswer(ans({ dRx: null }), probe, kept), false, 'unknown: nothing known to have come back');
+  assert.equal(unmeasuredProbeAnswer(ans({ fresh: false }), probe, kept), false, 'a re-read of cached statistics');
+});
+
+/** slowPair's node (kept reading 410 ms at T+1), then samples answered with no
+ *  transmission counted (the average unchanged at 378.1), and any measured
+ *  round trips; ticks each minute and records what rtt-degraded showed and
+ *  every confirmation asked. */
+function answerRun(answers: number[], o: { probes?: number[]; more?: { t: number; raw: number }[]; to: number; dTx?: number | null; dFlaps?: number; crossings?: number[] }) {
+  const state: SymptomState = new Map();
+  const seen = new Map<number, Symptom | undefined>();
+  const asked: { at: number; raw: number | null }[] = [];
+  const base = trips(350, [{ t: T, raw: 420 }, { t: T + MIN, raw: 410 }, ...(o.more ?? [])]);
+  const ring = [...base, ...answers.map((t) => ev({ t, rtt: 378.1, dTx: o.dTx === undefined ? 0 : o.dTx, dRx: 1, dFlaps: o.dFlaps ?? 0 })),
+    ...(o.crossings ?? []).map((t) => ev({ t, rtt: 378.1, fresh: false, dTx: 0, dRx: 0, dFlaps: 1 }))].sort((a, b) => a.t - b.t);
+  // A measured round trip after an answer is read against the answer's average.
+  let avg: number | null = null;
+  for (const x of ring) { if (x.dTx === 0 && avg != null) x.rtt = avg; else avg = x.rtt; }
+  for (let now = T; now <= o.to; now += MIN) {
+    const suspects: { id: number; raw: number | null }[] = [];
+    const out = detectSymptoms(input({
+      nodes: [node(1), node(6)], recent: new Map([[6, ring.filter((x) => x.t <= now)]]), now,
+      confirmable: true, sweepMs: SWEEP, baselines: unlearned(), suspects,
+      // The engine knows the newest probe sent by `now`.
+      ...(o.probes ? { probeAt: new Map(o.probes.filter((p) => p <= now).slice(-1).map((p) => [6, p] as [number, number])) } : {}),
+    }), state);
+    seen.set(now, out.find((x) => x.kind === 'rtt-degraded'));
+    // The breach's first slow round trip asks one too (v0.78.0); not this.
+    for (const q of suspects) if (now > T + 10 * MIN) asked.push({ at: now, raw: q.raw });
+  }
+  return { at: (t: number) => seen.get(t), asked, state };
+}
+/** Our sweep probe at `t` − 5 s, answered on the sample at `t`. */
+const sweptAt = (...ts: number[]) => ts.map((t) => t - 5_000);
+
+test('rtt-degraded: a held breach whose sweep is answered with no transmission counted is held from that answer, once, and one confirmation is asked (v0.80.3)', () => {
+  const at = T + 120 * MIN;
+  const before = answerRun([at], { to: T + 280 * MIN });
+  assert.equal(before.at(T + 151 * MIN)?.held, true, 'fixture guard: without the probe stamp, held to 1 + 150');
+  assert.equal(before.at(T + 152 * MIN), undefined, 'and lapsed, as in v0.80.2');
+  assert.deepEqual(before.asked, [], 'and nothing is asked');
+  const r = answerRun([at], { probes: sweptAt(at), to: T + 280 * MIN });
+  assert.ok(r.at(at) && r.at(at)!.held === undefined, 'live while the answer is in the window (the average is over the ceiling)');
+  for (const m of [131, 152, 200, 270]) {
+    const h = r.at(T + m * MIN);
+    assert.equal(h?.held, true, `m${m}: held`);
+    assert.equal(h!.sinceMs, T + MIN, `m${m}: the same breach`);
+  }
+  assert.equal(r.at(T + 271 * MIN), undefined, 'the answer plus the sweep cadence plus the margin');
+  // Asked on every tick the answer is in the window, never about a round trip.
+  const ticks = r.asked.map((q) => q.at);
+  assert.deepEqual(ticks, Array.from({ length: WINDOW_MS / MIN + 1 }, (_, i) => at + i * MIN));
+  assert.ok(r.asked.every((q) => q.raw === null), 'no round trip was measured, so the frame carries none');
+  assert.equal(r.state.get('6:rtt-degraded')?.rtt, undefined, 'fixture guard: the kept reading went with the breach');
+});
+
+test('rtt-degraded: the answered-not-measured extension is capped at one per kept reading (v0.80.3)', () => {
+  const a1 = T + 120 * MIN;
+  const a2 = T + 240 * MIN;
+  const r = answerRun([a1, a2], { probes: sweptAt(a1, a2), to: T + 400 * MIN });
+  assert.equal(r.at(T + 270 * MIN)?.held, true);
+  assert.equal(r.at(T + 271 * MIN), undefined, 'a second unmeasured answer does not stretch the hold again');
+  assert.ok(r.asked.every((q) => q.at <= a1 + WINDOW_MS), 'nor asks again');
+});
+
+test('rtt-degraded: a measured round trip after an extension keeps the reading as before, and its own deadline may be extended once more (v0.80.3)', () => {
+  const a1 = T + 120 * MIN;
+  const a2 = T + 320 * MIN;
+  const r = answerRun([a1, a2], { probes: sweptAt(a1, a2), more: [{ t: T + 200 * MIN, raw: 400 }], to: T + 480 * MIN });
+  assert.equal(r.at(T + 350 * MIN)?.held, true, 'held from 200 + 150 = 350 at least');
+  assert.equal(r.at(T + 351 * MIN)?.held, true, 'and past it: the kept reading of 200 was answered at 320');
+  assert.equal(r.at(T + 470 * MIN)?.held, true);
+  assert.equal(r.at(T + 471 * MIN), undefined);
+});
+
+test('rtt-degraded: the node\'s own receive-only report outside the span moves nothing, nor does an answer whose count is unknown (v0.80.3)', () => {
+  const at = T + 120 * MIN;
+  // A report 2 min after our probe: outside the span.
+  const own = answerRun([at], { probes: [at - 2 * MIN], to: T + 160 * MIN });
+  assert.equal(own.at(T + 152 * MIN), undefined, 'lapses as before');
+  assert.deepEqual(own.asked, []);
+  // No probe at all near it.
+  const none = answerRun([at], { probes: [T - 10_000], to: T + 160 * MIN });
+  assert.equal(none.at(T + 152 * MIN), undefined);
+  // The answer's transmission count is unknown (a counter reset).
+  const unknown = answerRun([at], { probes: sweptAt(at), dTx: null, to: T + 160 * MIN });
+  assert.equal(unknown.at(T + 152 * MIN), undefined);
+  assert.deepEqual(unknown.asked, []);
+});
+
+test('rtt-degraded: an answer after a Dead crossing since our probe moves nothing (v0.80.3 review)', () => {
+  // The node went Dead on our probe (a NoAck moves no counter) and its own
+  // report revived it inside the span: that report cannot be told from an answer.
+  const at = T + 120 * MIN;
+  const r = answerRun([at], { probes: sweptAt(at), dFlaps: 1, to: T + 160 * MIN });
+  assert.equal(r.at(T + 151 * MIN)?.held, true);
+  assert.equal(r.at(T + 152 * MIN), undefined, 'lapses as in v0.80.2');
+  assert.deepEqual(r.asked, [], 'and no confirmation is asked: the post-kill hold would keep it from being sent');
+});
+
+test('rtt-degraded: the Dead crossing counts from the probe to the answer, on whichever sample it drained (v0.80.3 review)', () => {
+  const at = T + 120 * MIN; // the probe left 5 s before
+  const between = answerRun([at], { probes: sweptAt(at), crossings: [at - 3_000], to: T + 160 * MIN });
+  assert.equal(between.at(T + 152 * MIN), undefined, 'a crossing on an earlier sample than the answer');
+  assert.deepEqual(between.asked, []);
+  const before = answerRun([at], { probes: sweptAt(at), crossings: [at - 20_000], to: T + 160 * MIN });
+  assert.equal(before.at(T + 152 * MIN)?.held, true, 'a crossing before the probe left does not reject its answer');
+});
+
+test('rtt-degraded: an answer late in the first deadline holds to two cadences plus two margins past the round trip, at most (v0.80.3 review)', () => {
+  // A sweep 29 min late (a long queue, a pause, a probe hold) is still inside
+  // the first deadline (1 + 150); the hold then runs 150 min from its answer.
+  const a1 = T + 150 * MIN;
+  const a2 = T + 270 * MIN;
+  const r = answerRun([a1, a2], { probes: sweptAt(a1, a2), to: T + 320 * MIN });
+  assert.equal(r.at(T + 300 * MIN)?.held, true, '299 min past the round trip at T+1');
+  assert.equal(r.at(T + 301 * MIN), undefined, 'and no further: the second answer changes nothing');
+});
+
+test('rtt-degraded: the answer span is the caller\'s — a slower evidence cadence widens it (v0.80.3 review)', () => {
+  const at = T + 120 * MIN;
+  const run = (span?: number): boolean => {
+    const state: SymptomState = new Map();
+    const ring = [...trips(350, [{ t: T, raw: 420 }, { t: T + MIN, raw: 410 }]), ev({ t: at, rtt: 378.1, dTx: 0, dRx: 1 })];
+    let held = false;
+    for (let now = T; now <= T + 200 * MIN; now += MIN) {
+      const out = detectSymptoms({ ...input({ nodes: [node(1), node(6)], recent: new Map([[6, ring.filter((x) => x.t <= now)]]), now, confirmable: true, sweepMs: SWEEP, baselines: unlearned(), probeAt: new Map([[6, at - 90_000]]) }), ...(span != null ? { probeAnswerSpanMs: span } : {}) }, state);
+      if (now === T + 200 * MIN) held = out.find((x) => x.kind === 'rtt-degraded')?.held === true;
+    }
+    return held;
+  };
+  assert.equal(run(), false, 'fixture guard: 90 s is outside the default 30 s span');
+  assert.equal(run(120_000), true, 'inside a 120 s span (a 60 s evidence cadence)');
+});
+
+test('rtt-degraded: inside a deadline an unmeasured answer moved, a lone normal round trip owes one confirmation (v0.80.3 review)', () => {
+  const a1 = T + 120 * MIN;
+  const r = answerRun([a1], { probes: sweptAt(a1), more: [{ t: T + 200 * MIN, raw: 100 }], to: T + 205 * MIN });
+  assert.ok(r.asked.some((q) => q.at === T + 200 * MIN && q.raw != null && q.raw < 300), 'the normal round trip past the first deadline is asked about');
+  assert.equal(r.state.get('6:rtt-degraded')?.rttDoubt?.kind, 'normal');
+});
+
+test('rtt-degraded: nothing is extended with the sweep off — no hold to extend (v0.80.3)', () => {
+  const at = T + 120 * MIN;
+  const state: SymptomState = new Map();
+  const ring = [...trips(350, [{ t: T, raw: 420 }, { t: T + MIN, raw: 410 }]), ev({ t: at, rtt: 378.1, dTx: 0, dRx: 1 })];
+  let held = false;
+  for (let now = T; now <= T + 140 * MIN; now += MIN) {
+    const out = detectSymptoms(input({ nodes: [node(1), node(6)], recent: new Map([[6, ring.filter((x) => x.t <= now)]]), now, confirmable: true, baselines: unlearned(), probeAt: new Map([[6, at - 5_000]]) }), state);
+    if (now > at + WINDOW_MS && out.some((x) => x.kind === 'rtt-degraded')) held = true;
+  }
+  assert.equal(held, false);
 });
