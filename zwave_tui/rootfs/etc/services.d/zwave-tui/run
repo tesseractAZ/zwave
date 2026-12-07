@@ -9,79 +9,68 @@
 # ==============================================================================
 set -e
 
+# ── Options ──────────────────────────────────────────────────────────────────
+# Read from the file the Supervisor writes at every start of the add-on
+# (v0.80.4). `bashio::config` asks the Supervisor's API for them over TCP with
+# SUPERVISOR_TOKEN, a route the Supervisor has deprecated: where it issues no
+# token, every option would be unreadable.
+OPTIONS=/data/options.json
+# No options, no start: `export X="$(…)"` hides a failed read from `set -e`, and
+# an unread AUTH_ENABLED is the login gate off.
+if ! jq -e 'type == "object"' "${OPTIONS}" >/dev/null 2>&1; then
+  bashio::exit.nok "${OPTIONS} is missing or is not a JSON object — not starting without the add-on's options"
+fi
+# opt KEY   the option's value; a cleared or absent one is the empty string.
+opt() { jq -r --arg k "$1" '.[$k] | if . == null then "" else . end' "${OPTIONS}"; }
+# flag KEY  1 when the option is on, else 0. The server's flags are numeric.
+flag() { jq -r --arg k "$1" 'if .[$k] == true then 1 else 0 end' "${OPTIONS}"; }
+
 # ── Logging + live refresh cadence ───────────────────────────────────────────
-export LOG_LEVEL="$(bashio::config 'log_level')"
-export SIGNAL_DISPLAY="$(bashio::config 'signal_display')"
+export LOG_LEVEL="$(opt 'log_level')"
+export SIGNAL_DISPLAY="$(opt 'signal_display')"
 # The server reads intervals in milliseconds; the HA options are seconds.
-export REFRESH_INTERVAL_MS="$(( $(bashio::config 'refresh_interval') * 1000 ))"
-export ROUTE_POLL_INTERVAL_MS="$(( $(bashio::config 'route_poll_interval') * 1000 ))"
+export REFRESH_INTERVAL_MS="$(( $(opt 'refresh_interval') * 1000 ))"
+export ROUTE_POLL_INTERVAL_MS="$(( $(opt 'route_poll_interval') * 1000 ))"
 
 # ── Z-Wave JS connection ─────────────────────────────────────────────────────
 # Empty ZWAVE_ENTRY_ID ⇒ the data layer auto-discovers it via config_entries/get.
-export ZWAVE_ENTRY_ID="$(bashio::config 'zwave_entry_id')"
-export HA_WS_URL="$(bashio::config 'ha_ws_url')"
+export ZWAVE_ENTRY_ID="$(opt 'zwave_entry_id')"
+export HA_WS_URL="$(opt 'ha_ws_url')"
 # v0.13 read-only driver-WS telemetry (empty = disabled). Never used for actions.
-export DRIVER_WS_URL="$(bashio::config 'driver_ws_url')"
+export DRIVER_WS_URL="$(opt 'driver_ws_url')"
 
 # ── Telnet "control-room" TUI ────────────────────────────────────────────────
-# bashio bool dance — a plain `export FOO=$(bashio::config 'foo')` yields the
-# literal strings "true"/"false", so the knob must be reduced to 1/0 here.
-# OMITTING the export entirely makes the option DEAD (server only ever sees its
-# code default). Every bool option below gets this treatment.
-if bashio::config.true 'ssh_enabled'; then
-  export SSH_ENABLED=1
-else
-  export SSH_ENABLED=0
-fi
+# A bool option goes through `flag`: `opt` yields the literal strings
+# "true"/"false", and the server reads 1/0. OMITTING the export entirely makes
+# the option DEAD (the server only ever sees its code default).
+export SSH_ENABLED="$(flag 'ssh_enabled')"
 
 # ── Self-healing (auto-ping) ────────────────────────────────────────────────
-# Same bool dance as every other flag: omitting the export makes the option DEAD
-# (the server would only ever see its code default, which is `false`).
-if bashio::config.true 'auto_ping_enabled'; then
-  export AUTO_PING_ENABLED=1
-else
-  export AUTO_PING_ENABLED=0
-fi
-export AUTO_PING_AFTER_MS="$(( $(bashio::config 'auto_ping_after_min') * 60000 ))"
-export AUTO_PING_MAX_ATTEMPTS="$(bashio::config 'auto_ping_max_attempts')"
-export AUTO_PING_STALE_MS="$(( $(bashio::config 'auto_ping_stale_min') * 60000 ))"
+export AUTO_PING_ENABLED="$(flag 'auto_ping_enabled')"
+export AUTO_PING_AFTER_MS="$(( $(opt 'auto_ping_after_min') * 60000 ))"
+export AUTO_PING_MAX_ATTEMPTS="$(opt 'auto_ping_max_attempts')"
+export AUTO_PING_STALE_MS="$(( $(opt 'auto_ping_stale_min') * 60000 ))"
 
 # ── Refresh trial (v0.75.0, DESIGN §3.5) ─────────────────────────────────────
-# Same bool dance. Also requires write actions and a running auto-ping, which
-# the server checks itself; this only carries the owner's switch.
-if bashio::config.true 'refresh_trial_enabled'; then
-  export REFRESH_TRIAL_ENABLED=1
-else
-  export REFRESH_TRIAL_ENABLED=0
-fi
+# Also requires write actions and a running auto-ping, which the server checks
+# itself; this only carries the owner's switch.
+export REFRESH_TRIAL_ENABLED="$(flag 'refresh_trial_enabled')"
 
 # ── Write-action safety gates ────────────────────────────────────────────────
-if bashio::config.true 'write_actions_enabled'; then
-  export WRITE_ACTIONS_ENABLED=1
-else
-  export WRITE_ACTIONS_ENABLED=0
-fi
+export WRITE_ACTIONS_ENABLED="$(flag 'write_actions_enabled')"
 
 # ── TUI login gate ───────────────────────────────────────────────────────────
 # Username/password auth for DIRECT (non-ingress) telnet + console access.
 # Access via the HA sidebar is already HA-authenticated, so it skips the gate
 # unless auth_require_on_ingress is set.
-if bashio::config.true 'auth_enabled'; then
-  export AUTH_ENABLED=1
-else
-  export AUTH_ENABLED=0
-fi
-if bashio::config.true 'auth_require_on_ingress'; then
-  export AUTH_REQUIRE_ON_INGRESS=1
-else
-  export AUTH_REQUIRE_ON_INGRESS=0
-fi
-export AUTH_MAX_ATTEMPTS="$(bashio::config 'auth_max_attempts')"
-export AUTH_IDLE_LOCK_MIN="$(bashio::config 'auth_idle_lock_min')"
-# The `users` list is a structured option; lift it straight from options.json as
-# compact JSON (bashio bundles jq). The server parses ZWAVE_USERS as a JSON array
-# of {username,password}. Fall back to an empty array if the key is absent.
-export ZWAVE_USERS="$(jq -c '.users // []' /data/options.json 2>/dev/null || echo '[]')"
+export AUTH_ENABLED="$(flag 'auth_enabled')"
+export AUTH_REQUIRE_ON_INGRESS="$(flag 'auth_require_on_ingress')"
+export AUTH_MAX_ATTEMPTS="$(opt 'auth_max_attempts')"
+export AUTH_IDLE_LOCK_MIN="$(opt 'auth_idle_lock_min')"
+# The `users` list is a structured option: compact JSON, an empty array if the
+# key is absent. The server parses ZWAVE_USERS as a JSON array of
+# {username,password}.
+export ZWAVE_USERS="$(jq -c '.users // []' "${OPTIONS}" 2>/dev/null || echo '[]')"
 
 # ── Hard-coded runtime paths (dual-stack :: bind for HTTP + SSH) ──────────────
 export PORT=8788
@@ -124,15 +113,11 @@ export TRIAL_PATH=/data/refresh_trial.json
 # The add-on's log and the driver's log stream, in daily files in the add-on's
 # config folder (/addon_configs/<slug>/logs on the host). Finished days are
 # backed up; today's file is not (config.yaml backup_exclude, backup_pre,
-# backup_post). 0 days = off. Same bool dance for the driver stream.
+# backup_post). 0 days = off.
 export LOG_ARCHIVE_DIR=/config/logs
-export LOG_ARCHIVE_DAYS="$(bashio::config 'log_archive_days')"
-export LOG_ARCHIVE_MAX_MB="$(bashio::config 'log_archive_max_mb')"
-if bashio::config.true 'log_archive_driver'; then
-  export LOG_ARCHIVE_DRIVER=1
-else
-  export LOG_ARCHIVE_DRIVER=0
-fi
+export LOG_ARCHIVE_DAYS="$(opt 'log_archive_days')"
+export LOG_ARCHIVE_MAX_MB="$(opt 'log_archive_max_mb')"
+export LOG_ARCHIVE_DRIVER="$(flag 'log_archive_driver')"
 # The backup hold (v0.76.0): backup_pre creates it and backup_post removes it,
 # and housekeeping renames and deletes nothing while it is fresh. /tmp is
 # outside every backed-up folder and starts empty in every new container. The
@@ -140,8 +125,10 @@ fi
 # environment.
 export LOG_ARCHIVE_HOLD=/tmp/zwave-tui-backup.hold
 
-# SUPERVISOR_TOKEN is injected automatically by the HA Supervisor (unlocked by
-# homeassistant_api: true) — the Node process inherits it. Do NOT export it.
+# SUPERVISOR_SOCKET (the Supervisor's Unix socket, the way to Home Assistant
+# since v0.80.4) and SUPERVISOR_TOKEN (the fallback where there is no socket) are
+# set by the Supervisor, unlocked by homeassistant_api: true; the Node process
+# inherits both. Do NOT export either.
 
 bashio::log.info "Starting Z-Wave TUI on :${PORT} (ssh=${SSH_ENABLED}:${SSH_PORT})…"
 

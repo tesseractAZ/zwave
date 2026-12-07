@@ -26,6 +26,7 @@
 import type { DataProvider } from './types';
 import { buildRecommendation } from './zwave/recommendation';
 import { ROUTE_FAIL_RING } from './zwave/evidenceStore';
+import { socketFetch, type FetchLike } from './ha/supervisorSocket';
 
 // (constants below are re-exported through index.ts's startup banner too)
 
@@ -103,14 +104,18 @@ export function routeFailureTally(data: DataProvider, now: number): RouteFailure
 
 export interface HaStatesOptions {
   data: DataProvider;
-  /** Base of HA's REST API. Absent (bare dev) ⇒ the publisher no-ops. */
+  /** Base of HA's REST API. Defaults to the Supervisor's proxy to it. */
   baseUrl?: string;
+  /** The Supervisor's Unix socket (v0.80.4). Set ⇒ every post goes over it and
+   *  carries no token. Neither it nor a token (bare dev) ⇒ the publisher
+   *  no-ops. */
+  socketPath?: string | null;
   token?: string;
   /** The add-on logger, or any bare sink. `warn` is used when the caller has
    *  one: a publish failure is the one line here that must outlive
    *  `log_level: warning` (v0.66.1). */
   log?: ((msg: string) => void) & { warn?: (msg: string) => void };
-  fetchImpl?: typeof fetch;
+  fetchImpl?: FetchLike;
   intervalMs?: number;
   /** The master gate (v0.72.0): the recommendation names a verb only when the
    *  operator could run it. */
@@ -409,10 +414,6 @@ export function buildStates(data: DataProvider, now: number = Date.now(), bo: Bu
   ];
 }
 
-/**
- * Start the publisher. Returns a stop handle; no-ops without a token, so bare
- * dev and the test suite never reach the network.
- */
 /** The reason a refusal gives, if it gives one (v0.69.0). A bare "HTTP 400"
  *  took a full investigation to identify as the Supervisor's own "System is not
  *  ready with state: shutdown" during a host reboot — the answer was in the body
@@ -472,12 +473,22 @@ export function healthConclusions(data: DataProvider, now: number, bo: BuildOpts
   };
 }
 
+/**
+ * Start the publisher. Returns a stop handle; no-ops with neither the
+ * Supervisor's socket nor a token, so bare dev and the test suite never reach
+ * the network.
+ */
 export function startHaStates(
   opts: HaStatesOptions,
 ): { stop: () => void; publishNow: () => Promise<void> } {
   const log: NonNullable<HaStatesOptions['log']> = opts.log ?? ((): void => {});
-  const doFetch = opts.fetchImpl ?? fetch;
+  const doFetch: FetchLike = opts.fetchImpl ?? (opts.socketPath ? socketFetch(opts.socketPath) : fetch);
   const base = opts.baseUrl ?? 'http://supervisor/core/api';
+  // The socket identifies the add-on, so a post over it carries no token.
+  const headers: Record<string, string> = {
+    ...(opts.socketPath ? {} : { authorization: `Bearer ${opts.token}` }),
+    'content-type': 'application/json',
+  };
   const startedAt = opts.startedAt ?? Date.now();
   const clock = opts.clock ?? ((): number => performance.now());
   let lastErr: string | null = null;
@@ -487,7 +498,7 @@ export function startHaStates(
   let failingSince = 0;
 
   const publishOnce = async (): Promise<void> => {
-    if (!opts.token) return;
+    if (!opts.socketPath && !opts.token) return;
     // Not before the first roster (v0.76.1): with no node loaded every count is
     // 0, and the engine sensor read "0 unmeasured of 0" for ~30 s at each boot.
     // Not before the symptom engine's first tick either (v0.79.3): until then
@@ -504,7 +515,7 @@ export function startHaStates(
       try {
         const res = await doFetch(`${base}/states/${s.entity}`, {
           method: 'POST',
-          headers: { authorization: `Bearer ${opts.token}`, 'content-type': 'application/json' },
+          headers,
           body: JSON.stringify({ state: s.state, attributes: s.attrs }),
           signal: AbortSignal.timeout(HA_STATE_PUBLISH_TIMEOUT_MS),
         });

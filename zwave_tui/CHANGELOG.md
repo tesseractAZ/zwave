@@ -1,5 +1,42 @@
 # Changelog
 
+## 0.80.4
+
+The add-on reaches Home Assistant over the Supervisor's Unix socket, and reads
+its own options from the file the Supervisor writes at each start. Both used to
+go over TCP with `SUPERVISOR_TOKEN`, a route the Supervisor has deprecated; with
+no token the add-on could neither read its options nor connect. No option
+changes, nothing changes on screen, and the stored files keep their format.
+
+### Changed — Home Assistant is reached over the Supervisor's Unix socket
+
+- Where the Supervisor sets `SUPERVISOR_SOCKET`, the WebSocket and the six
+  published entities both go over that socket. The socket identifies the add-on,
+  and no token is sent on it.
+- Where there is no socket, the token is used as before. An `ha_ws_url` that
+  names a host other than `supervisor` is also dialled as before.
+- A socket that fails is retried as any lost connection is. The add-on never
+  falls back from it to the token.
+- The start line and the `connected to …` line in the add-on log name the
+  address in use: `ws+unix:/run/supervisor/api/supervisor.sock:/core/websocket`
+  on the reference install.
+
+### Changed — options are read from /data/options.json
+
+- The start script read each option with `bashio::config`, which asks the
+  Supervisor's API over TCP. That request, not the WebSocket, is what the
+  Supervisor's log reported as `called the Supervisor API over TCP` at each new
+  version.
+- If the options file is missing or unreadable, the add-on logs why and does not
+  start: with no options to read, the login gate would be off.
+
+### Tests
+
+- 2,096 tests, 21 new: 15 in `supervisorSocket.test.ts`, which run both
+  transports over a real socket file, and 6 in `runScript.test.ts`, which run
+  the start script itself. 2,365 mutation-harness entries (19 labelled
+  equivalent): 32 new.
+
 ## 0.80.3
 
 A slow node's `rtt-degraded` hold no longer lapses because one of the add-on's

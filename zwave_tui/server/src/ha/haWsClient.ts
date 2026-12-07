@@ -23,16 +23,20 @@
  *      still registers it when it gets to it.
  *
  * Auth handshake: on connect HA sends `{type:'auth_required'}`; we reply with
- * `{type:'auth', access_token: SUPERVISOR_TOKEN}` and wait for `{type:'auth_ok'}`.
+ * `{type:'auth', access_token}` and wait for `{type:'auth_ok'}`. Over the
+ * Supervisor's Unix socket (v0.80.4) the message is still required and its token
+ * is not read, so none is sent.
  *
  * Resilience: application-level heartbeat (WS ping/pong) terminates a wedged
- * session, and the socket auto-reconnects with capped exponential backoff. When
- * `SUPERVISOR_TOKEN` is absent (running the server locally for dev without the
- * token file) the client is a safe no-op: `start()` logs once, `ready()` is
- * false, and `send()`/`subscribe()` reject with a clear message.
+ * session, and the socket auto-reconnects with capped exponential backoff. With
+ * neither the Supervisor's socket nor a token (running the server locally for
+ * dev without the token file) the client is a safe no-op: `start()` logs once,
+ * `ready()` is false, and `send()`/`subscribe()` reject with a clear message.
  *
- * Production reads `process.env.HA_WS_URL` (default `ws://supervisor/core/websocket`)
- * and `process.env.SUPERVISOR_TOKEN` (auto-injected by Supervisor). For local
+ * Production reads `process.env.HA_WS_URL` (default `ws://supervisor/core/websocket`).
+ * That address is the Supervisor's, and where the Supervisor offers a Unix
+ * socket it is reached over the socket (supervisorSocket.ts); otherwise, and for
+ * any other address, with `process.env.SUPERVISOR_TOKEN`. For local
  * dev outside the container, set `DEV_HA_WS_URL` and `DEV_HA_TOKEN` (or
  * `DEV_HA_TOKEN_FILE`) to point at your own HA instance — nothing about a
  * specific machine is hard-coded.
@@ -40,6 +44,7 @@
 
 import WebSocket from 'ws';
 import { readFileSync } from 'node:fs';
+import { supervisorWsAddress } from './supervisorSocket';
 
 const DEFAULT_TIMEOUT_MS = 10_000;
 const HEARTBEAT_MS = 30_000;
@@ -51,6 +56,9 @@ const STABLE_AFTER_MS = 60_000;
 const MAX_BACKOFF_MS = 30_000;
 /** How long a socket may take to open and authenticate before it is terminated. */
 const AUTH_TIMEOUT_MS = 15_000;
+/** What the auth message carries over the Supervisor's Unix socket, where the
+ *  socket identifies the add-on and the token is not read (v0.80.4). */
+const SOCKET_ACCESS_TOKEN = 'supervisor-socket';
 
 /** Minimal shape of an inbound HA WebSocket frame. */
 export interface HaMessage {
@@ -84,6 +92,9 @@ export interface HaWsClientOptions {
   url?: string;
   /** Override the bearer token. Defaults to env `SUPERVISOR_TOKEN` then the dev token file. */
   token?: string | null;
+  /** The Supervisor's Unix socket (v0.80.4), used in place of the token when
+   *  the URL is the Supervisor's own. Null or absent ⇒ the URL is dialled. */
+  socketPath?: string | null;
   /** Line logger (defaults to a no-op). */
   log?: Logger;
   /** How long a socket may take to open and authenticate before it is
@@ -221,6 +232,8 @@ function resolveUrl(explicit?: string): string {
 
 class HaWebSocketClient implements HaWsClient {
   private readonly url: string;
+  /** The Supervisor's Unix socket, when that is how the URL is reached. */
+  private readonly socketAddress: string | null;
   private readonly token: string | null;
   private readonly log: Logger;
   private readonly authTimeoutMs: number;
@@ -257,17 +270,24 @@ class HaWebSocketClient implements HaWsClient {
   private readonly readyCallbacks = new Set<() => void>();
 
   constructor(opts: HaWsClientOptions = {}) {
-    this.url = resolveUrl(opts.url);
+    const url = resolveUrl(opts.url);
+    this.socketAddress = supervisorWsAddress(url, opts.socketPath);
+    this.url = this.socketAddress ?? url;
     this.token = resolveToken(opts.token);
     this.log = opts.log ?? (() => {});
     this.authTimeoutMs = opts.authTimeoutMs ?? AUTH_TIMEOUT_MS;
   }
 
+  /** Whether there is a way in: the Supervisor's socket, or a token. */
+  private configured(): boolean {
+    return this.socketAddress != null || this.token != null;
+  }
+
   start(): void {
-    if (this.token == null) {
+    if (!this.configured()) {
       if (!this.warnedNoToken) {
         this.warnedNoToken = true;
-        this.log('SUPERVISOR_TOKEN absent — HA WS client is a no-op (dev mode)');
+        this.log('no Supervisor socket or token — HA WS client is a no-op (dev mode)');
       }
       return;
     }
@@ -504,9 +524,10 @@ class HaWebSocketClient implements HaWsClient {
   }
 
   private sendAuth(): void {
-    if (!this.ws || this.token == null) return;
+    if (!this.ws || !this.configured()) return;
     try {
-      this.ws.send(JSON.stringify({ type: 'auth', access_token: this.token }));
+      const token = this.socketAddress != null ? SOCKET_ACCESS_TOKEN : this.token;
+      this.ws.send(JSON.stringify({ type: 'auth', access_token: token }));
     } catch (e) {
       this.log(`failed to send auth: ${errMsg(e)}`);
     }
@@ -664,8 +685,8 @@ class HaWebSocketClient implements HaWsClient {
   /** Resolve once authenticated; rejects on timeout / unconfigured / stopped. */
   private waitReady(timeoutMs: number): Promise<void> {
     if (this.authenticated) return Promise.resolve();
-    if (this.token == null) {
-      return Promise.reject(new Error('HA WS client not configured (SUPERVISOR_TOKEN absent)'));
+    if (!this.configured()) {
+      return Promise.reject(new Error('HA WS client not configured (no Supervisor socket or token)'));
     }
     if (this.stopped) return Promise.reject(new Error('HA WS client stopped'));
     if (!this.started) this.start();

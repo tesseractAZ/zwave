@@ -23,6 +23,7 @@ import { createLogger } from './logger';
 import { createAuth, ingressRedirectTarget, isAllowedOrigin, isSupervisorSource, pinSupervisorAddress } from './auth';
 import { createAuthPolicy, describeSshAuth } from './auth/loginPolicy';
 import { createHaWsClient } from './ha/haWsClient';
+import { supervisorWsAddress } from './ha/supervisorSocket';
 import { createZwaveData } from './zwave/zwaveData';
 import { logGapNote } from './zwave/driverWsClient';
 import { createActionRunner, NOT_SENT } from './zwave/zwaveActions';
@@ -62,18 +63,22 @@ async function main(): Promise<void> {
   /** When this run began (v0.72.0): symptom dwell state is in memory, so the
    *  recommendation's persistence clock starts here, and says so. */
   const bootedAt = Date.now();
-  log(`Z-Wave TUI v${config.version} starting — HA ${config.haWsUrl}`);
+  log(`Z-Wave TUI v${config.version} starting — HA ${supervisorWsAddress(config.haWsUrl, config.supervisorSocket) ?? config.haWsUrl}`);
+  // Run by the Supervisor, which gives the add-on its socket, a token, or both.
+  const underSupervisor = config.supervisorSocket != null || Boolean(config.supervisorToken);
   // Which AppArmor profile is in force (v0.74.4): a rejected profile is
   // otherwise silent. Only a Supervisor-run add-on is expected to enforce.
   {
     const aa = appArmorLabel();
-    if (aa.enforcing || !config.supervisorToken) log(`security: AppArmor ${aa.label}`);
+    if (aa.enforcing || !underSupervisor) log(`security: AppArmor ${aa.label}`);
     else log.warn(`security: AppArmor ${aa.label} — the add-on's own profile is not in force (apparmor.txt, LOADING)`);
   }
 
-  // 1) HA Core WebSocket (SUPERVISOR_TOKEN auth; no-ops if unconfigured in dev).
+  // 1) HA Core WebSocket (the Supervisor's Unix socket, or SUPERVISOR_TOKEN auth
+  //    where there is none; no-ops if unconfigured in dev).
   const client = createHaWsClient({
     url: config.haWsUrl,
+    socketPath: config.supervisorSocket,
     token: config.supervisorToken ?? null,
     log,
   });
@@ -422,15 +427,16 @@ async function main(): Promise<void> {
   // policy belongs to the person being woken up. See haStates.ts.
   const haStates = startHaStates({
     data: provider,
+    socketPath: config.supervisorSocket,
     token: config.supervisorToken,
     log,
     // v0.72.0: the recommendation names a verb only when the operator could run it.
     writeActions: config.writeActions,
     startedAt: bootedAt,
   });
-  log(config.supervisorToken
+  log(underSupervisor
     ? `HA states: publishing ${ENTITY_DEGRADED} + 5 sensors every ${HA_STATE_PUBLISH_MS / 1000}s`
-    : 'HA states: no SUPERVISOR_TOKEN — engine conclusions stay local (bare dev)');
+    : 'HA states: no Supervisor socket or token — engine conclusions stay local (bare dev)');
 
   // 8) Graceful shutdown — stop the transports, timers, and sockets in order.
   let closing = false;
