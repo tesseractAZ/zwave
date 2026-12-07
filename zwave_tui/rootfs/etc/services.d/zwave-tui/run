@@ -16,7 +16,7 @@ set -e
 # token, every option would be unreadable.
 OPTIONS=/data/options.json
 # No options, no start: `export X="$(…)"` hides a failed read from `set -e`, and
-# an unread flag would then be off, the login gate (AUTH_ENABLED) among them.
+# an unread AUTH_ENABLED is the login gate off.
 if ! jq -e 'type == "object"' "${OPTIONS}" >/dev/null 2>&1; then
   bashio::exit.nok "${OPTIONS} is missing or is not a JSON object — not starting without the add-on's options"
 fi

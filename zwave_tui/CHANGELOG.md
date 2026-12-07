@@ -28,14 +28,14 @@ changes, nothing changes on screen, and the stored files keep their format.
   Supervisor's log reported as `called the Supervisor API over TCP` at each new
   version.
 - If the options file is missing or unreadable, the add-on logs why and does not
-  start. A switch it could not read would be off, the login gate among them.
+  start: with no options to read, the login gate would be off.
 
 ### Tests
 
 - 2,096 tests, 21 new: 15 in `supervisorSocket.test.ts`, which run both
   transports over a real socket file, and 6 in `runScript.test.ts`, which run
-  the start script itself. 2,363 mutation-harness entries (19 labelled
-  equivalent): 30 new.
+  the start script itself. 2,365 mutation-harness entries (19 labelled
+  equivalent): 32 new.
 
 ## 0.80.3
 

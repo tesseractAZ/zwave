@@ -22,8 +22,9 @@ import { fileURLToPath } from 'node:url';
 const here = dirname(fileURLToPath(import.meta.url));
 const RUN = readFileSync(resolve(here, '../../rootfs/etc/services.d/zwave-tui/run'), 'utf8');
 
-/** Every option config.yaml declares, each at a value that is not its default
- *  and differs from every other, so a swapped key cannot pass. */
+/** Every option config.yaml declares. No two numbers or texts are the same, so
+ *  one read under another's key cannot pass; the switches have a test of their
+ *  own for that. */
 const OPTIONS: Record<string, unknown> = {
   signal_display: 'rssi',
   write_actions_enabled: true,
@@ -130,14 +131,12 @@ test('run script (v0.80.4): every option reaches the server from options.json', 
   assert.deepEqual(JSON.parse(env.ZWAVE_USERS), OPTIONS.users, 'the login list, character for character');
 });
 
-test('run script (v0.80.4): each switch is 1 when on and 0 when off', () => {
+test('run script (v0.80.4): each switch is its own: turned on alone, it is 1 and every other is 0', () => {
   const flags = Object.keys(OPTIONS).filter((k) => typeof OPTIONS[k] === 'boolean');
   assert.equal(flags.length, 7, 'fixture guard');
-  const on = started({ ...OPTIONS, ...Object.fromEntries(flags.map((k) => [k, true])) });
-  const off = started({ ...OPTIONS, ...Object.fromEntries(flags.map((k) => [k, false])) });
-  for (const k of flags) {
-    assert.equal(on[k.toUpperCase()], '1', `${k} on`);
-    assert.equal(off[k.toUpperCase()], '0', `${k} off`);
+  for (const on of flags) {
+    const env = started({ ...OPTIONS, ...Object.fromEntries(flags.map((k) => [k, k === on])) });
+    for (const k of flags) assert.equal(env[k.toUpperCase()], k === on ? '1' : '0', `${k} with only ${on} on`);
   }
 });
 

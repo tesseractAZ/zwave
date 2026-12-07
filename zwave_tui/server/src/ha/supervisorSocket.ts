@@ -78,6 +78,12 @@ export function socketFetch(socketPath: string): FetchLike {
       });
     });
     req.on('error', fail);
+    // With no listener, node drops an upgraded connection without an error, and
+    // the promise would never settle.
+    req.on('upgrade', (_res, sock) => {
+      sock.destroy();
+      fail(new Error('unexpected upgrade'));
+    });
     req.end(body);
   });
 }

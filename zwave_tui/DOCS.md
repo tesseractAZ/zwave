@@ -4880,8 +4880,8 @@ every start, and the run script reads that file with `jq`. Until v0.80.4 it
 called `bashio::config`, which asks the Supervisor's API over TCP with
 `SUPERVISOR_TOKEN` (§12.3.2): with no token, no option could be read. If the file
 is missing or is not a JSON object the script logs why and does not start the
-server, because a switch it could not read would be off, the login gate
-(`auth_enabled`) among them. `test/runScript.test.ts` runs the script itself.
+server, because the login gate (`auth_enabled`) reads as off when it cannot be
+read. `test/runScript.test.ts` runs the script itself.
 
 The load-bearing subtlety is how booleans cross the boundary. `opt`, which reads
 a text or number option, yields the literal strings `"true"`/`"false"` for a
@@ -4942,7 +4942,7 @@ experiment, not an admission.
 | `auto_ping_max_attempts` | `3` | `int(1,10)` | `AUTO_PING_MAX_ATTEMPTS` | `config.autoPing.maxAttempts` | Probes per dead episode, then the node is left to the human path. Each unanswered ping is followed by one routed read when the node has a switch/light value to read, withheld after two read revivals of the node in 24 h (v0.70.0). Recovery resets the budget. |
 | `auto_ping_stale_min` | `120` | `int(0,1440)` | `AUTO_PING_STALE_MS` (run script ×60000) | `config.autoPing.staleMs` | Liveness sweep cadence: each listening non-Dead node is probed once per this interval, chatty or not — by one routed read since v0.71.0, a NoOp ping where it has no switch/light value; `0` disables the liveness lane. One probe per tick, stalest first. |
 | `driver_ws_url` | `ws://core-zwave-js:3000` | `str?` | `DRIVER_WS_URL` | `config.driverWsUrl` (`\|\| null`) | **Empty ⇒ disabled.** Strictly read-only telemetry. |
-| `ha_ws_url` | `ws://supervisor/core/websocket` | `str?` | `HA_WS_URL` | `config.haWsUrl` | The data layer authenticates only as this add-on, through the Supervisor (§12.3.2; no option supplies another login), so the URL must reach this Home Assistant's Core. Never the driver socket (that is `driver_ws_url`): the data layer speaks HA's `zwave_js/*` commands, which zwave-js-server does not serve. |
+| `ha_ws_url` | `ws://supervisor/core/websocket` | `str?` | `HA_WS_URL` | `config.haWsUrl` | The data layer authenticates only as this add-on (no option supplies another login; a host other than `supervisor` is sent the add-on's `SUPERVISOR_TOKEN`, §12.3.2), so the URL must reach this Home Assistant's Core. Never the driver socket (that is `driver_ws_url`): the data layer speaks HA's `zwave_js/*` commands, which zwave-js-server does not serve. |
 | `log_archive_days` | `14` | `int(0,60)` | `LOG_ARCHIVE_DAYS` | `config.logArchive.days` | Days the durable log archive keeps, today included (§12.9); `0` turns it off and deletes the files it wrote, hourly until none is left. Absent env ⇒ `0` (off). |
 | `log_archive_driver` | `true` | `bool` | `LOG_ARCHIVE_DRIVER` (numeric-bool) | `config.logArchive.driver` | Also archive the Z-Wave JS driver's log stream, redacted (§12.9). Off keeps only the add-on's own log. |
 | `log_archive_max_mb` | `200` | `int(10,2000)` | `LOG_ARCHIVE_MAX_MB` | `config.logArchive.maxBytes` | The archive's size cap; the oldest whole files go first, today's never. Clamped to the schema range. |
@@ -5116,7 +5116,8 @@ both of its transports:
 
 An `ha_ws_url` that names any other host is dialled as it is, with the token. A
 socket that fails is an error, retried as any lost connection is; the add-on never
-falls back from it to the token, and needs no token where there is a socket. The start line in the add-on log names the address in use, and so does
+falls back from it to the token, and with the default `ha_ws_url` it needs no token
+where there is a socket. The start line in the add-on log names the address in use, and so does
 the line logged at each connection (`connected to ws+unix:…`).
 
 ### 12.4 Portability and the `DEV_HA_WS_URL` fallback

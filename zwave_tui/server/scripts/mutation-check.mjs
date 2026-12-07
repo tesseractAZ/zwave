@@ -10841,6 +10841,14 @@ const MUTANTS = [
     find: "        } catch (e) {\n          fail(e);\n        }",
     repl: "        } catch {\n          /* dropped */\n        }",
     what: "a status Response refuses is a failure, not a wait without end" },
+  { id: "run-auth-reads-its-own-key", file: "../rootfs/etc/services.d/zwave-tui/run", tests: ["runScript"],
+    find: "export AUTH_ENABLED=\"$(flag 'auth_enabled')\"",
+    repl: "export AUTH_ENABLED=\"$(flag 'write_actions_enabled')\"",
+    what: "the login gate follows its own switch" },
+  { id: "sock-fetch-upgrade", file: "src/ha/supervisorSocket.ts", tests: ["supervisorSocket"],
+    find: "      fail(new Error('unexpected upgrade'));",
+    repl: "      void fail;",
+    what: "an upgrade nobody asked for is a failure, not a wait without end" },
 ];
 
 const only = process.argv.find((a) => a.startsWith('--only='))?.slice('--only='.length);

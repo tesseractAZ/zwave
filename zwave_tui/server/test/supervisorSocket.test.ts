@@ -280,7 +280,7 @@ test('socketFetch (v0.80.4): a reply that never comes is abandoned with the sign
   }
 });
 
-test('socketFetch (v0.80.4): a reply cut short, one that is not HTTP and a bad address each reject', { timeout: 30_000 }, async (t) => {
+test('socketFetch (v0.80.4): a reply cut short, one that is not HTTP, an upgrade and a bad address each reject', { timeout: 30_000 }, async (t) => {
   const cut = join(sockDir(t), 's');
   await supervisor(t, cut, (_r, res) => { res.writeHead(200, { 'content-length': '10' }); res.write('abc'); setTimeout(() => res.destroy(), 20); });
   await assert.rejects(socketFetch(cut)(...post('http://supervisor/x')), /aborted|ECONNRESET/);
@@ -290,6 +290,13 @@ test('socketFetch (v0.80.4): a reply cut short, one that is not HTTP and a bad a
   await new Promise<void>((r) => srv.listen(garbage, () => r()));
   t.after(() => new Promise<void>((r) => srv.close(() => r())));
   await assert.rejects(socketFetch(garbage)(...post('http://supervisor/x')), /Parse Error/);
+
+  // An upgrade nobody asked for ends the request with no reply and no error.
+  const upgrade = join(sockDir(t), 's');
+  const up = createNetServer((s) => { s.on('error', () => {}); s.resume(); s.write('HTTP/1.1 101 Switching Protocols\r\nConnection: upgrade\r\nUpgrade: x\r\n\r\n'); });
+  await new Promise<void>((r) => up.listen(upgrade, () => r()));
+  t.after(() => new Promise<void>((r) => up.close(() => r())));
+  await assert.rejects(socketFetch(upgrade)(...post('http://supervisor/x')), /^Error: unexpected upgrade$/);
 
   // Response() refuses a status over 599.
   const odd = join(sockDir(t), 's');
