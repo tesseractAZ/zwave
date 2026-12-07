@@ -10881,6 +10881,10 @@ const MUTANTS = [
     find: "        this.warnedNoToken = true;\n",
     repl: "",
     what: "the warning is logged once" },
+  { id: "tcp-stray-url-not-dialled", file: "src/ha/haWsClient.ts", tests: ["supervisorSocket"],
+    find: "      }\n      return;\n    }\n    if (this.started) return;",
+    repl: "      }\n      if (!this.socketOffered) return;\n    }\n    if (this.started) return;",
+    what: "a URL with no login is not dialled" },
 ];
 
 const only = process.argv.find((a) => a.startsWith('--only='))?.slice('--only='.length);

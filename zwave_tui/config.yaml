@@ -93,10 +93,10 @@ backup_post: /usr/bin/zwave-tui-backup-hook post
 # zwave_js call fails.
 homeassistant_api: true
 # The add-on reaches the Supervisor over the Unix socket it is given, so it asks
-# for no token (v0.80.5): nothing in the container can call the Supervisor over
-# TCP. A Supervisor that does not know this key ignores it and issues the token,
-# which the server uses only where there is no socket, or for an ha_ws_url on
-# another host.
+# for no token (v0.80.5), and the container holds none that could call the
+# Supervisor over TCP. A Supervisor that does not know this key ignores it and
+# issues the token, which the server uses only where there is no socket, or for
+# an ha_ws_url on another host.
 supervisor_api_tcp: false
 # No Supervisor-level calls are made — everything goes through the Core API
 # above, so the Supervisor API stays off.

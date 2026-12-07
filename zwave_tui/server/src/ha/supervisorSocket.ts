@@ -29,7 +29,7 @@ export function supervisorWsAddress(url: string, socketPath: string | null | und
   try {
     u = new URL(url);
   } catch {
-    return null; // not a URL: the dial reports it
+    return null; // not a URL: the client reports it
   }
   return u.hostname === SUPERVISOR_HOST ? `ws+unix:${socketPath}:${u.pathname}${u.search}` : null;
 }

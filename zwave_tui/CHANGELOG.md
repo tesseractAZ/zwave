@@ -24,8 +24,8 @@ stored files keep their format.
 
 ### Tests
 
-- 2,098 tests, 2 new. 2,373 mutation-harness entries (19 labelled equivalent):
-  8 new.
+- 2,098 tests, 2 new. 2,374 mutation-harness entries (19 labelled equivalent):
+  9 new.
 
 ## 0.80.4
 

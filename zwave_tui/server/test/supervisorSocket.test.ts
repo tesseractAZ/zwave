@@ -201,6 +201,7 @@ test('no token (v0.80.5): with a socket, an ha_ws_url it does not serve is warne
   assert.match(warned[0], /^ha_ws_url must name the host supervisor: .* not connecting to Home Assistant/);
   assert.deepEqual(info, [], 'at warning level: it is seen at log_level: warning');
   await assert.rejects(c.send({ type: 'x' }), /^Error: HA WS client not configured \(ha_ws_url does not name the host supervisor\)$/);
+  await sleep(200); // a dial is accepted on a later turn of the event loop
   assert.equal(dials, 0, 'the address was not dialled');
   assert.equal(f.upgrades.length, 0, 'nor the socket in its place');
 

@@ -4942,7 +4942,7 @@ experiment, not an admission.
 | `auto_ping_max_attempts` | `3` | `int(1,10)` | `AUTO_PING_MAX_ATTEMPTS` | `config.autoPing.maxAttempts` | Probes per dead episode, then the node is left to the human path. Each unanswered ping is followed by one routed read when the node has a switch/light value to read, withheld after two read revivals of the node in 24 h (v0.70.0). Recovery resets the budget. |
 | `auto_ping_stale_min` | `120` | `int(0,1440)` | `AUTO_PING_STALE_MS` (run script ×60000) | `config.autoPing.staleMs` | Liveness sweep cadence: each listening non-Dead node is probed once per this interval, chatty or not — by one routed read since v0.71.0, a NoOp ping where it has no switch/light value; `0` disables the liveness lane. One probe per tick, stalest first. |
 | `driver_ws_url` | `ws://core-zwave-js:3000` | `str?` | `DRIVER_WS_URL` | `config.driverWsUrl` (`\|\| null`) | **Empty ⇒ disabled.** Strictly read-only telemetry. |
-| `ha_ws_url` | `ws://supervisor/core/websocket` | `str?` | `HA_WS_URL` | `config.haWsUrl` | The data layer authenticates only as this add-on (no option supplies another login), so the URL must name the host `supervisor`: with any other the add-on has no token to send, logs a warning and does not connect (§12.3.2). Never the driver socket (that is `driver_ws_url`): the data layer speaks HA's `zwave_js/*` commands, which zwave-js-server does not serve. |
+| `ha_ws_url` | `ws://supervisor/core/websocket` | `str?` | `HA_WS_URL` | `config.haWsUrl` | The data layer authenticates only as this add-on (no option supplies another login), so the URL must name the host `supervisor`: with any other the add-on has no token to send, logs a warning and does not connect (on an older Supervisor that still issues a token, it sends that host the token; §12.3.2). Never the driver socket (that is `driver_ws_url`): the data layer speaks HA's `zwave_js/*` commands, which zwave-js-server does not serve. |
 | `log_archive_days` | `14` | `int(0,60)` | `LOG_ARCHIVE_DAYS` | `config.logArchive.days` | Days the durable log archive keeps, today included (§12.9); `0` turns it off and deletes the files it wrote, hourly until none is left. Absent env ⇒ `0` (off). |
 | `log_archive_driver` | `true` | `bool` | `LOG_ARCHIVE_DRIVER` (numeric-bool) | `config.logArchive.driver` | Also archive the Z-Wave JS driver's log stream, redacted (§12.9). Off keeps only the add-on's own log. |
 | `log_archive_max_mb` | `200` | `int(10,2000)` | `LOG_ARCHIVE_MAX_MB` | `config.logArchive.maxBytes` | The archive's size cap; the oldest whole files go first, today's never. Clamped to the schema range. |
@@ -5117,8 +5117,8 @@ both of its transports:
 
 **No token is asked for (v0.80.5).** `config.yaml` sets `supervisor_api_tcp:
 false`. The Supervisor then puts no `SUPERVISOR_TOKEN` in the add-on's
-environment and drops the one it had issued, so nothing in the container can call
-the Supervisor over TCP. A Supervisor that does not know the key ignores it and
+environment and drops the one it had issued, so the container holds no token that
+could call the Supervisor over TCP. A Supervisor that does not know the key ignores it and
 issues the token as before; the right-hand column above is for one that has no
 socket either.
 
