@@ -1,5 +1,32 @@
 # Changelog
 
+## 0.80.5
+
+The add-on no longer asks the Supervisor for a token, which closes the TCP route
+that 0.80.4 stopped using. No option changes, nothing changes on screen, and the
+stored files keep their format.
+
+### Changed — no Supervisor token
+
+- `config.yaml` sets `supervisor_api_tcp: false`. The Supervisor then gives the
+  add-on no `SUPERVISOR_TOKEN` and drops the one it had issued; its Unix socket
+  is the only way in.
+- A Supervisor that does not know the setting ignores it and issues the token,
+  which is used as in 0.80.4: only where there is no socket, or for an
+  `ha_ws_url` on another host.
+
+### Changed — an ha_ws_url on another host is warned of
+
+- With no token, an `ha_ws_url` that names any host but `supervisor` has no
+  login. The add-on logs `ha_ws_url must name the host supervisor` at warning
+  level and does not connect. The default, `ws://supervisor/core/websocket`, is
+  not affected, and the option's help text says so.
+
+### Tests
+
+- 2,098 tests, 2 new. 2,373 mutation-harness entries (19 labelled equivalent):
+  8 new.
+
 ## 0.80.4
 
 The add-on reaches Home Assistant over the Supervisor's Unix socket, and reads

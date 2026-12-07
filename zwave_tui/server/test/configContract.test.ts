@@ -139,6 +139,14 @@ test('the SSH port the server binds matches the published ports: key (telnet unt
   assert.match(read('server/src/config.ts'), /port: Number\(process\.env\.SSH_PORT \?\? 2324\)/, 'the server reads the exported port');
 });
 
+test('the Supervisor is asked for Home Assistant\'s API and for no TCP token (v0.80.5)', () => {
+  const keys = read('config.yaml').split('\n').filter((l) => /^[a-z]/.test(l));
+  for (const want of ['homeassistant_api: true', 'hassio_api: false', 'supervisor_api_tcp: false']) {
+    const key = want.slice(0, want.indexOf(':') + 1);
+    assert.deepEqual(keys.filter((l) => l.startsWith(key)), [want]);
+  }
+});
+
 test('log_level actually reaches a consumer', () => {
   // The regression that started this file: parsed, then read by nobody.
   const cfg = read('server/src/config.ts');

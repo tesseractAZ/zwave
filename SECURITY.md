@@ -122,9 +122,12 @@ seriously.
   `degraded` flag latched on, and no reachable way to clear it. It still
   requires the typed **CONFIRM**.
 - **All mesh mutations ride the Home Assistant WebSocket** (authenticated by the
-  Supervisor: over a Unix socket of the add-on's own, where no token is sent, or
-  with the Supervisor token where there is no socket or `ha_ws_url` names another
-  host). The separate, unauthenticated **driver WebSocket**
+  Supervisor: over a Unix socket of the add-on's own, where no token is sent).
+  Since v0.80.5 the add-on asks the Supervisor for no token
+  (`supervisor_api_tcp: false`), so it holds none that could call the Supervisor
+  over TCP. A Supervisor that does not know that key issues one all the same; it
+  is sent only where there is no socket or `ha_ws_url` names another host. The
+  separate, unauthenticated **driver WebSocket**
   (`ws://core-zwave-js:3000`) is used **strictly read-only**, behind a closed
   four-command allowlist — `set_api_schema`, `start_listening`, and the
   log-stream pair `start_listening_logs` / `stop_listening_logs` — and is
