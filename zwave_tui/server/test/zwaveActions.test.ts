@@ -752,7 +752,7 @@ test('each settle says what the action may have done: ok, none (never sent / ref
 });
 
 test('the HA client\'s own pre-send failures are "none", not "maybe" (third review)', async () => {
-  for (const [err, want] of [['HA WS not open', 'none'], ['HA WS client not configured (SUPERVISOR_TOKEN absent)', 'none'], ['HA WS client stopped', 'maybe']] as const) {
+  for (const [err, want] of [['HA WS not open', 'none'], ['HA WS client not configured (no Supervisor socket or token)', 'none'], ['HA WS client stopped', 'maybe']] as const) {
     const effects: string[] = [];
     const client = viaBoth({ send: async () => { throw new Error(err); } }) as unknown as HaWsClient;
     const runner = createActionRunner({ client, entryId: () => 'e', deviceIdOf: (n) => `dev-${n}`, pingEntityOf: () => 'b', log: () => {},

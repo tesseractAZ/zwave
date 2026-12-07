@@ -91,20 +91,20 @@ test('every option has a translation label', () => {
 test('every option is exported by the run script', () => {
   const options = blockKeys(read('config.yaml'), 'options');
   const run = read('rootfs/etc/services.d/zwave-tui/run');
-  // Two legitimate read mechanisms: `bashio::config 'key'` for scalars, and a
-  // direct `jq '.key' /data/options.json` for structured options (`users` is a
-  // repeatable row, which bashio cannot flatten).
+  // Three legitimate read mechanisms, all from options.json (v0.80.4): `opt
+  // 'key'` for text and numbers, `flag 'key'` for switches, and a direct `jq
+  // '.key'` for the structured `users`. test/runScript.test.ts runs the script.
   const missing = options.filter((k) => !run.includes(`'${k}'`) && !run.includes(`.${k}`));
   assert.deepEqual(missing, [], 'option(s) declared but never read by the run script — dead config');
 });
 
 test('every env var the run script exports is consumed by the server', () => {
   const run = read('rootfs/etc/services.d/zwave-tui/run');
-  // Indented exports count too: every bool flag is exported inside an `if`.
+  // An export inside an `if` would count too, as every switch was until v0.80.4.
   const exported = new Set(
     [...run.matchAll(/^[ \t]*export ([A-Z_][A-Z0-9_]*)=/gm)].map((m) => m[1]),
   );
-  assert.ok(exported.has('SSH_ENABLED'), 'the scan sees the flags exported inside `if` blocks');
+  assert.ok(exported.has('SSH_ENABLED'), 'the scan sees the switches');
   // Read the whole src tree, not just config.ts: a few vars (NODE_ENV) are read
   // by libraries or by other modules directly.
   const src = [
@@ -525,9 +525,9 @@ test('the log archive is wired end to end: options → run script → config →
   assert.match(yamlTxt, /^stage: stable$/m, 'the app is published as stable');
   const run = read('../../rootfs/etc/services.d/zwave-tui/run');
   assert.match(run, /^export LOG_ARCHIVE_DIR=\/config\/logs$/m);
-  assert.match(run, /^export LOG_ARCHIVE_DAYS="\$\(bashio::config 'log_archive_days'\)"$/m);
-  assert.match(run, /^export LOG_ARCHIVE_MAX_MB="\$\(bashio::config 'log_archive_max_mb'\)"$/m);
-  assert.match(run, /bashio::config\.true 'log_archive_driver'; then\n  export LOG_ARCHIVE_DRIVER=1\nelse\n  export LOG_ARCHIVE_DRIVER=0/);
+  assert.match(run, /^export LOG_ARCHIVE_DAYS="\$\(opt 'log_archive_days'\)"$/m);
+  assert.match(run, /^export LOG_ARCHIVE_MAX_MB="\$\(opt 'log_archive_max_mb'\)"$/m);
+  assert.match(run, /^export LOG_ARCHIVE_DRIVER="\$\(flag 'log_archive_driver'\)"$/m);
   const idx = read('../src/index.ts');
   assert.match(idx, /const archive = createLogArchive\(\{ \.\.\.config\.logArchive \}\);\nconst log = createLogger\(config\.logLevel, \(line\) => \{\n  process\.stdout\.write\(line\);\n  archive\.tui\(line\);/,
     'created before the logger, and every logged line reaches it');

@@ -1,5 +1,5 @@
 name: "Z-Wave TUI"
-version: "0.80.3"
+version: "0.80.4"
 slug: zwave_tui
 description: "Z-Wave mesh observability and remediation engine — live link measurement, learned baselines, 14 fault detectors and ranked, outcome-scored fixes; SSH + sidebar console and HA entities"
 url: https://github.com/tesseractAZ/zwave
@@ -89,8 +89,8 @@ backup_post: /usr/bin/zwave-tui-backup-hook post
 # issue zwave_js/* commands (network_status, node/controller statistics
 # subscriptions, node_status/metadata) and call_service (button.press for ping;
 # zwave_js.refresh_value for the routed read).
-# Without this flag SUPERVISOR_TOKEN is not granted access to /core/* and every
-# zwave_js call fails.
+# Without this flag the Supervisor refuses the add-on /core/*, over its Unix
+# socket and with SUPERVISOR_TOKEN alike, and every zwave_js call fails.
 homeassistant_api: true
 # No Supervisor-level calls are made — everything goes through the Core API
 # above, so the Supervisor API stays off.

@@ -243,9 +243,9 @@ configuration:
     name: Advanced · Home Assistant WebSocket URL
     description: >-
       Leave at the default ws://supervisor/core/websocket for a normal install.
-      The data layer authenticates only with this add-on's own Supervisor token
-      (no option supplies another), so the URL must reach this Home Assistant's
-      Core — never the driver socket (that is the Z-Wave JS driver WebSocket URL
+      The data layer authenticates only as this add-on, through the Supervisor
+      (no option supplies another login), so the URL must reach this Home
+      Assistant's Core — never the driver socket (that is the Z-Wave JS driver WebSocket URL
       option below): the data layer speaks Home Assistant's zwave_js commands,
       which the driver server does not serve.
   driver_ws_url:

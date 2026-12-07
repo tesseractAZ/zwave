@@ -121,8 +121,9 @@ seriously.
   monitor that swapped a stick held indefinitely: no learned state, the HA
   `degraded` flag latched on, and no reachable way to clear it. It still
   requires the typed **CONFIRM**.
-- **All mesh mutations ride the Home Assistant WebSocket** (authenticated with
-  the Supervisor token). The separate, unauthenticated **driver WebSocket**
+- **All mesh mutations ride the Home Assistant WebSocket** (authenticated by the
+  Supervisor: over a Unix socket of the add-on's own, where no token is sent, or
+  with the Supervisor token where there is no socket). The separate, unauthenticated **driver WebSocket**
   (`ws://core-zwave-js:3000`) is used **strictly read-only**, behind a closed
   four-command allowlist — `set_api_schema`, `start_listening`, and the
   log-stream pair `start_listening_logs` / `stop_listening_logs` — and is

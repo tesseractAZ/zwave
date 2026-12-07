@@ -2,10 +2,9 @@
  * Runtime configuration for the Z-Wave TUI add-on.
  *
  * This object is the env-bridge: the s6 `run` script translates every HA
- * add-on option into a plain environment variable (via bashio) and exec's
- * the Node server, which reads them here. Nothing in this file talks to HA
- * directly — it only normalizes env into typed knobs the rest of the server
- * consumes.
+ * add-on option into a plain environment variable and exec's the Node server,
+ * which reads them here. Nothing in this file talks to HA directly — it only
+ * normalizes env into typed knobs the rest of the server consumes.
  *
  * Unlike ecoflow-panel there is NO `dotenv` import: under HA the environment
  * is already populated by the run script, and dotenv is deliberately not a
@@ -42,27 +41,39 @@ export const config = {
   host: process.env.HOST ?? '::',
 
   /**
-   * HA Core WebSocket endpoint the data layer authenticates against with
-   * SUPERVISOR_TOKEN.
+   * HA Core WebSocket endpoint the data layer speaks to. The default names the
+   * Supervisor, which is reached over its Unix socket where it offers one
+   * (`supervisorSocket`, v0.80.4); any other address gets `supervisorToken`.
    *
    * ★ This used to suggest overriding it to `ws://core-zwave-js:3000` "to talk
    *   to the zwave-js driver server directly (phase 2)". That advice was both
    *   stale and broken: the driver socket arrived in v0.13 as a SEPARATE,
    *   strictly read-only client (`driverWsUrl` below), and pointing this URL at
-   *   the driver cannot work — the data layer speaks HA's `zwave_js/*` commands
-   *   authenticated with SUPERVISOR_TOKEN, which zwave-js-server does not serve.
+   *   the driver cannot work — the data layer speaks HA's `zwave_js/*`
+   *   commands, which zwave-js-server does not serve.
    */
   // `||`, not `??`. The `ha_ws_url` option's schema is `str?` — CLEARABLE in
-  // the HA UI — and bashio exports a cleared value as the EMPTY STRING, which
-  // `??` happily accepts. Clearing the field to "get the default back" instead
+  // the HA UI — and the run script exports a cleared value as the EMPTY STRING,
+  // which `??` happily accepts. Clearing the field to "get the default back" instead
   // produced `haWsUrl: ''`, and the WS client then tried to connect to nothing.
   haWsUrl:
     process.env.HA_WS_URL ||
     (process.env.NODE_ENV !== 'production' ? process.env.DEV_HA_WS_URL : undefined) ||
     'ws://supervisor/core/websocket',
   /**
+   * The Supervisor's Unix socket, set by a Supervisor that offers one (v0.80.4;
+   * seen from 2026.11). It is the way to Home Assistant, for the WebSocket and
+   * for the published states alike: the socket identifies the add-on, and no
+   * token is sent on it. Null where there is none. Never a fallback pair: with
+   * a socket set, a failing socket is an error to retry, not a reason to go
+   * back to the token.
+   */
+  supervisorSocket: process.env.SUPERVISOR_SOCKET || null,
+  /**
    * Auto-injected by the Supervisor for add-ons with `homeassistant_api: true`.
-   * `undefined` in bare dev — the WS client no-ops rather than crashing.
+   * Used only where there is no `supervisorSocket`, and for a `haWsUrl` that is
+   * not the Supervisor's. `undefined` in bare dev — with no socket either, the
+   * WS client no-ops rather than crashing.
    */
   supervisorToken: process.env.SUPERVISOR_TOKEN,
 

@@ -50,7 +50,7 @@ WORKDIR /app
 COPY server/ ./server/
 COPY --from=serverdeps /build/server/node_modules ./server/node_modules
 
-# s6 service runner — bashio translates HA Options into env vars at start time.
+# s6 service runner — translates HA Options into env vars at start time.
 # The s6 service dir uses a HYPHEN (zwave-tui); the add-on slug uses an
 # underscore (zwave_tui). Do not conflate them.
 COPY rootfs/ /
