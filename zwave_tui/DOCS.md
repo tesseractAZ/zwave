@@ -4942,7 +4942,7 @@ experiment, not an admission.
 | `auto_ping_max_attempts` | `3` | `int(1,10)` | `AUTO_PING_MAX_ATTEMPTS` | `config.autoPing.maxAttempts` | Probes per dead episode, then the node is left to the human path. Each unanswered ping is followed by one routed read when the node has a switch/light value to read, withheld after two read revivals of the node in 24 h (v0.70.0). Recovery resets the budget. |
 | `auto_ping_stale_min` | `120` | `int(0,1440)` | `AUTO_PING_STALE_MS` (run script ×60000) | `config.autoPing.staleMs` | Liveness sweep cadence: each listening non-Dead node is probed once per this interval, chatty or not — by one routed read since v0.71.0, a NoOp ping where it has no switch/light value; `0` disables the liveness lane. One probe per tick, stalest first. |
 | `driver_ws_url` | `ws://core-zwave-js:3000` | `str?` | `DRIVER_WS_URL` | `config.driverWsUrl` (`\|\| null`) | **Empty ⇒ disabled.** Strictly read-only telemetry. |
-| `ha_ws_url` | `ws://supervisor/core/websocket` | `str?` | `HA_WS_URL` | `config.haWsUrl` | The data layer authenticates only as this add-on (no option supplies another login; a host other than `supervisor` is sent the add-on's `SUPERVISOR_TOKEN`, §12.3.2), so the URL must reach this Home Assistant's Core. Never the driver socket (that is `driver_ws_url`): the data layer speaks HA's `zwave_js/*` commands, which zwave-js-server does not serve. |
+| `ha_ws_url` | `ws://supervisor/core/websocket` | `str?` | `HA_WS_URL` | `config.haWsUrl` | The data layer authenticates only as this add-on (no option supplies another login), so the URL must name the host `supervisor`: with any other the add-on has no token to send, logs a warning and does not connect (on an older Supervisor that still issues a token, it sends that host the token; §12.3.2). Never the driver socket (that is `driver_ws_url`): the data layer speaks HA's `zwave_js/*` commands, which zwave-js-server does not serve. |
 | `log_archive_days` | `14` | `int(0,60)` | `LOG_ARCHIVE_DAYS` | `config.logArchive.days` | Days the durable log archive keeps, today included (§12.9); `0` turns it off and deletes the files it wrote, hourly until none is left. Absent env ⇒ `0` (off). |
 | `log_archive_driver` | `true` | `bool` | `LOG_ARCHIVE_DRIVER` (numeric-bool) | `config.logArchive.driver` | Also archive the Z-Wave JS driver's log stream, redacted (§12.9). Off keeps only the add-on's own log. |
 | `log_archive_max_mb` | `200` | `int(10,2000)` | `LOG_ARCHIVE_MAX_MB` | `config.logArchive.maxBytes` | The archive's size cap; the oldest whole files go first, today's never. Clamped to the schema range. |
@@ -5079,10 +5079,11 @@ Cadences are chosen (per `DESIGN.md` §3.1) to bound crash-loss against SD-card
 write amplification; at 15 min the evidence loss window is a few samples of a
 fine ring that is display + recent-window evidence only.
 
-`SUPERVISOR_SOCKET` and `SUPERVISOR_TOKEN` are conspicuously **not** exported: the
-Supervisor sets them for the add-on and the Node process inherits them. `config.ts`
-reads them as `supervisorSocket` and `supervisorToken` (§12.3.2) — neither is set
-in dev, where the WS client no-ops rather than crashing.
+`SUPERVISOR_SOCKET` and `SUPERVISOR_TOKEN` are conspicuously **not** exported:
+they are the Supervisor's to set, and the Node process inherits them. `config.ts`
+reads them as `supervisorSocket` and `supervisorToken`. Since v0.80.5 the add-on
+asks for no token (§12.3.2). Neither is set in dev, where the WS client no-ops
+rather than crashing.
 
 #### 12.3.1 Dual-stack bind
 
@@ -5114,10 +5115,18 @@ both of its transports:
 | WebSocket (`ha/haWsClient.ts`) | `ws+unix:<socket>:/core/websocket`, when `ha_ws_url` names the host `supervisor`, as its default does. The auth message is still required and carries no token. | `ha_ws_url`, authenticated with `SUPERVISOR_TOKEN` |
 | Published states (`haStates.ts`, §12.11) | `POST /core/api/states/…` with no `Authorization` header, by `node:http` (Node's `fetch` takes no socket path), one connection per post | `http://supervisor/core/api/states/…` with `SUPERVISOR_TOKEN` |
 
-An `ha_ws_url` that names any other host is dialled as it is, with the token. A
-socket that fails is an error, retried as any lost connection is; the add-on never
-falls back from it to the token, and with the default `ha_ws_url` it needs no token
-where there is a socket. The start line in the add-on log names the address in use, and so does
+**No token is asked for (v0.80.5).** `config.yaml` sets `supervisor_api_tcp:
+false`. The Supervisor then puts no `SUPERVISOR_TOKEN` in the add-on's
+environment and drops the one it had issued, so the container holds no token that
+could call the Supervisor over TCP. A Supervisor that does not know the key ignores it and
+issues the token as before; the right-hand column above is for one that has no
+socket either.
+
+A socket that fails is an error, retried as any lost connection is; the add-on
+never falls back from it to the token. An `ha_ws_url` that names any other host is
+dialled as it is, with the token. Where there is a socket and no token, that
+address has no login: the add-on logs `ha_ws_url must name the host supervisor`
+at warning level and does not connect. The start line in the add-on log names the address in use, and so does
 the line logged at each connection (`connected to ws+unix:…`).
 
 ### 12.4 Portability and the `DEV_HA_WS_URL` fallback

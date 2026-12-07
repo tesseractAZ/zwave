@@ -36,7 +36,8 @@
  * Production reads `process.env.HA_WS_URL` (default `ws://supervisor/core/websocket`).
  * That address is the Supervisor's, and where the Supervisor offers a Unix
  * socket it is reached over the socket (supervisorSocket.ts); otherwise, and for
- * any other address, with `process.env.SUPERVISOR_TOKEN`. For local
+ * any other address, with `process.env.SUPERVISOR_TOKEN`, which the add-on asks
+ * the Supervisor not to issue (config.yaml, v0.80.5). For local
  * dev outside the container, set `DEV_HA_WS_URL` and `DEV_HA_TOKEN` (or
  * `DEV_HA_TOKEN_FILE`) to point at your own HA instance — nothing about a
  * specific machine is hard-coded.
@@ -44,6 +45,7 @@
 
 import WebSocket from 'ws';
 import { readFileSync } from 'node:fs';
+import type { LogSink } from '../logger';
 import { supervisorWsAddress } from './supervisorSocket';
 
 const DEFAULT_TIMEOUT_MS = 10_000;
@@ -96,7 +98,7 @@ export interface HaWsClientOptions {
    *  the URL is the Supervisor's own. Null or absent ⇒ the URL is dialled. */
   socketPath?: string | null;
   /** Line logger (defaults to a no-op). */
-  log?: Logger;
+  log?: LogSink;
   /** How long a socket may take to open and authenticate before it is
    *  terminated (v0.80.1: settable so a test need not wait). Defaults to
    *  15 s. */
@@ -235,7 +237,10 @@ class HaWebSocketClient implements HaWsClient {
   /** The Supervisor's Unix socket, when that is how the URL is reached. */
   private readonly socketAddress: string | null;
   private readonly token: string | null;
-  private readonly log: Logger;
+  /** The Supervisor gave the add-on a socket, whether or not the URL is one it
+   *  serves (v0.80.5). */
+  private readonly socketOffered: boolean;
+  private readonly log: LogSink;
   private readonly authTimeoutMs: number;
 
   private ws: WebSocket | null = null;
@@ -273,6 +278,7 @@ class HaWebSocketClient implements HaWsClient {
     const url = resolveUrl(opts.url);
     this.socketAddress = supervisorWsAddress(url, opts.socketPath);
     this.url = this.socketAddress ?? url;
+    this.socketOffered = Boolean(opts.socketPath);
     this.token = resolveToken(opts.token);
     this.log = opts.log ?? (() => {});
     this.authTimeoutMs = opts.authTimeoutMs ?? AUTH_TIMEOUT_MS;
@@ -287,7 +293,13 @@ class HaWebSocketClient implements HaWsClient {
     if (!this.configured()) {
       if (!this.warnedNoToken) {
         this.warnedNoToken = true;
-        this.log('no Supervisor socket or token — HA WS client is a no-op (dev mode)');
+        if (this.socketOffered) {
+          // Not dev: an installed add-on whose URL is not the Supervisor's, and
+          // which will see nothing (v0.80.5).
+          (this.log.warn ?? this.log)('ha_ws_url must name the host supervisor: this add-on has no token to send to any other — not connecting to Home Assistant (the default is ws://supervisor/core/websocket)');
+        } else {
+          this.log('no Supervisor socket or token — HA WS client is a no-op (dev mode)');
+        }
       }
       return;
     }
@@ -686,7 +698,7 @@ class HaWebSocketClient implements HaWsClient {
   private waitReady(timeoutMs: number): Promise<void> {
     if (this.authenticated) return Promise.resolve();
     if (!this.configured()) {
-      return Promise.reject(new Error('HA WS client not configured (no Supervisor socket or token)'));
+      return Promise.reject(new Error(`HA WS client not configured (${this.socketOffered ? 'ha_ws_url does not name the host supervisor' : 'no Supervisor socket or token'})`));
     }
     if (this.stopped) return Promise.reject(new Error('HA WS client stopped'));
     if (!this.started) this.start();

@@ -70,10 +70,11 @@ export const config = {
    */
   supervisorSocket: process.env.SUPERVISOR_SOCKET || null,
   /**
-   * Auto-injected by the Supervisor for add-ons with `homeassistant_api: true`.
-   * Used only where there is no `supervisorSocket`, and for a `haWsUrl` that is
-   * not the Supervisor's. `undefined` in bare dev — with no socket either, the
-   * WS client no-ops rather than crashing.
+   * The Supervisor's TCP token. The add-on asks for none (`supervisor_api_tcp:
+   * false` in config.yaml, v0.80.5); a Supervisor that does not know that key
+   * issues it all the same. Used only where there is no `supervisorSocket`, and
+   * for a `haWsUrl` that is not the Supervisor's. With no socket either (bare
+   * dev), the WS client no-ops rather than crashing.
    */
   supervisorToken: process.env.SUPERVISOR_TOKEN,
 

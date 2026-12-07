@@ -175,11 +175,40 @@ test('supervisor socket (v0.80.4): neither socket nor token is still a no-op tha
   c.start();
   assert.deepEqual(logs, ['no Supervisor socket or token — HA WS client is a no-op (dev mode)']);
   await assert.rejects(c.send({ type: 'x' }), /^Error: HA WS client not configured \(no Supervisor socket or token\)$/);
-  // A socket is no way in to an address that is not the Supervisor's.
-  const other = client(t, { url: 'ws://192.0.2.1:8123/api/websocket', socketPath: '/nowhere', token: null });
-  other.c.start();
-  assert.equal(other.logs.length, 1);
-  await assert.rejects(other.c.send({ type: 'x' }), /not configured/);
+  // Another address changes nothing, and an empty socket path is no socket.
+  const dev = client(t, { url: 'ws://192.0.2.1:8123/api/websocket', socketPath: '', token: null });
+  dev.c.start();
+  assert.deepEqual(dev.logs, ['no Supervisor socket or token — HA WS client is a no-op (dev mode)']);
+  await assert.rejects(dev.c.send({ type: 'x' }), /^Error: HA WS client not configured \(no Supervisor socket or token\)$/);
+});
+
+test('no token (v0.80.5): with a socket, an ha_ws_url it does not serve is warned of by name, once, and not dialled', { timeout: 30_000 }, async (t) => {
+  const path = join(sockDir(t), 's');
+  const f = await supervisor(t, path);
+  let dials = 0;
+  const elsewhere = createNetServer((s) => { dials++; s.destroy(); });
+  await new Promise<void>((r) => elsewhere.listen(0, '127.0.0.1', () => r()));
+  t.after(() => new Promise<void>((r) => elsewhere.close(() => r())));
+  const url = `ws://127.0.0.1:${(elsewhere.address() as { port: number }).port}/api/websocket`;
+
+  const info: string[] = [];
+  const warned: string[] = [];
+  const c = createHaWsClient({ url, socketPath: path, token: null, log: Object.assign((m: string) => { info.push(m); }, { warn: (m: string) => { warned.push(m); } }) });
+  t.after(() => c.stop());
+  c.start();
+  c.start();
+  assert.equal(warned.length, 1);
+  assert.match(warned[0], /^ha_ws_url must name the host supervisor: .* not connecting to Home Assistant/);
+  assert.deepEqual(info, [], 'at warning level: it is seen at log_level: warning');
+  await assert.rejects(c.send({ type: 'x' }), /^Error: HA WS client not configured \(ha_ws_url does not name the host supervisor\)$/);
+  await sleep(200); // a dial is accepted on a later turn of the event loop
+  assert.equal(dials, 0, 'the address was not dialled');
+  assert.equal(f.upgrades.length, 0, 'nor the socket in its place');
+
+  // A logger with no levels still says it.
+  const plain = client(t, { url, socketPath: path, token: null });
+  plain.c.start();
+  assert.deepEqual(plain.logs, warned);
 });
 
 test('supervisor socket (v0.80.4): with no token, the states are posted over it, six to a publish', { timeout: 30_000 }, async (t) => {

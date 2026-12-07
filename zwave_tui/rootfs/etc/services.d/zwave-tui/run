@@ -126,9 +126,10 @@ export LOG_ARCHIVE_DRIVER="$(flag 'log_archive_driver')"
 export LOG_ARCHIVE_HOLD=/tmp/zwave-tui-backup.hold
 
 # SUPERVISOR_SOCKET (the Supervisor's Unix socket, the way to Home Assistant
-# since v0.80.4) and SUPERVISOR_TOKEN (the fallback where there is no socket) are
-# set by the Supervisor, unlocked by homeassistant_api: true; the Node process
-# inherits both. Do NOT export either.
+# since v0.80.4) is set by the Supervisor; what it may reach is set by
+# homeassistant_api: true. SUPERVISOR_TOKEN is set only by a Supervisor that does
+# not know supervisor_api_tcp: false (v0.80.5). The Node process inherits both.
+# Do NOT export either.
 
 bashio::log.info "Starting Z-Wave TUI on :${PORT} (ssh=${SSH_ENABLED}:${SSH_PORT})…"
 
