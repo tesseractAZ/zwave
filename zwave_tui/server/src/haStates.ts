@@ -106,15 +106,14 @@ export interface HaStatesOptions {
   data: DataProvider;
   /** Base of HA's REST API. Defaults to the Supervisor's proxy to it. */
   baseUrl?: string;
-  /** The Supervisor's Unix socket (v0.80.4). Set ⇒ every post goes over it and
-   *  carries no token. Neither it nor a token (bare dev) ⇒ the publisher
-   *  no-ops. */
+  /** The Supervisor's Unix socket (v0.80.4), which every post goes over. None
+   *  (bare dev) ⇒ the publisher no-ops. */
   socketPath?: string | null;
-  token?: string;
   /** The add-on logger, or any bare sink. `warn` is used when the caller has
    *  one: a publish failure is the one line here that must outlive
    *  `log_level: warning` (v0.66.1). */
   log?: ((msg: string) => void) & { warn?: (msg: string) => void };
+  /** Posts in place of the socket (tests). */
   fetchImpl?: FetchLike;
   intervalMs?: number;
   /** The master gate (v0.72.0): the recommendation names a verb only when the
@@ -474,21 +473,18 @@ export function healthConclusions(data: DataProvider, now: number, bo: BuildOpts
 }
 
 /**
- * Start the publisher. Returns a stop handle; no-ops with neither the
- * Supervisor's socket nor a token, so bare dev and the test suite never reach
- * the network.
+ * Start the publisher. Returns a stop handle; no-ops without the Supervisor's
+ * socket, so bare dev never posts anything.
  */
 export function startHaStates(
   opts: HaStatesOptions,
 ): { stop: () => void; publishNow: () => Promise<void> } {
   const log: NonNullable<HaStatesOptions['log']> = opts.log ?? ((): void => {});
-  const doFetch: FetchLike = opts.fetchImpl ?? (opts.socketPath ? socketFetch(opts.socketPath) : fetch);
+  const doFetch: FetchLike | null = opts.fetchImpl ?? (opts.socketPath ? socketFetch(opts.socketPath) : null);
+  // The host only names the peer: the post goes over the socket, which
+  // identifies the add-on, so it carries no token.
   const base = opts.baseUrl ?? 'http://supervisor/core/api';
-  // The socket identifies the add-on, so a post over it carries no token.
-  const headers: Record<string, string> = {
-    ...(opts.socketPath ? {} : { authorization: `Bearer ${opts.token}` }),
-    'content-type': 'application/json',
-  };
+  const headers = { 'content-type': 'application/json' };
   const startedAt = opts.startedAt ?? Date.now();
   const clock = opts.clock ?? ((): number => performance.now());
   let lastErr: string | null = null;
@@ -498,7 +494,7 @@ export function startHaStates(
   let failingSince = 0;
 
   const publishOnce = async (): Promise<void> => {
-    if (!opts.socketPath && !opts.token) return;
+    if (!doFetch) return;
     // Not before the first roster (v0.76.1): with no node loaded every count is
     // 0, and the engine sensor read "0 unmeasured of 0" for ~30 s at each boot.
     // Not before the symptom engine's first tick either (v0.79.3): until then

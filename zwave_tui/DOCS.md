@@ -67,7 +67,7 @@ sequence is archived too:
 
 | # | Stage | Constructor | What it establishes |
 | --- | --- | --- | --- |
-| 1 | HA Core WS client | `createHaWsClient` | The single authenticated WebSocket to HA Core (`config.haWsUrl`), over the Supervisor's Unix socket or with `SUPERVISOR_TOKEN` (§12.3.2). `client.start()` begins connecting; a **no-op** in dev when neither is present. |
+| 1 | HA Core WS client | `createHaWsClient` | The single authenticated WebSocket to HA Core, over the Supervisor's Unix socket (§12.3.2). `client.start()` begins connecting; a **no-op** in dev, unless the `DEV_HA_*` variables name a Home Assistant (§12.4). |
 | 2 | Z-Wave data layer | `createZwaveData` | Entry-id auto-discovery, registry join, `network_status` roster poll, live statistics subscriptions, the evidence store, and the M3–M6 engine. `zwaveData.start()` kicks the timers. |
 | 3 | Source bridge | `buildZwaveDataSource` (`telnet/dataProvider.ts`) | Adapts `ZwaveData` → the `ZwaveDataSource` interface the provider consumes (`snapshot`, `controller`, `events`, `history`, `symptoms`, `engineStatus`, `efficacyFor`, `interference`, …). Extracted from an object literal in `index.ts` in v0.34 so the one bridge production uses is covered by tests. |
 | 4 | Shared data provider | `createTuiDataProvider` | The per-frame render cache both transports read; owns the fast `refreshMs` recompute timer. Returns `{ provider, stop }`. |
@@ -77,7 +77,7 @@ sequence is archived too:
 | 5 | Auth | `createAuth` + `createAuthPolicy` | CORS/ws-origin allow-list and the login gate (SSH logins, direct non-Ingress console connections and, with `auth_require_on_ingress` on, sidebar sessions). Ingress trust is then pinned to the Supervisor's real address (`pinSupervisorAddress`) before Fastify binds. |
 | 6 | HTTP + ingress console | `Fastify` + `registerWsConsole` | The `/console` xterm.js page, `/console/ws` transport, `/`, `/api/version`, `/api/health`. `/api/health` returns 200 only when the HA socket is authenticated **and** the roster is loaded **and** the provider reports no error; its body carries `ok`, `ready`, `nodes`, `haReady`, `lastUpdated`, `lastStatsUpdated`, `error` (the roster's), and — from v0.35 — `haError`, the HA socket's **own** last failure. The two are distinct and the second was previously unreachable: an auth rejection or a refused connect leaves the data layer with nothing to report but "not ready", so the only line naming the actual cause was the one the endpoint did not print. From v0.57.0 the body also carries the engine's conclusions — `degraded`, `degradedReason` and an `engine` object mirroring every published entity (§12.11) — while the HTTP code still tracks `ok` alone. From v0.79.5 `conclusionsReady` says whether they are judged yet: until the first roster and the engine's first tick, while Home Assistant is sent nothing either, it is `false`, `degraded` is `null`, `degradedReason` reads `not judged yet — waiting for the first roster and engine tick` and `engine` is empty. |
 | 7 | SSH transport | `startSshServer` | The SSH TUI on `:2324` (`ssh2` behind a `node:net` listener, §1.5), on by default; `ssh_enabled: false` turns it off (then `/console` only). |
-| 7b | Home Assistant states | `startHaStates` | Publishes the engine's conclusions as six HA entities (`binary_sensor.zwave_tui_degraded` plus five sensors) every 30 s, after Fastify binds (§12.11); a no-op with neither the Supervisor's Unix socket nor `SUPERVISOR_TOKEN` (§12.3.2). |
+| 7b | Home Assistant states | `startHaStates` | Publishes the engine's conclusions as six HA entities (`binary_sensor.zwave_tui_degraded` plus five sensors) every 30 s, after Fastify binds (§12.11); a no-op without the Supervisor's Unix socket (§12.3.2). |
 
 Stages 1–4 are the data spine; 4b–7b are consumers of it. Note that stage 4
 (`provider`) and stage 2 (`zwaveData`) have **independent lifecycles**: whoever
@@ -158,7 +158,7 @@ waits for an authenticated socket (`readyMs`, 10 s by default), and a wait that
 runs out rejects with `HA WS not ready (<cause>)`, the line the roster refresh
 logs as `refresh failed: …`. A socket that is open has passed the upgrade and
 waits for `auth_ok`: the cause is `auth timeout`, or `last error: auth_invalid:
-…` when a token rejection is the last failure recorded; a refusal or connect
+…` when a refused login is the last failure recorded; a refusal or connect
 failure recorded before that socket opened is stale and is not named.
 Otherwise the cause is the socket's last recorded failure: `Core unreachable:
 HTTP 502` when the upgrade was refused with a 5xx status (on the reference
@@ -233,7 +233,7 @@ DRIVER_SCHEMA_MIN = 32   DRIVER_SCHEMA_MAX = 41
 
 | | HA Core WS (Surface A) | Driver WS (Surface B) |
 | --- | --- | --- |
-| Auth | the Supervisor's Unix socket, or `SUPERVISOR_TOKEN` where there is none (§12.3.2) | none (privileged, read-only) |
+| Auth | the Supervisor's Unix socket (§12.3.2) | none (privileged, read-only) |
 | Carries | roster, registries, node/ctrl stats, activity, **all actions** | background RSSI, `lastSeen`, `isListening`/FLiRS, and the driver log stream (S2 resyncs since v0.26; controller RF off/on since v0.65.0; duplicate S2 frames since v0.74.0) |
 | Direction | read **and write** | read only (4-command allowlist) |
 | Failure mode | reconnect w/ backoff; blocks readiness | dormant, dependent detectors go quiet |
@@ -835,7 +835,7 @@ Both are **operator** ops, not remediations: `run(..., learn=false)` skips the M
 
 ### 2.9 Config knobs
 
-**How the Configuration page is grouped — and why it is not nested (v0.27).** The options (twenty-two as of v0.79) are grouped visually by a prefix on each translation label (`Display · `, `Safety · `, `Logs · `, `Access · `, `Login gate · `, `Advanced · `). Home Assistant *does* render nested `schema:` objects as collapsible panels, so grouping the keys themselves would look tidier. It is unsafe, and the tidy version is the dangerous one.
+**How the Configuration page is grouped — and why it is not nested (v0.27).** The options (twenty-one as of v0.81) are grouped visually by a prefix on each translation label (`Display · `, `Safety · `, `Logs · `, `Access · `, `Login gate · `, `Advanced · `). Home Assistant *does* render nested `schema:` objects as collapsible panels, so grouping the keys themselves would look tidier. It is unsafe, and the tidy version is the dangerous one.
 
 An add-on has **no options-migration hook**, so nesting a key is a **rename** — and no merge strategy saves it, deep or shallow. The operator's value sits at the old path, which the new schema no longer declares; the new path has never been written, so it resolves to its default; and the orphaned old key is discarded as unknown. On a deployment carrying `auth_enabled: true`, `auth_require_on_ingress: true` and `write_actions_enabled: true`, regrouping those under an `access:`/`auth:` block would return the login gate to its `false` default **while write actions stayed on** — the HA sidebar and any direct console connection from Home Assistant's internal add-on network would open the TUI, lock/unlock and remove-failed-node included, with no login of the TUI's own, while the SSH listener refused every login — and do it invisibly, since `users` keeps its key so the form still shows populated rows and the "auth enabled but no users" warning never fires.
 
@@ -4877,8 +4877,8 @@ bare-metal dev you export the vars yourself.
 **Options come from the file, not from the API (v0.80.4).** The Supervisor
 writes the add-on's options, defaults filled in, to `/data/options.json` at
 every start, and the run script reads that file with `jq`. Until v0.80.4 it
-called `bashio::config`, which asks the Supervisor's API over TCP with
-`SUPERVISOR_TOKEN` (§12.3.2): with no token, no option could be read. If the file
+called `bashio::config`, which asks the Supervisor's API over TCP with a token
+(§12.3.2): with no token, no option could be read. If the file
 is missing or is not a JSON object the script logs why and does not start the
 server, because the login gate (`auth_enabled`) reads as off when it cannot be
 read. `test/runScript.test.ts` runs the script itself.
@@ -4942,7 +4942,6 @@ experiment, not an admission.
 | `auto_ping_max_attempts` | `3` | `int(1,10)` | `AUTO_PING_MAX_ATTEMPTS` | `config.autoPing.maxAttempts` | Probes per dead episode, then the node is left to the human path. Each unanswered ping is followed by one routed read when the node has a switch/light value to read, withheld after two read revivals of the node in 24 h (v0.70.0). Recovery resets the budget. |
 | `auto_ping_stale_min` | `120` | `int(0,1440)` | `AUTO_PING_STALE_MS` (run script ×60000) | `config.autoPing.staleMs` | Liveness sweep cadence: each listening non-Dead node is probed once per this interval, chatty or not — by one routed read since v0.71.0, a NoOp ping where it has no switch/light value; `0` disables the liveness lane. One probe per tick, stalest first. |
 | `driver_ws_url` | `ws://core-zwave-js:3000` | `str?` | `DRIVER_WS_URL` | `config.driverWsUrl` (`\|\| null`) | **Empty ⇒ disabled.** Strictly read-only telemetry. |
-| `ha_ws_url` | `ws://supervisor/core/websocket` | `str?` | `HA_WS_URL` | `config.haWsUrl` | The data layer authenticates only as this add-on (no option supplies another login), so the URL must name the host `supervisor`: with any other the add-on has no token to send, logs a warning and does not connect (on an older Supervisor that still issues a token, it sends that host the token; §12.3.2). Never the driver socket (that is `driver_ws_url`): the data layer speaks HA's `zwave_js/*` commands, which zwave-js-server does not serve. |
 | `log_archive_days` | `14` | `int(0,60)` | `LOG_ARCHIVE_DAYS` | `config.logArchive.days` | Days the durable log archive keeps, today included (§12.9); `0` turns it off and deletes the files it wrote, hourly until none is left. Absent env ⇒ `0` (off). |
 | `log_archive_driver` | `true` | `bool` | `LOG_ARCHIVE_DRIVER` (numeric-bool) | `config.logArchive.driver` | Also archive the Z-Wave JS driver's log stream, redacted (§12.9). Off keeps only the add-on's own log. |
 | `log_archive_max_mb` | `200` | `int(10,2000)` | `LOG_ARCHIVE_MAX_MB` | `config.logArchive.maxBytes` | The archive's size cap; the oldest whole files go first, today's never. Clamped to the schema range. |
@@ -4958,10 +4957,9 @@ experiment, not an admission.
 
 Two schema choices are deliberate and marked "do not tidy" in `config.yaml`:
 
-- The URL-ish options use **`str?`, not `url?`**. HA's voluptuous `url?`
-  validator rejects an empty string on Save, and both `ha_ws_url` /
-  `driver_ws_url` ship either empty or with a `ws://` scheme the runtime
-  validates itself. Switching them to `url?` would break the Save button.
+- `driver_ws_url` uses **`str?`, not `url?`**. HA's voluptuous `url?` validator
+  rejects an empty string on Save, and an empty `driver_ws_url` is how the driver
+  client is turned off. The runtime validates the address itself.
 - The `users` password field renders `password` (masked) but the stored value may
   be plaintext **or** a `scrypt:<salt>:<hash>` string — the type is intentionally
   permissive so an operator can paste a pre-hash.
@@ -5079,11 +5077,10 @@ Cadences are chosen (per `DESIGN.md` §3.1) to bound crash-loss against SD-card
 write amplification; at 15 min the evidence loss window is a few samples of a
 fine ring that is display + recent-window evidence only.
 
-`SUPERVISOR_SOCKET` and `SUPERVISOR_TOKEN` are conspicuously **not** exported:
-they are the Supervisor's to set, and the Node process inherits them. `config.ts`
-reads them as `supervisorSocket` and `supervisorToken`. Since v0.80.5 the add-on
-asks for no token (§12.3.2). Neither is set in dev, where the WS client no-ops
-rather than crashing.
+`SUPERVISOR_SOCKET` is conspicuously **not** exported: it is the Supervisor's to
+set, and the Node process inherits it. `config.ts` reads it as `supervisorSocket`
+(§12.3.2). It is not set in dev, where the WS client no-ops rather than crashing,
+unless the `DEV_HA_*` variables name a Home Assistant (§12.4).
 
 #### 12.3.1 Dual-stack bind
 
@@ -5098,38 +5095,34 @@ two agree.
 
 #### 12.3.2 The way to Home Assistant: the Supervisor's Unix socket (v0.80.4)
 
-The Supervisor offers an add-on two ways to its API, which carries Home
-Assistant's WebSocket and REST API under `/core`:
+The Supervisor's API carries Home Assistant's WebSocket and REST API under
+`/core`. The add-on reaches it on **a Unix socket of the add-on's own**, at the
+path in `SUPERVISOR_SOCKET` (`/run/supervisor/api/supervisor.sock` on the
+reference install). The socket identifies the add-on; no token is read on it.
+Both of the add-on's transports use it (`ha/supervisorSocket.ts`):
 
-- **A Unix socket of the add-on's own**, at the path in `SUPERVISOR_SOCKET`
-  (`/run/supervisor/api/supervisor.sock` on the reference install, Supervisor
-  2026.12). The socket identifies the add-on; no token is read on it.
-- **TCP to the host `supervisor`**, with `SUPERVISOR_TOKEN`, which the Supervisor
-  has deprecated.
+| Transport | Over the socket |
+| --- | --- |
+| WebSocket (`ha/haWsClient.ts`) | `ws+unix:<socket>:/core/websocket`. The auth message is still required and carries no token. |
+| Published states (`haStates.ts`, §12.11) | `POST /core/api/states/…` with no `Authorization` header, by `node:http` (Node's `fetch` takes no socket path), one connection per post |
 
-The add-on uses the socket wherever there is one (`ha/supervisorSocket.ts`), for
-both of its transports:
+**There is no other way in (v0.81.0).** The other route to the Supervisor, TCP to
+the host `supervisor` with a token, is one the Supervisor has deprecated. v0.80.5
+stopped asking for the token: with `supervisor_api_tcp: false` in `config.yaml`
+the Supervisor puts none in the add-on's environment and drops the one it had
+issued, so the container holds no token that could call the Supervisor over TCP.
+v0.81.0 removed the code for the route: the `ha_ws_url` option is gone, and
+nothing in the server reads a token from the add-on's environment.
 
-| Transport | Over the socket | Where there is no socket |
-| --- | --- | --- |
-| WebSocket (`ha/haWsClient.ts`) | `ws+unix:<socket>:/core/websocket`, when `ha_ws_url` names the host `supervisor`, as its default does. The auth message is still required and carries no token. | `ha_ws_url`, authenticated with `SUPERVISOR_TOKEN` |
-| Published states (`haStates.ts`, §12.11) | `POST /core/api/states/…` with no `Authorization` header, by `node:http` (Node's `fetch` takes no socket path), one connection per post | `http://supervisor/core/api/states/…` with `SUPERVISOR_TOKEN` |
+**Supervisor 2026.11.1 or later is needed**, the first release to give an add-on
+the socket. On an older one the add-on logs `the Supervisor gives this add-on no
+Unix socket` at warning level and does not connect to Home Assistant.
 
-**No token is asked for (v0.80.5).** `config.yaml` sets `supervisor_api_tcp:
-false`. The Supervisor then puts no `SUPERVISOR_TOKEN` in the add-on's
-environment and drops the one it had issued, so the container holds no token that
-could call the Supervisor over TCP. A Supervisor that does not know the key ignores it and
-issues the token as before; the right-hand column above is for one that has no
-socket either.
+A socket that fails is an error, retried as any lost connection is. The start
+line in the add-on log names the address in use, and so does the line logged at
+each connection (`connected to ws+unix:…`).
 
-A socket that fails is an error, retried as any lost connection is; the add-on
-never falls back from it to the token. An `ha_ws_url` that names any other host is
-dialled as it is, with the token. Where there is a socket and no token, that
-address has no login: the add-on logs `ha_ws_url must name the host supervisor`
-at warning level and does not connect. The start line in the add-on log names the address in use, and so does
-the line logged at each connection (`connected to ws+unix:…`).
-
-### 12.4 Portability and the `DEV_HA_WS_URL` fallback
+### 12.4 Portability and the `DEV_HA_*` variables
 
 The add-on is written to run on *any* Z-Wave JS install and to be startable
 outside HA for development. Two mechanisms carry that:
@@ -5139,25 +5132,12 @@ data layer auto-discovers the `zwave_js` config-entry via `config_entries/get`.
 Nothing about a specific controller or mesh is hard-coded, so the same image runs
 on a stranger's network with zero configuration.
 
-**The WS-URL resolution chain.** `config.haWsUrl` resolves in a specific order:
-
-```ts
-haWsUrl:
-  process.env.HA_WS_URL ||
-  (process.env.NODE_ENV !== 'production' ? process.env.DEV_HA_WS_URL : undefined) ||
-  'ws://supervisor/core/websocket',
-```
-
-- **Add-on runtime:** the run script always exports `HA_WS_URL` (from the option,
-  default `ws://supervisor/core/websocket`), so the first branch wins. The
-  fallback is `||`, not `??`: `ha_ws_url` is a clearable `str?`, the run script exports a
-  cleared field as the empty string, and `??` would accept `''` and connect to
-  nothing; `||` falls through to the default instead.
-- **Bare-metal dev:** the Dockerfile's `NODE_ENV=production` is *not* set, so the
-  middle branch activates and `DEV_HA_WS_URL` lets a developer point the data
-  layer at a real HA Core over the LAN. `DEV_HA_WS_URL` is **guarded behind the
-  non-production check** — it can never take effect inside the shipped container.
-- **Last resort:** the Supervisor internal URL.
+**A developer's own Home Assistant.** Outside HA there is no Supervisor socket,
+so the WS client takes an address from `DEV_HA_WS_URL` and a token from
+`DEV_HA_TOKEN`, or from the file `DEV_HA_TOKEN_FILE` names. Both are needed;
+without them the client is a no-op. They are **guarded behind a non-production
+check**: the Dockerfile sets `NODE_ENV=production`, so they can never take effect
+inside the shipped container. The published states (§12.11) stay off in dev.
 
 Local dev needs no build step: `server/` is Fastify + TypeScript run directly
 under `tsx` (`npm start`), and `npm run typecheck` is the CI gate.

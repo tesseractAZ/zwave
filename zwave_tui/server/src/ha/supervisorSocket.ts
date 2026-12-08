@@ -1,11 +1,10 @@
 /**
- * The Supervisor's Unix socket (v0.80.4).
+ * The Supervisor's Unix socket (v0.80.4), the add-on's only way to Home
+ * Assistant (v0.81.0).
  *
  * The Supervisor serves its API, Home Assistant Core's included, to each add-on
  * on a Unix socket of the add-on's own (`SUPERVISOR_SOCKET`). The socket is the
- * identity: no token is read on it. The TCP route with `SUPERVISOR_TOKEN` is
- * deprecated, and where the Supervisor issues no token an add-on that knows
- * only that route cannot reach Home Assistant at all.
+ * identity: no token is read on it.
  *
  * Two transports need it: the WebSocket (`ws` takes a `ws+unix:` address) and
  * the published states, which are plain POSTs. Node's `fetch` cannot be pointed
@@ -15,26 +14,13 @@
 
 import { request } from 'node:http';
 
-/** The Supervisor's host name on the add-on network. */
-const SUPERVISOR_HOST = 'supervisor';
-
-/**
- * The `ws+unix:` address for a WebSocket URL, or null when it must be dialled
- * as it is: there is no socket, or the URL is not the Supervisor's (an operator
- * who set `ha_ws_url` to another address means that address).
- */
-export function supervisorWsAddress(url: string, socketPath: string | null | undefined): string | null {
-  if (!socketPath) return null;
-  let u: URL;
-  try {
-    u = new URL(url);
-  } catch {
-    return null; // not a URL: the client reports it
-  }
-  return u.hostname === SUPERVISOR_HOST ? `ws+unix:${socketPath}:${u.pathname}${u.search}` : null;
+/** The `ws+unix:` address of Home Assistant's WebSocket, which the Supervisor
+ *  proxies under `/core`; null where there is no socket. */
+export function supervisorWsAddress(socketPath: string | null | undefined): string | null {
+  return socketPath ? `ws+unix:${socketPath}:/core/websocket` : null;
 }
 
-/** The part of `fetch` the publisher uses; `fetch` itself satisfies it. */
+/** The part of `fetch` the publisher uses. */
 export type FetchLike = (
   url: string,
   init: { method: string; headers: Record<string, string>; body: string; signal?: AbortSignal },

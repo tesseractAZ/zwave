@@ -4,7 +4,7 @@
  * environment the server would have been started with.
  *
  * The script reads its options from the file the Supervisor writes, not from
- * the Supervisor's API: `bashio::config` asks over TCP with SUPERVISOR_TOKEN,
+ * the Supervisor's API: `bashio::config` asks over TCP with a token,
  * and where there is no token every option would be unreadable. Only two bashio
  * functions exist here, neither of which touches the API, so a call to any
  * other fails the run.
@@ -43,8 +43,7 @@ const OPTIONS: Record<string, unknown> = {
   refresh_interval: 3,
   route_poll_interval: 17,
   zwave_entry_id: 'entry $(echo x) `id`',
-  ha_ws_url: 'ws://example.test/api/websocket?a=1&b=2',
-  driver_ws_url: 'ws://core-zwave-js:3000',
+  driver_ws_url: 'ws://example.test/x?a=1&b=2',
   log_archive_days: 15,
   log_archive_max_mb: 201,
   log_archive_driver: true,
@@ -107,8 +106,7 @@ test('run script (v0.80.4): every option reaches the server from options.json', 
     REFRESH_INTERVAL_MS: '3000',
     ROUTE_POLL_INTERVAL_MS: '17000',
     ZWAVE_ENTRY_ID: 'entry $(echo x) `id`',
-    HA_WS_URL: 'ws://example.test/api/websocket?a=1&b=2',
-    DRIVER_WS_URL: 'ws://core-zwave-js:3000',
+    DRIVER_WS_URL: 'ws://example.test/x?a=1&b=2',
     SSH_ENABLED: '0',
     AUTO_PING_ENABLED: '0',
     AUTO_PING_AFTER_MS: '660000',
@@ -141,9 +139,9 @@ test('run script (v0.80.4): each switch is its own: turned on alone, it is 1 and
 });
 
 test('run script (v0.80.4): a cleared or absent text option is the empty string, so the server takes its default', () => {
-  for (const text of [{ ha_ws_url: '', zwave_entry_id: '' }, { ha_ws_url: null, zwave_entry_id: null }, { ha_ws_url: undefined, zwave_entry_id: undefined }]) {
+  for (const text of [{ driver_ws_url: '', zwave_entry_id: '' }, { driver_ws_url: null, zwave_entry_id: null }, { driver_ws_url: undefined, zwave_entry_id: undefined }]) {
     const env = started({ ...OPTIONS, ...text });
-    assert.equal(env.HA_WS_URL, '', JSON.stringify(text));
+    assert.equal(env.DRIVER_WS_URL, '', JSON.stringify(text));
     assert.equal(env.ZWAVE_ENTRY_ID, '', JSON.stringify(text));
   }
   assert.equal(started({ ...OPTIONS, users: undefined }).ZWAVE_USERS, '[]', 'no login list is an empty one');

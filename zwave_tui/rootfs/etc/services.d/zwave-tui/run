@@ -11,9 +11,9 @@ set -e
 
 # ── Options ──────────────────────────────────────────────────────────────────
 # Read from the file the Supervisor writes at every start of the add-on
-# (v0.80.4). `bashio::config` asks the Supervisor's API for them over TCP with
-# SUPERVISOR_TOKEN, a route the Supervisor has deprecated: where it issues no
-# token, every option would be unreadable.
+# (v0.80.4). `bashio::config` asks the Supervisor's API for them over TCP with a
+# token, and this add-on is given none (supervisor_api_tcp: false): every option
+# would be unreadable.
 OPTIONS=/data/options.json
 # No options, no start: `export X="$(…)"` hides a failed read from `set -e`, and
 # an unread AUTH_ENABLED is the login gate off.
@@ -35,7 +35,6 @@ export ROUTE_POLL_INTERVAL_MS="$(( $(opt 'route_poll_interval') * 1000 ))"
 # ── Z-Wave JS connection ─────────────────────────────────────────────────────
 # Empty ZWAVE_ENTRY_ID ⇒ the data layer auto-discovers it via config_entries/get.
 export ZWAVE_ENTRY_ID="$(opt 'zwave_entry_id')"
-export HA_WS_URL="$(opt 'ha_ws_url')"
 # v0.13 read-only driver-WS telemetry (empty = disabled). Never used for actions.
 export DRIVER_WS_URL="$(opt 'driver_ws_url')"
 
@@ -125,11 +124,9 @@ export LOG_ARCHIVE_DRIVER="$(flag 'log_archive_driver')"
 # environment.
 export LOG_ARCHIVE_HOLD=/tmp/zwave-tui-backup.hold
 
-# SUPERVISOR_SOCKET (the Supervisor's Unix socket, the way to Home Assistant
-# since v0.80.4) is set by the Supervisor; what it may reach is set by
-# homeassistant_api: true. SUPERVISOR_TOKEN is set only by a Supervisor that does
-# not know supervisor_api_tcp: false (v0.80.5). The Node process inherits both.
-# Do NOT export either.
+# SUPERVISOR_SOCKET (the Supervisor's Unix socket, the only way to Home Assistant)
+# is set by the Supervisor; what it may reach is set by homeassistant_api: true.
+# The Node process inherits it. Do NOT export it.
 
 bashio::log.info "Starting Z-Wave TUI on :${PORT} (ssh=${SSH_ENABLED}:${SSH_PORT})…"
 

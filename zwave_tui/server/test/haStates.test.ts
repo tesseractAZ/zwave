@@ -76,19 +76,23 @@ test('an engine that CANNOT SEE the mesh degrades it — a monitoring gap is not
   assert.equal(by(boot, ENTITY_DEGRADED).state, 'off', 'a boot window is not an incident');
 });
 
-test('the publisher no-ops without a token, and never throws on a Core restart', async () => {
-  // Bare dev and the test suite must never reach the network; and when HA Core
-  // restarts every POST fails at once — which must not crash the add-on.
-  let calls = 0;
-  const noToken = startHaStates({ writeActions: false, data: data(), fetchImpl: (async () => { calls += 1; return new Response('', { status: 200 }); }) as never });
-  await noToken.publishNow();
-  noToken.stop();
-  assert.equal(calls, 0, 'no token ⇒ no network');
+test('the publisher no-ops without the Supervisor\'s socket, and never throws on a Core restart', async (t) => {
+  // Bare dev must never reach the network; and when HA Core restarts every POST
+  // fails at once — which must not crash the add-on.
+  const fetched = t.mock.method(globalThis, 'fetch', async () => new Response('', { status: 200 }));
+  for (const socketPath of [undefined, null, '']) {
+    const said: string[] = [];
+    const noSocket = startHaStates({ writeActions: false, data: data(), socketPath, log: (m) => said.push(m) });
+    await noSocket.publishNow();
+    noSocket.stop();
+    assert.equal(fetched.mock.callCount(), 0, 'no socket ⇒ no network');
+    assert.deepEqual(said, [], 'and no failure to report');
+  }
 
   const logs: string[] = [];
   const failing = startHaStates({
     writeActions: false,
-    data: data(), token: 't', log: (m) => logs.push(m),
+    data: data(), log: (m) => logs.push(m),
     fetchImpl: (async () => { throw new Error('ECONNREFUSED'); }) as never,
   });
   await failing.publishNow();
@@ -179,7 +183,7 @@ test('a publish failure is logged at WARN — the one line that must outlive log
   const log = Object.assign((m: string) => plain.push(m), { warn: (m: string) => warned.push(m) });
   const h = startHaStates({
     writeActions: false,
-    data: data(), token: 't', log, intervalMs: 1_000_000,
+    data: data(), log, intervalMs: 1_000_000,
     fetchImpl: (async () => ({ ok: false, status: 502 })) as never,
   });
   await h.publishNow();
@@ -194,7 +198,7 @@ test('a bare log function still works — the warn sink is optional (v0.66.1)', 
   const plain: string[] = [];
   const h = startHaStates({
     writeActions: false,
-    data: data(), token: 't', log: (m: string) => plain.push(m), intervalMs: 1_000_000,
+    data: data(), log: (m: string) => plain.push(m), intervalMs: 1_000_000,
     fetchImpl: (async () => ({ ok: false, status: 400 })) as never,
   });
   await h.publishNow();
@@ -227,7 +231,7 @@ test('one entity HA rejects does not stop the other three publishing (v0.68.0)',
   const posted: string[] = [];
   const h = startHaStates({
     writeActions: false,
-    data: data(), token: 't', log: () => {}, intervalMs: 1_000_000,
+    data: data(), log: () => {}, intervalMs: 1_000_000,
     fetchImpl: (async (url: string) => {
       posted.push(url);
       return url.endsWith(ENTITY_DEGRADED) ? { ok: false, status: 400 } : { ok: true, status: 200 };
@@ -247,7 +251,7 @@ test('a steady outage logs once — the latch is the message, not the count besi
   const log = Object.assign(() => {}, { warn: (m: string) => warned.push(m) });
   const h = startHaStates({
     writeActions: false,
-    data: data(), token: 't', log, intervalMs: 1_000_000,
+    data: data(), log, intervalMs: 1_000_000,
     fetchImpl: (async (url: string) =>
       // tick 1 fails all four; tick 2 fails only the first — same cause, new count
       (tick === 1 || url.endsWith(ENTITY_DEGRADED)) ? { ok: false, status: 502 } : { ok: true, status: 200 }) as never,
@@ -265,7 +269,7 @@ test('a publish requested mid-tick joins that tick instead of doubling it (v0.68
   const gate = new Promise<void>((r) => { release = r; });
   const h = startHaStates({
     writeActions: false,
-    data: data(), token: 't', log: () => {}, intervalMs: 1_000_000,
+    data: data(), log: () => {}, intervalMs: 1_000_000,
     fetchImpl: (async () => { calls += 1; await gate; return { ok: true, status: 200 }; }) as never,
   });
   const joined = h.publishNow();                 // arrives while the start-up tick is in flight
@@ -352,7 +356,7 @@ test('a refused publish names the REASON the refusal gave (v0.69.0)', async () =
   const log = Object.assign(() => {}, { warn: (m: string) => warned.push(m) });
   const h = startHaStates({
     writeActions: false,
-    data: data(), token: 't', log, intervalMs: 1_000_000,
+    data: data(), log, intervalMs: 1_000_000,
     fetchImpl: (async () => ({ ok: false, status: 400,
       text: async () => JSON.stringify({ result: 'error', message: 'System is not ready with state: shutdown' }) })) as never,
   });
@@ -441,7 +445,7 @@ test('the publisher hands the recommendation the master gate it was started with
     const h = startHaStates({
       writeActions, data: data({ symptoms: () => [sym],
         nodeById: (id: number) => ({ nodeId: id, name: `Node ${id}`, isListening: true, isLongRange: false, isController: false, status: 'alive', stats: {}, entities: [] }) as never }),
-      token: 't', intervalMs: 1_000_000,
+      intervalMs: 1_000_000,
       fetchImpl: (async (url: string, init: { body: string }) => { bodies.push({ url, body: init.body }); return new Response('', { status: 200 }); }) as never,
     });
     await h.publishNow();
@@ -530,7 +534,7 @@ test('nothing is published before the symptom engine has run: a node-down carrie
   let posts = 0;
   const eng = { enabled: true, ready: 3, total: 38, timeoutReady: 38, timeoutWindowBlind: 0, rttReady: 22, rttCeiling: 0, rssiReady: 22, band: 0, bands: 6 };
   const pub = startHaStates({
-    data: data({ engineStatus: () => ({ ...eng, ran }) }), baseUrl: 'http://x', token: 't', writeActions: false, intervalMs: 3_600_000,
+    data: data({ engineStatus: () => ({ ...eng, ran }) }), baseUrl: 'http://x', writeActions: false, intervalMs: 3_600_000,
     fetchImpl: (async () => { posts += 1; return { ok: true } as Response; }) as never,
   });
   try {
@@ -546,7 +550,7 @@ test('nothing is published before the first roster: the engine sensor read "0 of
   let ready = false;
   let posts = 0;
   const pub = startHaStates({
-    data: data({ ready: () => ready }), baseUrl: 'http://x', token: 't', writeActions: false, intervalMs: 3_600_000,
+    data: data({ ready: () => ready }), baseUrl: 'http://x', writeActions: false, intervalMs: 3_600_000,
     fetchImpl: (async () => { posts += 1; return { ok: true } as Response; }) as never,
   });
   try {
@@ -594,7 +598,7 @@ test('/api/health and the publisher share one gate: the roster and the first tic
     assert.equal(healthConclusions(d, 1e12, { writeActions: false, startedAt: 0 }).conclusionsReady, c.want, JSON.stringify(c));
     let posts = 0;
     const pub = startHaStates({
-      data: d, baseUrl: 'http://x', token: 't', writeActions: false, intervalMs: 3_600_000,
+      data: d, baseUrl: 'http://x', writeActions: false, intervalMs: 3_600_000,
       fetchImpl: (async () => { posts += 1; return { ok: true } as Response; }) as never,
     });
     try {
@@ -659,7 +663,7 @@ test('the first full publish after a failure logs the recovery: how long it last
   // recovering tick's POSTs, is measured there and not at the tick's start.
   const h = startHaStates({
     writeActions: false,
-    data: data(), token: 't', log, intervalMs: 1_000_000, clock: () => clockMs,
+    data: data(), log, intervalMs: 1_000_000, clock: () => clockMs,
     fetchImpl: (async (url: string) => {
       const failed = failing === 'all' || (failing === 'one' && url.endsWith(ENTITY_DEGRADED));
       clockMs += 1_000;

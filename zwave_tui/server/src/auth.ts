@@ -79,8 +79,7 @@ export function isAllowedOrigin(origin: string, sameOrigins: Set<string>): boole
  *   re-lock. Verified by driving the real wiring from a 172.30.33.9 peer: full
  *   TUI, no login gate.
  *
- *   Now pinned to the addresses `supervisor` actually resolves to (the add-on
- *   already dials that host for the Core WebSocket, so it always resolves).
+ *   Now pinned to the addresses `supervisor` actually resolves to.
  *   Resolution failure FAILS CLOSED: nothing is treated as ingress, so the
  *   operator logs in as they would from the LAN.
  *

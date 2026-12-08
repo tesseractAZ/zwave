@@ -6,7 +6,7 @@ import { test, type TestContext } from 'node:test';
 import assert from 'node:assert/strict';
 import { createServer, type IncomingHttpHeaders, type Server, type ServerResponse } from 'node:http';
 import { createServer as createNetServer } from 'node:net';
-import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -25,10 +25,17 @@ async function waitFor(cond: () => boolean, what: string, ms = 6000): Promise<vo
   }
 }
 
-// The dev and production fallbacks read these; no test here may use one.
-for (const k of ['SUPERVISOR_TOKEN', 'SUPERVISOR_SOCKET', 'HA_WS_URL', 'DEV_HA_TOKEN', 'DEV_HA_TOKEN_FILE', 'DEV_HA_WS_URL']) delete process.env[k];
+// What has ever told the server where Home Assistant is, or how to log in. No
+// test here may find one it did not set itself.
+const ENV = ['NODE_ENV', 'SUPERVISOR_TOKEN', 'HASSIO_TOKEN', 'SUPERVISOR_SOCKET', 'HA_WS_URL', 'DEV_HA_TOKEN', 'DEV_HA_TOKEN_FILE', 'DEV_HA_WS_URL'];
+for (const k of ENV) delete process.env[k];
 
-const SUPERVISOR_URL = 'ws://supervisor/core/websocket';
+/** Set some of them, for one test. */
+function env(t: TestContext, vars: Record<string, string>): void {
+  t.after(() => { for (const k of ENV) delete process.env[k]; });
+  for (const k of ENV) delete process.env[k];
+  Object.assign(process.env, vars);
+}
 
 function sockDir(t: TestContext): string {
   const dir = mkdtempSync(join(tmpdir(), 'zt-s-'));
@@ -83,6 +90,20 @@ function client(t: TestContext, opts: HaWsClientOptions): { c: ReturnType<typeof
   return { c, logs };
 }
 
+/** A Home Assistant on TCP that lets anyone in, and what reached it. */
+async function homeAssistant(t: TestContext): Promise<{ url: string; dials: number; auths: unknown[] }> {
+  const wss = new WebSocketServer({ port: 0, host: '127.0.0.1' });
+  await new Promise<void>((r) => wss.once('listening', () => r()));
+  t.after(() => new Promise<void>((r) => { for (const s of wss.clients) s.terminate(); wss.close(() => r()); }));
+  const f = { url: `ws://127.0.0.1:${(wss.address() as { port: number }).port}`, dials: 0, auths: [] as unknown[] };
+  wss.on('connection', (ws) => {
+    f.dials++;
+    ws.send(JSON.stringify({ type: 'auth_required' }));
+    ws.on('message', (raw) => { f.auths.push(JSON.parse(String(raw))); ws.send(JSON.stringify({ type: 'auth_ok' })); });
+  });
+  return f;
+}
+
 const ready: DataProvider = {
   ready: () => true,
   symptoms: () => [],
@@ -95,20 +116,16 @@ const ready: DataProvider = {
   efficacyFor: () => null,
 } as never;
 
-test('supervisor socket (v0.80.4): only the Supervisor\'s own address goes over it', () => {
+test('supervisor socket (v0.80.4): the WebSocket\'s address on it, and none without it', () => {
   const sock = '/run/supervisor/api/supervisor.sock';
-  assert.equal(supervisorWsAddress(SUPERVISOR_URL, sock), `ws+unix:${sock}:/core/websocket`);
-  assert.equal(supervisorWsAddress('ws://supervisor/core/websocket?x=1', sock), `ws+unix:${sock}:/core/websocket?x=1`);
-  for (const none of [null, undefined, '']) assert.equal(supervisorWsAddress(SUPERVISOR_URL, none), null, 'no socket');
-  for (const other of ['ws://192.0.2.1:8123/api/websocket', 'ws://supervisor.example/core/websocket', 'ws://homeassistant:8123/api/websocket', 'not a url', '']) {
-    assert.equal(supervisorWsAddress(other, sock), null, other);
-  }
+  assert.equal(supervisorWsAddress(sock), `ws+unix:${sock}:/core/websocket`);
+  for (const none of [null, undefined, '']) assert.equal(supervisorWsAddress(none), null, 'no socket');
 });
 
 test('supervisor socket (v0.80.4): with no token at all, the WebSocket connects over it, authenticates and answers', { timeout: 30_000 }, async (t) => {
   const path = join(sockDir(t), 's');
   const f = await supervisor(t, path);
-  const { c, logs } = client(t, { url: SUPERVISOR_URL, socketPath: path, token: null });
+  const { c, logs } = client(t, { socketPath: path });
   c.start();
   await waitFor(() => c.ready(), 'the client authenticates');
   assert.deepEqual(f.upgrades.map((u) => u.url), ['/core/websocket']);
@@ -116,51 +133,42 @@ test('supervisor socket (v0.80.4): with no token at all, the WebSocket connects 
   assert.ok(logs.some((l) => l === `connected to ws+unix:${path}:/core/websocket; awaiting auth`), `the log names the way in: ${logs.join(' | ')}`);
 });
 
-test('supervisor socket (v0.80.4): a token beside the socket is not sent on it', { timeout: 30_000 }, async (t) => {
+test('supervisor socket (v0.81.0): with a socket, no other address is dialled and no token is sent', { timeout: 30_000 }, async (t) => {
   const path = join(sockDir(t), 's');
   const f = await supervisor(t, path);
-  const { c } = client(t, { url: SUPERVISOR_URL, socketPath: path, token: 'the-real-token' });
-  c.start();
-  await waitFor(() => c.ready(), 'the client authenticates');
-  assert.deepEqual(f.auths, [{ type: 'auth', access_token: 'supervisor-socket' }], 'the message is required, and its token is not read');
+  const other = await homeAssistant(t);
+  // Handed to the client, and left in the environment.
+  env(t, { DEV_HA_WS_URL: other.url, DEV_HA_TOKEN: 'the-real-token', SUPERVISOR_TOKEN: 'the-real-token', HA_WS_URL: other.url });
+  for (const opts of [{ url: other.url, token: 'the-real-token' }, {}]) {
+    f.auths.length = 0;
+    const { c } = client(t, { ...opts, socketPath: path });
+    c.start();
+    await waitFor(() => c.ready(), 'the client authenticates');
+    assert.deepEqual(f.auths, [{ type: 'auth', access_token: 'supervisor-socket' }], 'the message is required, and its token is not read');
+  }
   assert.doesNotMatch(JSON.stringify(f.upgrades), /the-real-token/);
-});
-
-test('supervisor socket (v0.80.4): another Home Assistant address is dialled with the token, socket or no socket', { timeout: 30_000 }, async (t) => {
-  const path = join(sockDir(t), 's');
-  const f = await supervisor(t, path);
-  const auths: unknown[] = [];
-  const wss = new WebSocketServer({ port: 0, host: '127.0.0.1' });
-  await new Promise<void>((r) => wss.once('listening', () => r()));
-  t.after(() => new Promise<void>((r) => { for (const s of wss.clients) s.terminate(); wss.close(() => r()); }));
-  wss.on('connection', (ws) => {
-    ws.send(JSON.stringify({ type: 'auth_required' }));
-    ws.on('message', (raw) => { auths.push(JSON.parse(String(raw))); ws.send(JSON.stringify({ type: 'auth_ok' })); });
-  });
-  const { c } = client(t, { url: `ws://127.0.0.1:${(wss.address() as { port: number }).port}`, socketPath: path, token: 'tok' });
-  c.start();
-  await waitFor(() => c.ready(), 'the client authenticates');
-  assert.deepEqual(auths, [{ type: 'auth', access_token: 'tok' }]);
-  assert.equal(f.upgrades.length, 0, 'the socket was not used');
+  await sleep(200); // a dial is accepted on a later turn of the event loop
+  assert.equal(other.dials, 0);
 });
 
 test('supervisor socket (v0.80.4): a missing socket is an error, retried until it is back, never a fallback to TCP', { timeout: 30_000 }, async (t) => {
   const path = join(sockDir(t), 's');
-  const { c, logs } = client(t, { url: SUPERVISOR_URL, socketPath: path, token: 'the-real-token' });
+  const other = await homeAssistant(t);
+  const { c, logs } = client(t, { url: other.url, socketPath: path, token: 'the-real-token' });
   c.start();
   await waitFor(() => logs.some((l) => /^ws error: /.test(l)), 'the dial fails');
-  assert.match(c.lastError() ?? '', /ENOENT/, 'the failure is the socket file, not a name lookup of the Supervisor');
+  assert.match(c.lastError() ?? '', /ENOENT/, 'the failure is the socket file');
   assert.equal(c.ready(), false);
   const f = await supervisor(t, path);
   await waitFor(() => c.ready(), 'the client reconnects once the socket exists', 15_000);
   assert.ok(f.upgrades.length >= 1);
-  assert.ok(!logs.some((l) => /ENOTFOUND|EAI_AGAIN|ws:\/\/supervisor/.test(l)), `nothing dialled TCP: ${logs.join(' | ')}`);
+  assert.equal(other.dials, 0, `nothing dialled TCP: ${logs.join(' | ')}`);
 });
 
 test('supervisor socket (v0.80.4): a Supervisor that restarts makes a new socket file, and the client takes it', { timeout: 30_000 }, async (t) => {
   const path = join(sockDir(t), 's');
   const first = await supervisor(t, path);
-  const { c } = client(t, { url: SUPERVISOR_URL, socketPath: path, token: null });
+  const { c } = client(t, { socketPath: path });
   c.start();
   await waitFor(() => c.ready(), 'the first connection');
   await first.stop();
@@ -170,45 +178,74 @@ test('supervisor socket (v0.80.4): a Supervisor that restarts makes a new socket
   assert.equal(second.upgrades.length, 1);
 });
 
-test('supervisor socket (v0.80.4): neither socket nor token is still a no-op that says so', { timeout: 30_000 }, async (t) => {
-  const { c, logs } = client(t, { url: SUPERVISOR_URL, socketPath: null, token: null });
-  c.start();
-  assert.deepEqual(logs, ['no Supervisor socket or token — HA WS client is a no-op (dev mode)']);
-  await assert.rejects(c.send({ type: 'x' }), /^Error: HA WS client not configured \(no Supervisor socket or token\)$/);
-  // Another address changes nothing, and an empty socket path is no socket.
-  const dev = client(t, { url: 'ws://192.0.2.1:8123/api/websocket', socketPath: '', token: null });
-  dev.c.start();
-  assert.deepEqual(dev.logs, ['no Supervisor socket or token — HA WS client is a no-op (dev mode)']);
-  await assert.rejects(dev.c.send({ type: 'x' }), /^Error: HA WS client not configured \(no Supervisor socket or token\)$/);
-});
+const UNCONFIGURED = /^Error: HA WS client not configured \(no Supervisor socket\)$/;
 
-test('no token (v0.80.5): with a socket, an ha_ws_url it does not serve is warned of by name, once, and not dialled', { timeout: 30_000 }, async (t) => {
-  const path = join(sockDir(t), 's');
-  const f = await supervisor(t, path);
-  let dials = 0;
-  const elsewhere = createNetServer((s) => { dials++; s.destroy(); });
-  await new Promise<void>((r) => elsewhere.listen(0, '127.0.0.1', () => r()));
-  t.after(() => new Promise<void>((r) => elsewhere.close(() => r())));
-  const url = `ws://127.0.0.1:${(elsewhere.address() as { port: number }).port}/api/websocket`;
+test('no TCP route (v0.81.0): the add-on with no socket dials nothing, whatever token or address it is left with, and warns once', { timeout: 30_000 }, async (t) => {
+  const other = await homeAssistant(t);
+  const left = { SUPERVISOR_TOKEN: 'tok', HASSIO_TOKEN: 'tok', HA_WS_URL: other.url, DEV_HA_WS_URL: other.url, DEV_HA_TOKEN: 'tok' };
+  env(t, { ...left, NODE_ENV: 'production' });
 
   const info: string[] = [];
   const warned: string[] = [];
-  const c = createHaWsClient({ url, socketPath: path, token: null, log: Object.assign((m: string) => { info.push(m); }, { warn: (m: string) => { warned.push(m); } }) });
+  const c = createHaWsClient({ socketPath: null, log: Object.assign((m: string) => { info.push(m); }, { warn: (m: string) => { warned.push(m); } }) });
   t.after(() => c.stop());
   c.start();
   c.start();
-  assert.equal(warned.length, 1);
-  assert.match(warned[0], /^ha_ws_url must name the host supervisor: .* not connecting to Home Assistant/);
+  assert.deepEqual(warned, ['the Supervisor gives this add-on no Unix socket (SUPERVISOR_SOCKET is not set) — not connecting to Home Assistant; Supervisor 2026.11.1 or later is needed']);
   assert.deepEqual(info, [], 'at warning level: it is seen at log_level: warning');
-  await assert.rejects(c.send({ type: 'x' }), /^Error: HA WS client not configured \(ha_ws_url does not name the host supervisor\)$/);
+  await assert.rejects(c.send({ type: 'x' }), UNCONFIGURED);
+  // An empty path is no socket, a logger with no levels still says it, and half
+  // of a way in is not made whole by the environment.
+  for (const opts of [{ socketPath: '' }, { url: other.url }, { token: 'tok' }]) {
+    const plain = client(t, opts);
+    plain.c.start();
+    assert.deepEqual(plain.logs, warned, JSON.stringify(opts));
+    await assert.rejects(plain.c.send({ type: 'x' }), UNCONFIGURED);
+  }
   await sleep(200); // a dial is accepted on a later turn of the event loop
-  assert.equal(dials, 0, 'the address was not dialled');
-  assert.equal(f.upgrades.length, 0, 'nor the socket in its place');
+  assert.equal(other.dials, 0);
 
-  // A logger with no levels still says it.
-  const plain = client(t, { url, socketPath: path, token: null });
-  plain.c.start();
-  assert.deepEqual(plain.logs, warned);
+  // Control: outside the add-on the same environment is a developer's own Home
+  // Assistant, so nothing above passed because the address was unreachable.
+  env(t, left);
+  const dev = client(t, { socketPath: null });
+  dev.c.start();
+  await waitFor(() => dev.c.ready(), 'the dev client authenticates');
+  assert.deepEqual(other.auths, [{ type: 'auth', access_token: 'tok' }]);
+});
+
+test('dev (v0.81.0): an address and its token are both needed, and the token may be in a file', { timeout: 30_000 }, async (t) => {
+  const other = await homeAssistant(t);
+  const dir = sockDir(t);
+  const file = join(dir, 'token');
+  writeFileSync(file, ' from-a-file\n');
+  const blank = join(dir, 'blank');
+  writeFileSync(blank, '\n');
+  // SUPERVISOR_TOKEN and HA_WS_URL are not read outside the add-on either.
+  const short: Record<string, string>[] = [
+    {},
+    { DEV_HA_WS_URL: other.url },
+    { DEV_HA_TOKEN: 'tok' },
+    { DEV_HA_WS_URL: other.url, SUPERVISOR_TOKEN: 'tok' },
+    { HA_WS_URL: other.url, DEV_HA_TOKEN: 'tok' },
+    { DEV_HA_WS_URL: other.url, DEV_HA_TOKEN_FILE: join(dir, 'gone') },
+    { DEV_HA_WS_URL: other.url, DEV_HA_TOKEN_FILE: blank },
+  ];
+  for (const vars of short) {
+    env(t, vars);
+    const { c, logs } = client(t, { socketPath: null });
+    c.start();
+    assert.deepEqual(logs, ['no Supervisor socket, and no DEV_HA_WS_URL with a token — HA WS client is a no-op (dev mode)'], JSON.stringify(vars));
+    await assert.rejects(c.send({ type: 'x' }), UNCONFIGURED);
+  }
+  await sleep(200);
+  assert.equal(other.dials, 0);
+
+  env(t, { DEV_HA_WS_URL: other.url, DEV_HA_TOKEN_FILE: file });
+  const { c } = client(t, { socketPath: null });
+  c.start();
+  await waitFor(() => c.ready(), 'the dev client authenticates');
+  assert.deepEqual(other.auths, [{ type: 'auth', access_token: 'from-a-file' }]);
 });
 
 test('supervisor socket (v0.80.4): with no token, the states are posted over it, six to a publish', { timeout: 30_000 }, async (t) => {
@@ -227,34 +264,6 @@ test('supervisor socket (v0.80.4): with no token, the states are posted over it,
     assert.equal(Number(r.headers['content-length']), Buffer.byteLength(r.body), 'the length is in bytes');
     assert.equal(r.headers.authorization, undefined, 'no token goes with it');
     assert.ok('state' in (JSON.parse(r.body) as object));
-  }
-});
-
-test('supervisor socket (v0.80.4): a token beside the socket is not sent with a post either', { timeout: 30_000 }, async (t) => {
-  const path = join(sockDir(t), 's');
-  const f = await supervisor(t, path);
-  const p = startHaStates({ writeActions: false, data: ready, socketPath: path, token: 'the-real-token', intervalMs: 3_600_000 });
-  t.after(() => p.stop());
-  await p.publishNow();
-  assert.equal(f.reqs.length, 6);
-  assert.doesNotMatch(JSON.stringify(f.reqs), /the-real-token|authorization/i);
-});
-
-test('supervisor socket (v0.80.4): where there is no socket, a post carries the token as before', { timeout: 30_000 }, async (t) => {
-  const seen: { url: string; headers: Record<string, string> }[] = [];
-  for (const socketPath of [undefined, null, '']) {
-    seen.length = 0;
-    const p = startHaStates({
-      writeActions: false, data: ready, socketPath, token: 'tok', intervalMs: 3_600_000,
-      fetchImpl: async (url, init) => { seen.push({ url, headers: init.headers }); return new Response('{}'); },
-    });
-    await p.publishNow();
-    p.stop();
-    assert.equal(seen.length, 6);
-    for (const s of seen) {
-      assert.match(s.url, /^http:\/\/supervisor\/core\/api\/states\//);
-      assert.deepEqual(s.headers, { authorization: 'Bearer tok', 'content-type': 'application/json' });
-    }
   }
 });
 
@@ -335,13 +344,23 @@ test('socketFetch (v0.80.4): a reply cut short, one that is not HTTP, an upgrade
   await assert.rejects(socketFetch(cut)(...post('not a url')), /Invalid URL/);
 });
 
-test('supervisor socket (v0.80.4): the server hands it to both transports, and takes it as being run by the Supervisor', () => {
-  const read = (p: string): string => readFileSync(resolve(dirname(fileURLToPath(import.meta.url)), '../src', p), 'utf8');
+test('supervisor socket (v0.81.0): the server hands both transports the socket and nothing else, and takes it as being run by the Supervisor', () => {
+  const src = resolve(dirname(fileURLToPath(import.meta.url)), '../src');
+  const read = (p: string): string => readFileSync(resolve(src, p), 'utf8');
   assert.match(read('config.ts'), /\n  supervisorSocket: process\.env\.SUPERVISOR_SOCKET \|\| null,\n/);
   const idx = read('index.ts');
-  assert.match(idx, /createHaWsClient\(\{\n    url: config\.haWsUrl,\n    socketPath: config\.supervisorSocket,\n    token: config\.supervisorToken \?\? null,\n/);
-  assert.match(idx, /startHaStates\(\{\n    data: provider,\n    socketPath: config\.supervisorSocket,\n    token: config\.supervisorToken,\n/);
-  assert.match(idx, /const underSupervisor = config\.supervisorSocket != null \|\| Boolean\(config\.supervisorToken\);/);
+  assert.match(idx, /createHaWsClient\(\{\n    socketPath: config\.supervisorSocket,\n    log,\n  \}\);\n/);
+  const states = /startHaStates\(\{\n([\s\S]*?)\n  \}\);\n/.exec(idx);
+  assert.ok(states);
+  assert.deepEqual([...states[1].matchAll(/^    (\w+)/gm)].map((m) => m[1]), ['data', 'socketPath', 'log', 'writeActions', 'startedAt']);
+  assert.match(states[1], /^    socketPath: config\.supervisorSocket,$/m);
+  assert.match(idx, /const underSupervisor = config\.supervisorSocket != null;/);
   assert.match(idx, /if \(aa\.enforcing \|\| !underSupervisor\) log\(/, 'a missing AppArmor profile is still warned of');
   assert.match(idx, /log\(underSupervisor\n    \? `HA states: publishing/);
+
+  // Nothing reads a token, or an address for Home Assistant, from the add-on's
+  // environment.
+  const files = readdirSync(src, { recursive: true, encoding: 'utf8' }).filter((p) => p.endsWith('.ts'));
+  assert.ok(files.includes('index.ts') && files.some((p) => p.endsWith('haWsClient.ts')), 'fixture guard: the scan sees the sources');
+  for (const p of files) assert.doesNotMatch(read(p), /SUPERVISOR_TOKEN|HASSIO_TOKEN|(?<!DEV_)HA_WS_URL|ha_ws_url/, p);
 });

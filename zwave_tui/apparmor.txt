@@ -67,9 +67,9 @@ profile zwave_tui flags=(attach_disconnected,mediate_deleted) {
   signal,
 
   # TCP: the HTTP + WebSocket console (8788), the SSH TUI (2324) and the
-  # outbound Home Assistant Core and Z-Wave JS WebSockets. Not enforced by the
-  # host parser (see PARSER); raw sockets are blocked through the capability
-  # list instead (net_raw below).
+  # outbound Z-Wave JS WebSocket. Home Assistant is reached over the
+  # Supervisor's Unix socket. Not enforced by the host parser (see PARSER); raw
+  # sockets are blocked through the capability list instead (net_raw below).
   network,
 
   # --- Capabilities --------------------------------------------------------

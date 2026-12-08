@@ -1,5 +1,32 @@
 # Changelog
 
+## 0.81.0
+
+The Supervisor's Unix socket is now the only way the add-on reaches Home
+Assistant. 0.80.4 moved to the socket, 0.80.5 stopped asking for the token of the
+TCP route, and this release removes that route's code and its option. Nothing
+changes on screen, and the stored files keep their format.
+
+### Removed — the TCP route to Home Assistant
+
+- The `ha_ws_url` option is gone. Where the Supervisor gives a socket, 0.80.5
+  connected only to an address on the host `supervisor`, and did so over the
+  socket.
+- The server no longer reads `SUPERVISOR_TOKEN`, and posts states nowhere but on
+  the socket.
+- A value saved for `ha_ws_url` is ignored, and the Supervisor notes in its own
+  log that the option does not exist.
+
+### Changed — Supervisor 2026.11.1 or later is needed
+
+- 2026.11.1 is the first Supervisor release to give an add-on the socket. On an
+  older one the add-on logs `the Supervisor gives this add-on no Unix socket` at
+  warning level and does not connect to Home Assistant.
+
+### Tests
+
+- 2,095 tests. 2,375 mutation-harness entries (19 labelled equivalent).
+
 ## 0.80.5
 
 The add-on no longer asks the Supervisor for a token, which closes the TCP route
