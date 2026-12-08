@@ -270,17 +270,6 @@ configuration:
       (recomendado: sobrevive a que se vuelva a agregar la integración).
       Especifique un id de entrada de configuración explícito solo si tiene más
       de una entrada zwave_js.
-  ha_ws_url:
-    name: Avanzado · URL del WebSocket de Home Assistant
-    description: >-
-      Déjelo en el valor predeterminado ws://supervisor/core/websocket para una
-      instalación normal. Solo el host supervisor autentica a este complemento, y
-      ninguna opción aporta otro inicio de sesión: con cualquier otro host el
-      complemento no se conecta (o, con un Supervisor anterior que aún emite un
-      token, le envía ese token a ese host). Nunca el WebSocket del controlador
-      (para eso está la URL del controlador, a continuación): la capa de datos usa
-      los comandos zwave_js de Home Assistant, que el servidor del controlador no
-      atiende.
   driver_ws_url:
     name: Avanzado · URL del WebSocket del controlador Z-Wave JS (telemetría de solo lectura)
     description: >-

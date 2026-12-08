@@ -63,9 +63,9 @@ async function main(): Promise<void> {
   /** When this run began (v0.72.0): symptom dwell state is in memory, so the
    *  recommendation's persistence clock starts here, and says so. */
   const bootedAt = Date.now();
-  log(`Z-Wave TUI v${config.version} starting — HA ${supervisorWsAddress(config.haWsUrl, config.supervisorSocket) ?? config.haWsUrl}`);
-  // Run by the Supervisor, which gives the add-on its socket, a token, or both.
-  const underSupervisor = config.supervisorSocket != null || Boolean(config.supervisorToken);
+  log(`Z-Wave TUI v${config.version} starting — HA ${supervisorWsAddress(config.supervisorSocket) ?? '(no Supervisor socket)'}`);
+  // Run by the Supervisor, which gives the add-on its socket.
+  const underSupervisor = config.supervisorSocket != null;
   // Which AppArmor profile is in force (v0.74.4): a rejected profile is
   // otherwise silent. Only a Supervisor-run add-on is expected to enforce.
   {
@@ -74,12 +74,10 @@ async function main(): Promise<void> {
     else log.warn(`security: AppArmor ${aa.label} — the add-on's own profile is not in force (apparmor.txt, LOADING)`);
   }
 
-  // 1) HA Core WebSocket (the Supervisor's Unix socket, or SUPERVISOR_TOKEN auth
-  //    where there is none; no-ops if unconfigured in dev).
+  // 1) HA Core WebSocket, over the Supervisor's Unix socket (no-ops if
+  //    unconfigured in dev).
   const client = createHaWsClient({
-    url: config.haWsUrl,
     socketPath: config.supervisorSocket,
-    token: config.supervisorToken ?? null,
     log,
   });
   client.start();
@@ -428,7 +426,6 @@ async function main(): Promise<void> {
   const haStates = startHaStates({
     data: provider,
     socketPath: config.supervisorSocket,
-    token: config.supervisorToken,
     log,
     // v0.72.0: the recommendation names a verb only when the operator could run it.
     writeActions: config.writeActions,
@@ -436,7 +433,7 @@ async function main(): Promise<void> {
   });
   log(underSupervisor
     ? `HA states: publishing ${ENTITY_DEGRADED} + 5 sensors every ${HA_STATE_PUBLISH_MS / 1000}s`
-    : 'HA states: no Supervisor socket or token — engine conclusions stay local (bare dev)');
+    : 'HA states: no Supervisor socket — engine conclusions stay local');
 
   // 8) Graceful shutdown — stop the transports, timers, and sockets in order.
   let closing = false;

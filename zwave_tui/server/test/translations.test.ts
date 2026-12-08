@@ -77,7 +77,7 @@ test('non-English files keep the literals an operator must type or match', () =>
   // the help describe a setting the schema will reject.
   for (const file of files.filter((f) => f !== 'en.yaml')) {
     const text = readFileSync(join(TRANSLATIONS, file), 'utf8');
-    for (const literal of ['CONFIRM', 'margin', 'dbm', 'scrypt:', 'ws://supervisor/core/websocket', 'ws://core-zwave-js:3000', 'zwave_js', 'network_status']) {
+    for (const literal of ['CONFIRM', 'margin', 'dbm', 'scrypt:', 'ws://core-zwave-js:3000', 'zwave_js', 'network_status']) {
       assert.ok(text.includes(literal), `${file} lost the literal "${literal}"`);
     }
   }

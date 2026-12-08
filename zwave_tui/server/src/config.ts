@@ -41,42 +41,14 @@ export const config = {
   host: process.env.HOST ?? '::',
 
   /**
-   * HA Core WebSocket endpoint the data layer speaks to. The default names the
-   * Supervisor, which is reached over its Unix socket where it offers one
-   * (`supervisorSocket`, v0.80.4); any other address gets `supervisorToken`.
-   *
-   * ★ This used to suggest overriding it to `ws://core-zwave-js:3000` "to talk
-   *   to the zwave-js driver server directly (phase 2)". That advice was both
-   *   stale and broken: the driver socket arrived in v0.13 as a SEPARATE,
-   *   strictly read-only client (`driverWsUrl` below), and pointing this URL at
-   *   the driver cannot work — the data layer speaks HA's `zwave_js/*`
-   *   commands, which zwave-js-server does not serve.
-   */
-  // `||`, not `??`. The `ha_ws_url` option's schema is `str?` — CLEARABLE in
-  // the HA UI — and the run script exports a cleared value as the EMPTY STRING,
-  // which `??` happily accepts. Clearing the field to "get the default back" instead
-  // produced `haWsUrl: ''`, and the WS client then tried to connect to nothing.
-  haWsUrl:
-    process.env.HA_WS_URL ||
-    (process.env.NODE_ENV !== 'production' ? process.env.DEV_HA_WS_URL : undefined) ||
-    'ws://supervisor/core/websocket',
-  /**
-   * The Supervisor's Unix socket, set by a Supervisor that offers one (v0.80.4;
-   * seen from 2026.11). It is the way to Home Assistant, for the WebSocket and
-   * for the published states alike: the socket identifies the add-on, and no
-   * token is sent on it. Null where there is none. Never a fallback pair: with
-   * a socket set, a failing socket is an error to retry, not a reason to go
-   * back to the token.
+   * The Supervisor's Unix socket (v0.80.4): the way to Home Assistant, for the
+   * WebSocket and for the published states alike, and the only one (v0.81.0).
+   * The socket identifies the add-on, and no token is sent on it. Null where
+   * the Supervisor offers none (before 2026.11.1) and in bare dev: the states
+   * then stay local, and the WS client no-ops unless the dev variables point it
+   * at a Home Assistant (haWsClient.ts).
    */
   supervisorSocket: process.env.SUPERVISOR_SOCKET || null,
-  /**
-   * The Supervisor's TCP token. The add-on asks for none (`supervisor_api_tcp:
-   * false` in config.yaml, v0.80.5); a Supervisor that does not know that key
-   * issues it all the same. Used only where there is no `supervisorSocket`, and
-   * for a `haWsUrl` that is not the Supervisor's. With no socket either (bare
-   * dev), the WS client no-ops rather than crashing.
-   */
-  supervisorToken: process.env.SUPERVISOR_TOKEN,
 
   /**
    * Optional override of the zwave_js config-entry id. Empty/absent = the

@@ -22,25 +22,21 @@
  *      answered in time is released on its socket (v0.79.7): Home Assistant
  *      still registers it when it gets to it.
  *
+ * The way in is the Supervisor's Unix socket (supervisorSocket.ts), and in the
+ * add-on there is no other (v0.81.0): no URL option, and no token. For local
+ * dev outside the container, where there is no socket, set `DEV_HA_WS_URL` and
+ * `DEV_HA_TOKEN` (or `DEV_HA_TOKEN_FILE`) to point at your own HA instance —
+ * nothing about a specific machine is hard-coded.
+ *
  * Auth handshake: on connect HA sends `{type:'auth_required'}`; we reply with
  * `{type:'auth', access_token}` and wait for `{type:'auth_ok'}`. Over the
- * Supervisor's Unix socket (v0.80.4) the message is still required and its token
- * is not read, so none is sent.
+ * socket the message is still required and its token is not read, so none is
+ * sent.
  *
  * Resilience: application-level heartbeat (WS ping/pong) terminates a wedged
  * session, and the socket auto-reconnects with capped exponential backoff. With
- * neither the Supervisor's socket nor a token (running the server locally for
- * dev without the token file) the client is a safe no-op: `start()` logs once,
- * `ready()` is false, and `send()`/`subscribe()` reject with a clear message.
- *
- * Production reads `process.env.HA_WS_URL` (default `ws://supervisor/core/websocket`).
- * That address is the Supervisor's, and where the Supervisor offers a Unix
- * socket it is reached over the socket (supervisorSocket.ts); otherwise, and for
- * any other address, with `process.env.SUPERVISOR_TOKEN`, which the add-on asks
- * the Supervisor not to issue (config.yaml, v0.80.5). For local
- * dev outside the container, set `DEV_HA_WS_URL` and `DEV_HA_TOKEN` (or
- * `DEV_HA_TOKEN_FILE`) to point at your own HA instance — nothing about a
- * specific machine is hard-coded.
+ * no way in the client is a safe no-op: `start()` logs once, `ready()` is
+ * false, and `send()`/`subscribe()` reject with a clear message.
  */
 
 import WebSocket from 'ws';
@@ -90,13 +86,14 @@ export interface SendTimeouts {
 }
 
 export interface HaWsClientOptions {
-  /** Override the WS URL. Defaults to env `HA_WS_URL` then the supervisor/dev URL. */
-  url?: string;
-  /** Override the bearer token. Defaults to env `SUPERVISOR_TOKEN` then the dev token file. */
-  token?: string | null;
-  /** The Supervisor's Unix socket (v0.80.4), used in place of the token when
-   *  the URL is the Supervisor's own. Null or absent ⇒ the URL is dialled. */
+  /** The Supervisor's Unix socket (v0.80.4). Set ⇒ it is the way in, and
+   *  `url` and `token` are not read. */
   socketPath?: string | null;
+  /** Where there is no socket, the address to dial and the token to send it
+   *  (tests). The add-on passes neither (v0.81.0); outside production they
+   *  default to the `DEV_HA_*` variables. */
+  url?: string;
+  token?: string | null;
   /** Line logger (defaults to a no-op). */
   log?: LogSink;
   /** How long a socket may take to open and authenticate before it is
@@ -190,56 +187,33 @@ export function notReadyCause(lastErr: string | null, socketOpen: boolean): stri
   return 'not connected';
 }
 
-/**
- * Resolve the bearer token: explicit → SUPERVISOR_TOKEN (set by HA) → an
- * optional dev token (non-production only).
- *
- * For local development outside the container, set either `DEV_HA_TOKEN` (the
- * token itself) or `DEV_HA_TOKEN_FILE` (a path to read it from). Nothing about
- * a specific machine is hard-coded — in the add-on NODE_ENV=production, so this
- * dev branch never runs there.
- */
-function resolveToken(explicit?: string | null): string | null {
-  if (explicit != null && explicit !== '') return explicit;
-  const env = process.env.SUPERVISOR_TOKEN;
-  if (env && env.length > 0) return env;
-  if (process.env.NODE_ENV !== 'production') {
-    if (process.env.DEV_HA_TOKEN) return process.env.DEV_HA_TOKEN.trim();
-    const file = process.env.DEV_HA_TOKEN_FILE;
-    if (file) {
-      try {
-        const t = readFileSync(file, 'utf8').trim();
-        if (t) return t;
-      } catch {
-        /* no readable dev token file — fall through to unconfigured no-op */
-      }
-    }
-  }
-  return null;
+/** Whether this is the installed add-on: its image sets NODE_ENV. */
+const installed = (): boolean => process.env.NODE_ENV === 'production';
+
+/** A developer's own Home Assistant, e.g.
+ *  `ws://homeassistant.local:8123/api/websocket`. Never in the add-on. */
+function devUrl(): string | null {
+  return installed() ? null : process.env.DEV_HA_WS_URL || null;
 }
 
-/**
- * Resolve the WS URL: explicit → HA_WS_URL → the Supervisor proxy. For local
- * dev, set HA_WS_URL (or DEV_HA_WS_URL) to your HA instance, e.g.
- * `ws://homeassistant.local:8123/api/websocket`.
- */
-function resolveUrl(explicit?: string): string {
-  if (explicit) return explicit;
-  if (process.env.HA_WS_URL) return process.env.HA_WS_URL;
-  if (process.env.NODE_ENV !== 'production' && process.env.DEV_HA_WS_URL) {
-    return process.env.DEV_HA_WS_URL;
+/** The token for it: `DEV_HA_TOKEN` (the token itself) or `DEV_HA_TOKEN_FILE`
+ *  (a path to read it from). Never in the add-on. */
+function devToken(): string | null {
+  if (installed()) return null;
+  if (process.env.DEV_HA_TOKEN) return process.env.DEV_HA_TOKEN.trim();
+  const file = process.env.DEV_HA_TOKEN_FILE;
+  if (!file) return null;
+  try {
+    return readFileSync(file, 'utf8').trim() || null;
+  } catch {
+    return null; // no readable dev token file: unconfigured
   }
-  return 'ws://supervisor/core/websocket';
 }
 
 class HaWebSocketClient implements HaWsClient {
-  private readonly url: string;
-  /** The Supervisor's Unix socket, when that is how the URL is reached. */
-  private readonly socketAddress: string | null;
+  /** The way in, and what the auth message carries there; null ⇒ none. */
+  private readonly url: string | null;
   private readonly token: string | null;
-  /** The Supervisor gave the add-on a socket, whether or not the URL is one it
-   *  serves (v0.80.5). */
-  private readonly socketOffered: boolean;
   private readonly log: LogSink;
   private readonly authTimeoutMs: number;
 
@@ -248,7 +222,7 @@ class HaWebSocketClient implements HaWsClient {
   private authenticated = false;
   private started = false;
   private stopped = false;
-  private warnedNoToken = false;
+  private saidUnconfigured = false;
   private lastErr: string | null = null;
 
   private reconnectAttempts = 0;
@@ -275,30 +249,28 @@ class HaWebSocketClient implements HaWsClient {
   private readonly readyCallbacks = new Set<() => void>();
 
   constructor(opts: HaWsClientOptions = {}) {
-    const url = resolveUrl(opts.url);
-    this.socketAddress = supervisorWsAddress(url, opts.socketPath);
-    this.url = this.socketAddress ?? url;
-    this.socketOffered = Boolean(opts.socketPath);
-    this.token = resolveToken(opts.token);
+    const socketAddress = supervisorWsAddress(opts.socketPath);
+    this.url = socketAddress ?? (opts.url || devUrl());
+    this.token = socketAddress != null ? SOCKET_ACCESS_TOKEN : (opts.token || devToken());
     this.log = opts.log ?? (() => {});
     this.authTimeoutMs = opts.authTimeoutMs ?? AUTH_TIMEOUT_MS;
   }
 
-  /** Whether there is a way in: the Supervisor's socket, or a token. */
+  /** Whether there is a way in. */
   private configured(): boolean {
-    return this.socketAddress != null || this.token != null;
+    return this.url != null && this.token != null;
   }
 
   start(): void {
     if (!this.configured()) {
-      if (!this.warnedNoToken) {
-        this.warnedNoToken = true;
-        if (this.socketOffered) {
-          // Not dev: an installed add-on whose URL is not the Supervisor's, and
-          // which will see nothing (v0.80.5).
-          (this.log.warn ?? this.log)('ha_ws_url must name the host supervisor: this add-on has no token to send to any other — not connecting to Home Assistant (the default is ws://supervisor/core/websocket)');
+      if (!this.saidUnconfigured) {
+        this.saidUnconfigured = true;
+        if (installed()) {
+          // Not dev: the add-on on a Supervisor too old to give it a socket,
+          // where it will see nothing (v0.81.0).
+          (this.log.warn ?? this.log)('the Supervisor gives this add-on no Unix socket (SUPERVISOR_SOCKET is not set) — not connecting to Home Assistant; Supervisor 2026.11.1 or later is needed');
         } else {
-          this.log('no Supervisor socket or token — HA WS client is a no-op (dev mode)');
+          this.log('no Supervisor socket, and no DEV_HA_WS_URL with a token — HA WS client is a no-op (dev mode)');
         }
       }
       return;
@@ -455,14 +427,15 @@ class HaWebSocketClient implements HaWsClient {
   /* ─── internals ─────────────────────────────────────────────────────── */
 
   private connect(): void {
-    if (this.stopped) return;
+    const url = this.url;
+    if (this.stopped || url == null) return;
     this.authenticated = false;
     let ws: WebSocket;
     try {
-      ws = new WebSocket(this.url);
+      ws = new WebSocket(url);
     } catch (e) {
       this.lastErr = errMsg(e);
-      this.log(`failed to open ${this.url}: ${this.lastErr}`);
+      this.log(`failed to open ${url}: ${this.lastErr}`);
       this.scheduleReconnect();
       return;
     }
@@ -489,7 +462,7 @@ class HaWebSocketClient implements HaWsClient {
       }
     }, this.authTimeoutMs);
     ws.on('open', () => {
-      this.log(`connected to ${this.url}; awaiting auth`);
+      this.log(`connected to ${url}; awaiting auth`);
     });
     ws.on('message', (data: WebSocket.RawData) => this.handleMessage(data));
     ws.on('pong', () => {
@@ -536,10 +509,9 @@ class HaWebSocketClient implements HaWsClient {
   }
 
   private sendAuth(): void {
-    if (!this.ws || !this.configured()) return;
+    if (!this.ws) return;
     try {
-      const token = this.socketAddress != null ? SOCKET_ACCESS_TOKEN : this.token;
-      this.ws.send(JSON.stringify({ type: 'auth', access_token: token }));
+      this.ws.send(JSON.stringify({ type: 'auth', access_token: this.token }));
     } catch (e) {
       this.log(`failed to send auth: ${errMsg(e)}`);
     }
@@ -698,7 +670,7 @@ class HaWebSocketClient implements HaWsClient {
   private waitReady(timeoutMs: number): Promise<void> {
     if (this.authenticated) return Promise.resolve();
     if (!this.configured()) {
-      return Promise.reject(new Error(`HA WS client not configured (${this.socketOffered ? 'ha_ws_url does not name the host supervisor' : 'no Supervisor socket or token'})`));
+      return Promise.reject(new Error('HA WS client not configured (no Supervisor socket)'));
     }
     if (this.stopped) return Promise.reject(new Error('HA WS client stopped'));
     if (!this.started) this.start();

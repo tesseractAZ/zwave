@@ -239,16 +239,6 @@ configuration:
       Leave blank to auto-discover the zwave_js integration (recommended — it
       survives re-adds of the integration). Set an explicit config-entry id only
       if you run more than one zwave_js entry.
-  ha_ws_url:
-    name: Advanced · Home Assistant WebSocket URL
-    description: >-
-      Leave at the default ws://supervisor/core/websocket for a normal install.
-      Only the host supervisor logs this add-on in, and no option supplies another
-      login: with any other host the add-on does not connect (or, on an older
-      Supervisor that still issues a token, sends that host the token). Never the
-      driver socket (that is the Z-Wave JS driver WebSocket URL option below): the
-      data layer speaks Home Assistant's zwave_js commands, which the driver
-      server does not serve.
   driver_ws_url:
     name: Advanced · Z-Wave JS driver WebSocket URL (read-only telemetry)
     description: >-
