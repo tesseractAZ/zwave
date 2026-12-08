@@ -158,7 +158,7 @@ waits for an authenticated socket (`readyMs`, 10 s by default), and a wait that
 runs out rejects with `HA WS not ready (<cause>)`, the line the roster refresh
 logs as `refresh failed: …`. A socket that is open has passed the upgrade and
 waits for `auth_ok`: the cause is `auth timeout`, or `last error: auth_invalid:
-…` when a token rejection is the last failure recorded; a refusal or connect
+…` when a refused login is the last failure recorded; a refusal or connect
 failure recorded before that socket opened is stale and is not named.
 Otherwise the cause is the socket's last recorded failure: `Core unreachable:
 HTTP 502` when the upgrade was refused with a 5xx status (on the reference
@@ -5079,7 +5079,8 @@ fine ring that is display + recent-window evidence only.
 
 `SUPERVISOR_SOCKET` is conspicuously **not** exported: it is the Supervisor's to
 set, and the Node process inherits it. `config.ts` reads it as `supervisorSocket`
-(§12.3.2). It is not set in dev, where the WS client no-ops rather than crashing.
+(§12.3.2). It is not set in dev, where the WS client no-ops rather than crashing,
+unless the `DEV_HA_*` variables name a Home Assistant (§12.4).
 
 #### 12.3.1 Dual-stack bind
 

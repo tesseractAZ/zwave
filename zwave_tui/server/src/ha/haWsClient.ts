@@ -168,7 +168,7 @@ function errMsg(e: unknown): string {
  * and the log read `refresh failed: HA WS not ready (auth timeout)` — a
  * pointer at the token — while Core was down. It names the cause now:
  *  · a socket that is open has passed the upgrade and waits for `auth_ok`:
- *    `auth timeout`, or `last error: auth_invalid: …` when a token rejection
+ *    `auth timeout`, or `last error: auth_invalid: …` when a refused login
  *    is the last failure recorded (an older connect failure is stale);
  *  · otherwise the socket's last failure: an upgrade refused with a 5xx status
  *    (`Core unreachable: HTTP 502`, the refusal seen through each Core restart
@@ -553,7 +553,7 @@ class HaWebSocketClient implements HaWsClient {
   private handleAuthInvalid(msg: HaMessage): void {
     this.lastErr = `auth_invalid: ${msg.message ? String(msg.message) : 'token rejected'}`;
     this.log(this.lastErr);
-    // Let the socket close and back off; a rotated token may authenticate next time.
+    // Let the socket close and back off; the next try may be let in.
     if (this.ws) {
       try {
         this.ws.close();

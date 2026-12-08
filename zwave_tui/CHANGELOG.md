@@ -9,8 +9,9 @@ changes on screen, and the stored files keep their format.
 
 ### Removed — the TCP route to Home Assistant
 
-- The `ha_ws_url` option is gone. Since 0.80.5 only an address on the host
-  `supervisor` worked, and any such address went over the socket.
+- The `ha_ws_url` option is gone. Where the Supervisor gives a socket, 0.80.5
+  connected only to an address on the host `supervisor`, and did so over the
+  socket.
 - The server no longer reads `SUPERVISOR_TOKEN`, and posts states nowhere but on
   the socket.
 - A value saved for `ha_ws_url` is ignored, and the Supervisor notes in its own
