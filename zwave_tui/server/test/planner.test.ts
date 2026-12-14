@@ -300,6 +300,11 @@ test('missed-replies: power-cycle first (physical), the path second, re-intervie
     assert.match(path.title, /what sits between it and the controller/);
     assert.equal(path.cost, 'physical');
     assert.equal(interview.blocked, 'replies lost — an interview needs them');
+    assert.match(interview.title, /not while replies go missing/);
+    assert.equal(interview.cost, 'caution');
+    assert.equal(interview.basis, 'source');
+    assert.equal(cycle.basis, 'lore');
+    assert.equal(path.basis, 'lore');
     assert.ok(!p.candidates.some((c) => c.action === 'ping' || c.action === 'healNode'), 'no ping, no rebuild');
   }
 });
@@ -307,7 +312,12 @@ test('missed-replies: power-cycle first (physical), the path second, re-intervie
 test('missed-replies on a Long-Range node names no repeater in any title or rationale', () => {
   const p = planFor(sym('missed-replies', { nodeId: 300 }), node(300, { isLongRange: true }), ON);
   assert.match(p.candidates[1].title, /Long-Range is a direct link/);
+  assert.equal(p.candidates[1].cost, 'physical');
   for (const c of p.candidates) assert.ok(!/repeater/i.test(`${c.title} ${c.rationale}`), c.title);
+  // A symptom that outlives its node in the roster: the id alone says Long-Range (review).
+  const gone = planFor(sym('missed-replies', { nodeId: 300 }), undefined, ON);
+  assert.match(gone.candidates[1].title, /Long-Range is a direct link/);
+  for (const c of gone.candidates) assert.ok(!/repeater/i.test(`${c.title} ${c.rationale}`), `roster miss: ${c.title}`);
 });
 
 test('missed-replies keeps its re-interview blocked on a Dead node and offers no refresh to block', () => {

@@ -407,8 +407,9 @@ const seededArming = (now: number): SymptomState => new Map([[KEY, { since: now 
 const oneTick = (now: number, coarse: CoarseBucket[], opts: { sweepMs?: number } = {}) =>
   mr(detectSymptoms(input(now, { 16: coarse }, opts), seededArming(now)));
 
-test('missed-replies window: a bucket opened exactly at now is judged, not taken for a clock behind', () => {
-  assert.ok(missedReplyScan(ring(bucket(3, { tx: 1, to: 1 }), bucket(2, { tx: 1, to: 1 }), bucket(1, { tx: 1, to: 1 }), bucket(0, { tx: 1 })), B0));
+test('missed-replies window: a bucket opened exactly at now is read, not taken for a clock behind', () => {
+  const w = missedReplyScan(ring(bucket(3, { tx: 1, to: 1 }), bucket(2, { tx: 1, to: 1 }), bucket(1, { tx: 1, to: 1 }), bucket(0, { tx: 1 })), B0);
+  assert.equal(w?.tx, 4, 'its send is counted');
 });
 
 test('missed-replies: a half-hour that books its own timeout and one carried from the half-hour before counts both', () => {
@@ -467,6 +468,12 @@ test('missed-replies: the engine\'s settle span reaches the window and the detec
   const state: SymptomState = new Map([[KEY, matured()]]);
   const s = mr(detectSymptoms({ ...input(now, { 16: shape }), probeAnswerSpanMs: 120_000 }, state));
   assert.equal(s?.evidence[1].value, '3; the newest was answered', 'the detector: the span it was given');
+  // An arming entry reads the window with the same span (review: only the raised branch was pinned).
+  // Under 120 s bucket 1 gives no verdict, so the newest two judged are misses and it raises.
+  const arming = [...misses, bucket(2, { tx: 4, to: 2 }), bucket(1, { tx: 1, rx: 1 })];
+  const tick = (span?: number) => mr(detectSymptoms({ ...input(now, { 16: ring(...arming) }), ...(span != null ? { probeAnswerSpanMs: span } : {}) }, seededArming(now)));
+  assert.ok(tick(120_000), 'arming, 120 s span: raised');
+  assert.equal(tick(), undefined, 'arming, the 30 s default: the answered half-hour holds it off');
 });
 
 test('missed-replies: a held entry stays in the quarantine for the dwell after it was last judged, inclusive', () => {
@@ -567,6 +574,8 @@ test('missed-replies: the detector tells the caller which nodes it judged this t
   };
   const thin = ring(bucket(3, { tx: 1, to: 1 }), bucket(2, { tx: 1, to: 1 }), bucket(1, { tx: 1, to: 1 }));
   assert.deepEqual(rated(node16(), new Map()), [16], 'a window that can hold a raise');
+  const healthy = ring(...[8, 7, 6, 5, 4, 3, 2, 1].map((k) => bucket(k, { tx: 2, rx: 1 })));
+  assert.deepEqual(rated(healthy, new Map()), [16], 'judged, healthy, nothing raised: still rated (review: not only a breach)');
   assert.deepEqual(rated(thin, new Map()), [], 'thin, not raised: not judged');
   assert.deepEqual(rated(thin, new Map([[KEY, matured()]])), [16], 'thin, raised: judged on the scan');
   assert.deepEqual(rated(node16(), new Map([[KEY, matured()]]), { status: NodeStatus.Dead }), [], 'Dead: not judged');

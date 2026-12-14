@@ -2680,6 +2680,8 @@ test('a node too quiet for 10 minutes but rated over 24 h by missed-replies is n
       const alive = { isListening: true, status: NodeStatus.Alive };
       inner.coarseOf = () => missedReplyRing(Date.now());
       assert.equal(as(alive), 0, 'rated over 24 h: not counted');
+      inner.coarseOf = () => missedReplyRing(Date.now()).map((b) => ({ ...b, dTimeout: 0 }));
+      assert.equal(as(alive), 0, 'healthy and rated over 24 h: not counted (review: not only a breach)');
       assert.equal(as({ isListening: false, status: NodeStatus.Asleep }), base.length, 'asleep: no timeout detector rates it');
       assert.equal(as({ isListening: true, status: NodeStatus.Dead }), base.length, 'Dead: counted');
       inner.coarseOf = () => [];

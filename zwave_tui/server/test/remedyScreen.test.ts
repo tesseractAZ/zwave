@@ -1154,6 +1154,19 @@ test('a missed-replies card draws its blocked re-interview, and no owed probes u
   // Control: a scored kind on the same node still says its probes are owed.
   const rp = plain(renderRemedy(ctxWith(200, 40, [sym()], { probeable: () => true, verifyOwedFor: () => 3, autoPingState: () => apSnap() })));
   assert.match(rp, /3 verification probes still owed — the score is pending, not absent/);
+  // Every kind the ledger never scores, not only this one (review: the CHANGELOG names them all).
+  // missed-report's node is not probeable, so it never reaches the owed branch.
+  for (const kind of ['node-down', 'repeated-frames'] as const) {
+    const j = plain(renderRemedy(ctxWith(200, 40, [sym({ kind, severity: kind === 'node-down' ? 'crit' : 'warn' })], { probeable: () => true, verifyOwedFor: () => 3, autoPingState: () => apSnap() })));
+    assert.match(j, /not measured by the ledger/, `${kind}: fixture guard`);
+    assert.doesNotMatch(j, /still owed|score pending|owed — pending/, `${kind}: no owed line`);
+  }
+  // At 80 columns each row keeps its [cost · basis] tag through its short title (review).
+  const at80 = plain(renderRemedy(ctxWith(80, 40, [mr])));
+  assert.match(at80, /· Power-cycle the device \[physical · lore\]/, at80);
+  assert.match(at80, /· Then check what sits between it and the controller \[physical · lore\]/, at80);
+  const lr80 = plain(renderRemedy(ctxWith(80, 40, [{ ...mr, nodeId: 300 }])));
+  assert.match(lr80, /· Close the distance or clear the obstruction \[physical · lore\]/, lr80);
 });
 
 test('with no auto-ping runner only a card of a kind with a recovery metric says auto-ping is off (v0.79.9)', () => {
@@ -1363,6 +1376,8 @@ test('partial coverage counts the nodes too quiet to rate timeouts, beside the t
   assert.match(quiet, /timeouts 33\/39\s+unmeasured 38\s+rtt 23\/39/, `the token follows the series it qualifies: ${quiet}`);
   assert.match(quiet, /timeout: 38 too quiet, asleep or Dead — timeout detectors skip them\./, quiet);
   assert.match(plain(renderRemedy(engCtx(120, 24, { ...PARTIAL, timeoutWindowBlind: 38 }))), /timeout: 38 not rated — too quiet, asleep or Dead; no timeout detector judges them\./);
+  assert.match(plain(renderRemedy(engCtx(60, 24, { ...PARTIAL, timeoutWindowBlind: 38 }))), /timeout: 38 too quiet, asleep or Dead to rate\./, '60 columns');
+  assert.match(plain(renderRemedy(engCtx(40, 24, { ...PARTIAL, timeoutWindowBlind: 38 }))), /timeout: 38 not rated\./, '40 columns');
   const none = plain(renderRemedy(engCtx(80, 24, PARTIAL)));
   assert.doesNotMatch(none, /unmeasured|too quiet/, 'no thin window ⇒ neither the token nor the line');
   assert.notEqual(quiet, none, 'the screen changes with timeoutWindowBlind');
