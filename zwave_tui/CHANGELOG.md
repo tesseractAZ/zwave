@@ -17,7 +17,8 @@ instead.
   sends, in at least 3 half-hours, with the newest 2 judged half-hours missed,
   the newest miss within the longer of 3 hours and the sweep cadence plus 1
   hour, and either at least 15 % of a judged half-hour's sends missed on
-  average or the newest 2 closed judged half-hours each missing at least half
+  average or, when every missed half-hour of the day is in the newest run of
+  misses, the newest 2 closed judged half-hours each missing at least half
   their sends, with the hold rule true on the same window. A raise never rests
   on one lightly missed half-hour, and the hold does not clear it on the
   window it raised on. Once raised it is judged on any acknowledged send in
@@ -44,13 +45,13 @@ instead.
   reports its state after each Set, or supervises its reports, and is switched
   between reads around the clock can keep it from raising; heavy traffic that
   expects no reply dilutes the share a raise needs, and the hold only by the
-  half-hours it fills or where it falls in the same half-hours as the reads; a
-  device that misses under half the sends of each half-hour raises, after a
-  day of answered half-hours, only once its misses average 15 % per judged
-  half-hour, up to three read intervals after the read that brings its
-  per-send share to 25 % (in simulation, 20–24 h after the first miss instead
-  of 12 h at a 4-hour sweep); and a node that only a sweep of 8 hours or
-  slower reads is never raised.
+  half-hours it fills or where it falls in the same half-hours as the reads;
+  after a day of answered half-hours, a device that misses under half the
+  sends of each half-hour, or one whose every read misses after an earlier
+  miss that day, raises only once its misses average 15 % per judged
+  half-hour, which can take most of a day (in simulation, up to 19 to 22 hours
+  after the first miss with reads every 1 to 4 hours); and a node that only a
+  sweep of 8 hours or slower reads is never raised.
 - Severity warn. It opens no ledger episode, so no verification reads go to a
   node that does not answer them. It does not count toward a mesh event,
   though a mesh event or an edge cluster folds it under itself, as it does a

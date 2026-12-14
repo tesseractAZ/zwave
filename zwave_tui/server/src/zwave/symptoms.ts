@@ -308,7 +308,7 @@ const MISSED_REPLY_MIN_TIMEOUTS = 4; // at least this many missed replies…
 const MISSED_REPLY_MIN_RATE = 0.25; // …at least this share of acknowledged sends…
 const MISSED_REPLY_MIN_BUCKETS = 3; // …in at least this many half-hours…
 const MISSED_REPLY_IN_A_ROW = 2; // …the newest this many judged half-hours all missed
-const MISSED_REPLY_HEAVY_SHARE = 0.5; // …and the misses at the hold line per half-hour, or the newest MISSED_REPLY_IN_A_ROW closed judged ones each this share missed
+const MISSED_REPLY_HEAVY_SHARE = 0.5; // …and the misses at the hold line per half-hour, or the newest MISSED_REPLY_IN_A_ROW closed judged ones each this share missed with every miss of the day in the newest run
 const MISSED_REPLY_CLEAR_IN_A_ROW = 3; // a raised one clears after this many answered in a row…
 const MISSED_REPLY_CLEAR_AFTER_MS = 6 * 60 * 60_000; // …the newest begun at least this long after the newest miss
 const MISSED_REPLY_RECENT_MS = 3 * 60 * 60_000; // to RAISE, the newest miss no older than this…
@@ -757,15 +757,18 @@ function missedReplyEligible(node: NodeSnapshot): boolean {
  *  and the hold rule true on the same window. A raise never rests on one
  *  lightly missed half-hour: on the per-send share alone, a dense burst lifted
  *  a busy node's day over the line, and each routine missed pair raised it
- *  until the next answered half-hour cleared it (review). The heavy pair lets
- *  a node whose every read misses raise as soon as two closed half-hours show
- *  it, though the day before held many answered ones; the average alone
- *  waited for those to leave the day, two read intervals at a 3 h sweep
- *  (review). The open half-hour is not one of the pair, since one lost send in
- *  it reads 100 %. The hold rule on the same window keeps a raise on the pair
- *  from clearing at once when the open half-hour misses lightly. A raise can
- *  still clear on a later tick, when an old half-hour leaves the day or the
- *  open one books another answered send. A node read only by a sweep of 8 h or slower
+ *  until the next answered half-hour cleared it (review). The heavy pair
+ *  (`missedReplyHeavyPair`) stands in for the average when a node that
+ *  answered all day has stopped: the average alone waited for the answered
+ *  half-hours to leave the day, two read intervals at a 3 h sweep (review).
+ *  The rest of the rule still applies, so the third missed half-hour, the
+ *  fourth timeout and 25 % of the day's sends set the time. The hold rule on
+ *  the same window keeps a raise on the pair from clearing at once when the
+ *  open half-hour misses lightly. A raise can still clear on a later tick,
+ *  whenever the window changes: an old half-hour leaves the day, or the open
+ *  one closes or books another send, a lost one included (a lightly missed
+ *  open half-hour joins the average and becomes the newest judged one). A
+ *  node read only by a sweep of 8 h or slower
  *  never has 4 reads, so 4 timeouts, inside one 24 h window, and is never
  *  raised; a slower sweep below that delays the first raise, as it takes
  *  longer to collect them. */
@@ -776,8 +779,22 @@ function missedReplyRaises(w: MissedReplyWindow, now: number, sweepMs: number | 
     && w.missedInARow >= MISSED_REPLY_IN_A_ROW
     && w.newestMissAt != null
     && now - w.newestMissAt < Math.max(MISSED_REPLY_RECENT_MS, (sweepMs ?? 0) + MISSED_REPLY_RECENT_MARGIN_MS)
-    && (w.missShareSum >= TIMEOUT_RATE_ABS * w.judgedBuckets || w.heavyInARow >= MISSED_REPLY_IN_A_ROW)
+    && (w.missShareSum >= TIMEOUT_RATE_ABS * w.judgedBuckets || missedReplyHeavyPair(w))
     && missedReplyHolds(w);
+}
+
+/** The heavy pair (v0.82.0): the newest MISSED_REPLY_IN_A_ROW closed judged
+ *  half-hours each missed at least MISSED_REPLY_HEAVY_SHARE of their sends,
+ *  and every missed half-hour in the day is in the newest run of misses: a
+ *  device that answered and has stopped. The open half-hour is not one of the
+ *  pair, since one lost send in it reads 100 %. A miss before that run marks
+ *  a node that loses replies now and then, and there one lost poll of a
+ *  half-hour that holds two is half its sends: with a burst lifting the day
+ *  over 25 %, each routine pair raised it until the next answered half-hour
+ *  cleared it, and a refresh that never answers, straddling two half-hours,
+ *  did so four times a day (review). Such a node waits for the average. */
+function missedReplyHeavyPair(w: MissedReplyWindow): boolean {
+  return w.heavyInARow >= MISSED_REPLY_IN_A_ROW && w.missedInARow >= w.missedBuckets;
 }
 
 /** A raised missed-replies symptom holds (v0.82.0) while its misses, averaged

@@ -365,6 +365,25 @@ test('missed-replies: a raise on the heavy pair needs the hold rule on the same 
   assert.ok(raises(shape({ tx: 6, to: 1, rx: 5 })), '1 of 6 holds');
 });
 
+test('missed-replies: the heavy pair needs every miss of the day in the newest run — after a burst, a routine pair on a 15-minute poll does not raise (review: it raised and cleared all day)', () => {
+  const answered = Array.from({ length: 36 }, (_, i) => bucket(4 + i, { tx: 2, rx: 2 }));
+  const shape = ring(bucket(40, { tx: 32, to: 30, rx: 2 }), ...answered, bucket(2, { tx: 2, to: 1, rx: 1 }), bucket(1, { tx: 2, to: 1, rx: 1 }));
+  const w = missedReplyWindow(shape, T);
+  assert.ok(w && w.timeouts >= 0.25 * w.tx && w.heavyInARow === 2 && w.missedInARow === 2 && w.missedBuckets === 3
+    && w.missShareSum < 0.15 * w.judgedBuckets, 'fixture guard: over 25 % per send, a heavy pair, the burst outside its run, under the average');
+  assert.equal(raises(shape), undefined);
+});
+
+test('missed-replies: one stray miss earlier in the day sends the heavy pair back to the average', () => {
+  const failing = [bucket(12, { tx: 6, to: 6 }), bucket(6, { tx: 6, to: 6 }), bucket(0, { tx: 6, to: 6 })];
+  assert.ok(raises(ring(...answeredDay(13), ...failing)), 'control: no stray miss');
+  const shape = ring(bucket(40, { tx: 1, to: 1 }), ...answeredDay(13), ...failing);
+  const w = missedReplyWindow(shape, T);
+  assert.ok(w && w.heavyInARow === 2 && w.missedInARow === 3 && w.missedBuckets === 4
+    && w.missShareSum < 0.15 * w.judgedBuckets, 'fixture guard: a heavy pair, one miss outside its run, under the average');
+  assert.equal(raises(shape), undefined);
+});
+
 test('missed-replies: the evidence percentage rounds a half up (review: 23 of 40 read 57 %)', () => {
   const s = raises(ring(bucket(1, { tx: 10, to: 6 }), bucket(2, { tx: 10, to: 6 }), bucket(3, { tx: 10, to: 6 }), bucket(4, { tx: 10, to: 5 })));
   assert.ok(s);
