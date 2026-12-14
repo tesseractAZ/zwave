@@ -753,8 +753,9 @@ function missedReplyEligible(node: NodeSnapshot): boolean {
  *  share, spread over separate half-hours, the newest judged ones missed, the
  *  newest miss recent — within the larger of 3 h and the sweep cadence plus an
  *  hour — then either the hold's per-half-hour average at the line or the
- *  newest two closed judged half-hours each missing at least half their sends,
- *  and the hold rule true on the same window. A raise never rests on one
+ *  newest two closed judged half-hours each missing at least half their sends
+ *  with every miss of the day in the newest run of misses
+ *  (`missedReplyHeavyPair`), and the hold rule true on the same window. A raise never rests on one
  *  lightly missed half-hour: on the per-send share alone, a dense burst lifted
  *  a busy node's day over the line, and each routine missed pair raised it
  *  until the next answered half-hour cleared it (review). The heavy pair

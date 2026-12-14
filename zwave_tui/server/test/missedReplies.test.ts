@@ -384,6 +384,19 @@ test('missed-replies: one stray miss earlier in the day sends the heavy pair bac
   assert.equal(raises(shape), undefined);
 });
 
+test('missed-replies: the only episode of a clean day raises on the heavy pair, and the next answered half-hour clears it (review: documented, one onset per episode)', () => {
+  const episode = (k: number) => [bucket(k + 2, { tx: 32, to: 30, rx: 2 }), bucket(k + 1, { tx: 2, to: 1, rx: 1 }), bucket(k, { tx: 2, to: 1, rx: 1 })];
+  const answered = (from: number, to: number) => Array.from({ length: to - from + 1 }, (_, i) => bucket(from + i, { tx: 2, rx: 2 }));
+  const shape = ring(...answered(4, 47), ...episode(1), bucket(0, { tx: 1, rx: 1 }));
+  const w = missedReplyWindow(shape, T);
+  assert.ok(w && w.timeouts >= 0.25 * w.tx && w.heavyInARow === 3 && w.missedInARow === 3 && w.missedBuckets === 3
+    && w.missShareSum < 0.15 * w.judgedBuckets, 'fixture guard: the episode is the whole run, under the average');
+  assert.ok(raises(shape), 'raised on the pair');
+  const later = ring(...answered(5, 47), ...episode(2), bucket(1, { tx: 2, rx: 2 }), bucket(0, { tx: 1, rx: 1 }));
+  const state: SymptomState = new Map([[KEY, matured()]]);
+  assert.equal(mr(detectSymptoms(input(T, { 16: later }), state)), undefined, 'the half-hour after it answered: cleared');
+});
+
 test('missed-replies: the evidence percentage rounds a half up (review: 23 of 40 read 57 %)', () => {
   const s = raises(ring(bucket(1, { tx: 10, to: 6 }), bucket(2, { tx: 10, to: 6 }), bucket(3, { tx: 10, to: 6 }), bucket(4, { tx: 10, to: 5 })));
   assert.ok(s);
