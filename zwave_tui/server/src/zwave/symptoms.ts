@@ -644,20 +644,29 @@ export function windowTimeoutRate(samples: EvidenceSample[], now: number, window
  *  otherwise it gives no verdict and is skipped. missedReplyScan gives null
  *  with no acknowledged send in the window or a bucket dated after now (the
  *  clock stepped back); missedReplyWindow also when the window cannot hold a
- *  raise: fewer acknowledged sends than the timeouts a raise needs, or fewer
- *  half-hours with a send than it needs. */
+ *  raise: fewer sends or misses than the timeouts a raise needs, or fewer
+ *  half-hours with a send or a miss than the missed half-hours it needs (a
+ *  timeout booked in the half-hour after its send makes a missed half-hour
+ *  with no send, so the gate counts what the raise counts — review). */
 export interface MissedReplyWindow {
   tx: number;
   timeouts: number;
   rx: number;
   missedBuckets: number;
-  sendBuckets: number;
+  /** Half-hours with an acknowledged send or a miss. */
+  activeBuckets: number;
   /** The newest judged half-hours that all missed, counted from the newest. */
   missedInARow: number;
   /** The newest judged half-hours that were all answered, counted from the newest. */
   answeredInARow: number;
-  /** Acknowledged sends in the half-hours that gave a verdict (missed or answered). */
-  judgedTx: number;
+  /** Half-hours that gave a verdict (missed or answered). */
+  judgedBuckets: number;
+  /** Over the missed half-hours, the share of each one's sends that missed
+   *  (a timeout booked after its send counts its half-hour as fully missed). */
+  missShareSum: number;
+  /** The newest judged half-hour's own share of missed sends; 0 when it was
+   *  answered or nothing was judged. */
+  newestShare: number;
   /** Start of the newest bucket with a miss. */
   newestMissAt: number | null;
   /** Start of the newest answered bucket. */
@@ -668,13 +677,15 @@ export function missedReplyScan(buckets: readonly CoarseBucket[], now: number, s
   let timeouts = 0;
   let rx = 0;
   let missedBuckets = 0;
-  let sendBuckets = 0;
+  let activeBuckets = 0;
   let missedInARow = 0;
   let answeredInARow = 0;
   let streak: 'missed' | 'answered' | 'done' | null = null;
   let newestMissAt: number | null = null;
   let newestAnsweredAt: number | null = null;
-  let judgedTx = 0;
+  let judgedBuckets = 0;
+  let missShareSum = 0;
+  let newestShare: number | null = null;
   for (let i = buckets.length - 1; i >= 0; i--) {
     const b = buckets[i];
     if (b.t0 > now) return null; // the clock stepped back
@@ -682,7 +693,7 @@ export function missedReplyScan(buckets: readonly CoarseBucket[], now: number, s
     tx += b.dTx;
     timeouts += b.dTimeout;
     rx += b.dRx;
-    if (b.dTx >= 1) sendBuckets += 1;
+    if (b.dTx >= 1 || b.dTimeout >= 1) activeBuckets += 1;
     const missed = b.dTimeout >= 1;
     const answered = !missed && b.dTx >= 1 && b.dRx >= 1 && b.t0 + COARSE_BUCKET_MS + settleMs <= now;
     if (missed) {
@@ -691,18 +702,21 @@ export function missedReplyScan(buckets: readonly CoarseBucket[], now: number, s
     }
     if (answered && newestAnsweredAt == null) newestAnsweredAt = b.t0;
     if (!missed && !answered) continue;
-    judgedTx += b.dTx;
+    judgedBuckets += 1;
+    const share = missed ? Math.min(1, b.dTimeout / Math.max(1, b.dTx)) : 0;
+    missShareSum += share;
+    if (newestShare == null) newestShare = share;
     if (streak == null) streak = missed ? 'missed' : 'answered';
     if (streak === 'missed' && missed) missedInARow += 1;
     else if (streak === 'answered' && answered) answeredInARow += 1;
     else streak = 'done';
   }
   if (tx === 0) return null;
-  return { tx, timeouts, rx, missedBuckets, sendBuckets, missedInARow, answeredInARow, judgedTx, newestMissAt, newestAnsweredAt };
+  return { tx, timeouts, rx, missedBuckets, activeBuckets, missedInARow, answeredInARow, judgedBuckets, missShareSum, newestShare: newestShare ?? 0, newestMissAt, newestAnsweredAt };
 }
 export function missedReplyWindow(buckets: readonly CoarseBucket[], now: number, settleMs = PROBE_ANSWER_SPAN_MS): MissedReplyWindow | null {
   const w = missedReplyScan(buckets, now, settleMs);
-  if (w == null || w.tx < MISSED_REPLY_MIN_TIMEOUTS || w.sendBuckets < MISSED_REPLY_MIN_BUCKETS) return null;
+  if (w == null || Math.max(w.tx, w.timeouts) < MISSED_REPLY_MIN_TIMEOUTS || w.activeBuckets < MISSED_REPLY_MIN_BUCKETS) return null;
   return w;
 }
 
@@ -725,23 +739,27 @@ function missedReplyEligible(node: NodeSnapshot): boolean {
 }
 
 /** A fresh missed-replies breach (v0.82.0): enough misses, at a high enough
- *  share, spread over separate half-hours, the newest judged ones missed, and
- *  the newest miss recent — within the larger of 3 h and the sweep cadence
- *  plus an hour, so a slower sweep delays the first raise. A node read fewer
- *  than 4 times a day (a sweep of 8 h or slower, one timeout per read) never
- *  has the 4 timeouts in 3 half-hours a raise needs, and is never raised. */
+ *  share, spread over separate half-hours, the newest judged ones missed, the
+ *  newest miss recent — within the larger of 3 h and the sweep cadence plus an
+ *  hour — and the hold rule true on the same window, so a raise is never
+ *  cleared on the next tick. A node read only by a sweep of 8 h or slower
+ *  never has 4 reads, so 4 timeouts, inside one 24 h window, and is never
+ *  raised; a slower sweep below that delays the first raise, as it takes
+ *  longer to collect them. */
 function missedReplyRaises(w: MissedReplyWindow, now: number, sweepMs: number | undefined): boolean {
   return w.timeouts >= MISSED_REPLY_MIN_TIMEOUTS
     && w.timeouts >= MISSED_REPLY_MIN_RATE * w.tx
     && w.missedBuckets >= MISSED_REPLY_MIN_BUCKETS
     && w.missedInARow >= MISSED_REPLY_IN_A_ROW
     && w.newestMissAt != null
-    && now - w.newestMissAt < Math.max(MISSED_REPLY_RECENT_MS, (sweepMs ?? 0) + MISSED_REPLY_RECENT_MARGIN_MS);
+    && now - w.newestMissAt < Math.max(MISSED_REPLY_RECENT_MS, (sweepMs ?? 0) + MISSED_REPLY_RECENT_MARGIN_MS)
+    && missedReplyHolds(w);
 }
 
-/** A raised missed-replies symptom holds (v0.82.0) while its share, counted
- *  over the half-hours that gave a verdict, stays at the absolute timeout line,
- *  until the newest three judged half-hours were
+/** A raised missed-replies symptom holds (v0.82.0) while its misses, averaged
+ *  over the half-hours that gave a verdict, stay at the absolute timeout line,
+ *  or its newest judged half-hour missed at that share, until the newest three
+ *  judged half-hours were
  *  answered AND the newest of them began 6 h or more after the newest miss.
  *  Both halves are EVIDENCE, not elapsed time: two answered half-hours let a
  *  node that loses replies in pairs clear and re-raise a dozen times a day,
@@ -753,12 +771,18 @@ function missedReplyRaises(w: MissedReplyWindow, now: number, sweepMs: number | 
 function missedReplyHolds(w: MissedReplyWindow): boolean {
   const recovered = w.answeredInARow >= MISSED_REPLY_CLEAR_IN_A_ROW
     && (w.newestMissAt == null || (w.newestAnsweredAt != null && w.newestAnsweredAt - w.newestMissAt >= MISSED_REPLY_CLEAR_AFTER_MS));
-  // Over the half-hours that gave a verdict: a half-hour of sends that expect
-  // no reply gives none, so a burst of Sets cannot dilute a node whose every
-  // read still misses under the line (review: Set traffic cleared a failing
-  // node), while a busy node losing 5 % of its reads still clears (review: a
-  // hold on "the newest half-hour missed" kept it at any share).
-  return w.timeouts > 0 && w.timeouts >= TIMEOUT_RATE_ABS * w.judgedTx && !recovered;
+  // Per half-hour, not per send: each judged half-hour counts once, a missed
+  // one by the share of its own sends that missed. A half-hour of Sets gives
+  // no verdict, and one of Sets the device reported back is ONE answered
+  // half-hour however many it holds, so neither dilutes a node whose every
+  // read misses (review: Set traffic cleared a failing node, with or without
+  // the status reports), while a busy node losing 5 % of every half-hour's
+  // sends still clears (review: "the newest half-hour missed" kept it at any
+  // share). The newest half-hour's own share keeps it while it still misses
+  // after old misses leave the day (review: a raise resting on a burst at the
+  // 24 h edge cleared the next tick).
+  return w.timeouts > 0 && !recovered
+    && (w.missShareSum >= TIMEOUT_RATE_ABS * w.judgedBuckets || w.newestShare >= TIMEOUT_RATE_ABS);
 }
 
 /** Count Alive↔Dead flap transitions in the window (event-driven dFlaps). */

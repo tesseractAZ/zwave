@@ -121,8 +121,10 @@ measured evidence:**
    A detector that counts events (flaps, timeouts, S2 resyncs, re-routes) only
    fires while the condition is *still happening* — a burst that ends de-asserts
    rather than maturing into a "persistent" symptom. Missed replies is judged
-   over a day by design, and holds until three answered half-hours in a row,
-   the newest at least 6 h after the last miss, show the replies coming back.
+   over a day by design: it clears once its misses fall under 15 % per judged
+   half-hour, its newest half-hour included, or once three answered
+   half-hours in a row, the newest at least 6 h after the last miss, show the
+   replies coming back.
    Rate fallback is the other exception: a slow reading within 30 s of the last counted one is the same
    exchange, so one retried exchange never fires it, but once two separate slow
    acknowledged transmissions follow a 100 kbps one on the same route, the newest
