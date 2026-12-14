@@ -308,6 +308,7 @@ const MISSED_REPLY_MIN_TIMEOUTS = 4; // at least this many missed replies…
 const MISSED_REPLY_MIN_RATE = 0.25; // …at least this share of acknowledged sends…
 const MISSED_REPLY_MIN_BUCKETS = 3; // …in at least this many half-hours…
 const MISSED_REPLY_IN_A_ROW = 2; // …the newest this many judged half-hours all missed
+const MISSED_REPLY_HEAVY_SHARE = 0.5; // …and the misses at the hold line per half-hour, or the newest MISSED_REPLY_IN_A_ROW closed judged ones each this share missed
 const MISSED_REPLY_CLEAR_IN_A_ROW = 3; // a raised one clears after this many answered in a row…
 const MISSED_REPLY_CLEAR_AFTER_MS = 6 * 60 * 60_000; // …the newest begun at least this long after the newest miss
 const MISSED_REPLY_RECENT_MS = 3 * 60 * 60_000; // to RAISE, the newest miss no older than this…
@@ -667,6 +668,10 @@ export interface MissedReplyWindow {
   /** The newest judged half-hour's own share of missed sends; 0 when it was
    *  answered or nothing was judged. */
   newestShare: number;
+  /** The newest CLOSED judged half-hours that each missed at least
+   *  MISSED_REPLY_HEAVY_SHARE of their sends, counted from the newest closed
+   *  judged one. The open half-hour is skipped: one lost send in it reads 100 %. */
+  heavyInARow: number;
   /** Start of the newest bucket with a miss. */
   newestMissAt: number | null;
   /** Start of the newest answered bucket. */
@@ -686,6 +691,8 @@ export function missedReplyScan(buckets: readonly CoarseBucket[], now: number, s
   let judgedBuckets = 0;
   let missShareSum = 0;
   let newestShare: number | null = null;
+  let heavyInARow = 0;
+  let heavyRun = true;
   for (let i = buckets.length - 1; i >= 0; i--) {
     const b = buckets[i];
     if (b.t0 > now) return null; // the clock stepped back
@@ -706,13 +713,17 @@ export function missedReplyScan(buckets: readonly CoarseBucket[], now: number, s
     const share = missed ? Math.min(1, b.dTimeout / Math.max(1, b.dTx)) : 0;
     missShareSum += share;
     if (newestShare == null) newestShare = share;
+    if (heavyRun && b.t0 + COARSE_BUCKET_MS <= now) {
+      if (missed && share >= MISSED_REPLY_HEAVY_SHARE) heavyInARow += 1;
+      else heavyRun = false;
+    }
     if (streak == null) streak = missed ? 'missed' : 'answered';
     if (streak === 'missed' && missed) missedInARow += 1;
     else if (streak === 'answered' && answered) answeredInARow += 1;
     else streak = 'done';
   }
   if (tx === 0) return null;
-  return { tx, timeouts, rx, missedBuckets, activeBuckets, missedInARow, answeredInARow, judgedBuckets, missShareSum, newestShare: newestShare ?? 0, newestMissAt, newestAnsweredAt };
+  return { tx, timeouts, rx, missedBuckets, activeBuckets, missedInARow, answeredInARow, judgedBuckets, missShareSum, newestShare: newestShare ?? 0, heavyInARow, newestMissAt, newestAnsweredAt };
 }
 export function missedReplyWindow(buckets: readonly CoarseBucket[], now: number, settleMs = PROBE_ANSWER_SPAN_MS): MissedReplyWindow | null {
   const w = missedReplyScan(buckets, now, settleMs);
@@ -741,12 +752,20 @@ function missedReplyEligible(node: NodeSnapshot): boolean {
 /** A fresh missed-replies breach (v0.82.0): enough misses, at a high enough
  *  share, spread over separate half-hours, the newest judged ones missed, the
  *  newest miss recent — within the larger of 3 h and the sweep cadence plus an
- *  hour — and the hold's per-half-hour average at the line. That average makes
- *  the hold true on the same window, so a raise is never cleared on the next
- *  tick, and keeps a raise from resting on one half-hour's own share: a dense
- *  burst lifted the per-send share over the line for a day, and each routine
- *  missed pair of a busy node raised it until the next answered half-hour
- *  cleared it (review). A node read only by a sweep of 8 h or slower
+ *  hour — then either the hold's per-half-hour average at the line or the
+ *  newest two closed judged half-hours each missing at least half their sends,
+ *  and the hold rule true on the same window. A raise never rests on one
+ *  lightly missed half-hour: on the per-send share alone, a dense burst lifted
+ *  a busy node's day over the line, and each routine missed pair raised it
+ *  until the next answered half-hour cleared it (review). The heavy pair lets
+ *  a node whose every read misses raise as soon as two closed half-hours show
+ *  it, though the day before held many answered ones; the average alone
+ *  waited for those to leave the day, two read intervals at a 3 h sweep
+ *  (review). The open half-hour is not one of the pair, since one lost send in
+ *  it reads 100 %. The hold rule on the same window keeps a raise on the pair
+ *  from clearing at once when the open half-hour misses lightly. A raise can
+ *  still clear on a later tick, when an old half-hour leaves the day or the
+ *  open one books another answered send. A node read only by a sweep of 8 h or slower
  *  never has 4 reads, so 4 timeouts, inside one 24 h window, and is never
  *  raised; a slower sweep below that delays the first raise, as it takes
  *  longer to collect them. */
@@ -757,7 +776,8 @@ function missedReplyRaises(w: MissedReplyWindow, now: number, sweepMs: number | 
     && w.missedInARow >= MISSED_REPLY_IN_A_ROW
     && w.newestMissAt != null
     && now - w.newestMissAt < Math.max(MISSED_REPLY_RECENT_MS, (sweepMs ?? 0) + MISSED_REPLY_RECENT_MARGIN_MS)
-    && w.missShareSum >= TIMEOUT_RATE_ABS * w.judgedBuckets;
+    && (w.missShareSum >= TIMEOUT_RATE_ABS * w.judgedBuckets || w.heavyInARow >= MISSED_REPLY_IN_A_ROW)
+    && missedReplyHolds(w);
 }
 
 /** A raised missed-replies symptom holds (v0.82.0) while its misses, averaged
@@ -778,9 +798,9 @@ function missedReplyHolds(w: MissedReplyWindow): boolean {
   // Per half-hour, not per send: each judged half-hour counts once, a missed
   // one by the share of its own sends that missed. A half-hour of Sets gives
   // no verdict, and one of Sets the device reported back is ONE answered
-  // half-hour however many it holds, so neither dilutes a node whose every
-  // read misses (review: Set traffic cleared a failing node, with or without
-  // the status reports), while a busy node losing 5 % of every half-hour's
+  // half-hour however many it holds, so such traffic dilutes it only by the
+  // half-hours it fills (review: Set traffic cleared a failing node, with or
+  // without the status reports), while a busy node losing 5 % of every half-hour's
   // sends still clears (review: "the newest half-hour missed" kept it at any
   // share). The newest half-hour's own share keeps it while it still misses
   // after old misses leave the day (review: a raise resting on a burst at the

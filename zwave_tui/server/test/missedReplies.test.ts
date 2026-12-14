@@ -265,7 +265,7 @@ test('missed-replies: an answered half-hour counts once however many sends it ho
   assert.equal(run([bucket(7, { tx: 1, rx: 1 }), bucket(2, { tx: 4, rx: 4 }), bucket(1, { tx: 4, rx: 4 })]), undefined, '1 of 7 (14.3 %): cleared');
 });
 
-test('missed-replies: Sets the device reports back do not dilute a node whose every read misses (review: the status reports made them answered)', () => {
+test('missed-replies: a half-hour of Sets the device reports back counts once, so busy answered half-hours dilute only by the half-hours they fill (review: the status reports made them answered)', () => {
   // A read every 2 h, every one missed; an automation's Sets, each followed
   // by the device's status report, in every other half-hour: 6 missed
   // half-hours of 24 judged (25 %), 6 of 114 sends (5 %). The newest judged
@@ -292,7 +292,7 @@ test('missed-replies: while its newest judged half-hour still misses at the line
     'a half-hour after them answered: 2 of 15, cleared');
 });
 
-test('missed-replies: a raise needs the per-half-hour average at the line, so it is never cleared on the next tick (review)', () => {
+test('missed-replies: a raise needs the per-half-hour average at the line or a heavy pair, not one half-hour\'s own share (review)', () => {
   // An old burst carries the share (32 of 100 sends); the two newest misses
   // are busy half-hours that lost 1 send in 20, among 20 answered half-hours.
   const answered = Array.from({ length: 20 }, (_, i) => bucket(4 + i, { tx: 1, rx: 1 }));
@@ -317,10 +317,52 @@ test('missed-replies: a dense burst lifting the day\'s share does not let a rout
 });
 
 test('missed-replies: the raise\'s per-half-hour average is inclusive — 3 fully missed of 20 judged raises, of 21 does not', () => {
-  const at = (n: number) => ring(bucket(5, { tx: 4, to: 4 }), bucket(2, { tx: 4, to: 4 }), bucket(1, { tx: 4, to: 4 }),
+  // An answered half-hour between the two closed misses keeps the heavy pair
+  // from raising, so the average decides.
+  const at = (n: number) => ring(bucket(5, { tx: 4, to: 4 }), bucket(3, { tx: 1, rx: 1 }), bucket(2, { tx: 4, to: 4 }), bucket(0, { tx: 4, to: 4 }),
     ...Array.from({ length: n }, (_, i) => bucket(6 + i, { tx: 1, rx: 1 })));
-  assert.ok(raises(at(17)), '3 of 20 (15 %), 12 of 29 sends');
-  assert.equal(raises(at(18)), undefined, '3 of 21');
+  assert.equal(missedReplyWindow(at(17), T)?.heavyInARow, 1, 'fixture guard: no heavy pair');
+  assert.ok(raises(at(16)), '3 of 20 (15 %), 12 of 29 sends');
+  assert.equal(raises(at(17)), undefined, '3 of 21');
+});
+
+// After a day of answered half-hours, a node whose every read misses: three
+// 6-Get reads 3 h apart, all lost, the newest in the open half-hour, after 24
+// half-hours of one Set each reported back. 3 of 27 judged half-hours missed.
+const answeredDay = (from: number) => Array.from({ length: 24 }, (_, i) => bucket(from + i, { tx: 1, rx: 1 }));
+
+test('missed-replies: after an answered day, a node whose every read misses raises on its two newest closed half-hours (review: the average waited for the day to leave)', () => {
+  const shape = (older: { tx: number; to: number }) => ring(...answeredDay(13), bucket(12, older), bucket(6, { tx: 6, to: 6 }), bucket(0, { tx: 6, to: 6 }));
+  const w = missedReplyWindow(shape({ tx: 6, to: 6 }), T);
+  assert.ok(w && w.missShareSum < 0.15 * w.judgedBuckets && w.heavyInARow === 2, 'fixture guard: under the average, a heavy pair');
+  assert.ok(raises(shape({ tx: 6, to: 6 })), 'two closed half-hours fully missed');
+  assert.ok(raises(shape({ tx: 6, to: 3 })), 'half the sends missed is heavy');
+  assert.equal(raises(shape({ tx: 6, to: 2 })), undefined, 'a third missed is not');
+});
+
+test('missed-replies: the heavy pair skips the open half-hour, where one lost send reads 100 %', () => {
+  const shape = ring(bucket(30, { tx: 3, to: 3 }), ...Array.from({ length: 28 }, (_, i) => bucket(2 + i, { tx: 1, rx: 1 })),
+    bucket(1, { tx: 86, to: 80, rx: 6 }), bucket(0, { tx: 1, to: 1 }));
+  const w = missedReplyWindow(shape, T);
+  assert.ok(w && w.newestShare === 1 && w.missedInARow === 2 && w.heavyInARow === 1 && w.timeouts >= 0.25 * w.tx, 'fixture guard');
+  assert.equal(raises(shape), undefined);
+});
+
+test('missed-replies: the heavy pair counts from the newest closed half-hour and stops at the first that is not heavy', () => {
+  const shape = ring(...Array.from({ length: 30 }, (_, i) => bucket(4 + i, { tx: 1, rx: 1 })),
+    bucket(3, { tx: 6, to: 6 }), bucket(2, { tx: 6, to: 1, rx: 5 }), bucket(1, { tx: 6, to: 6 }), bucket(0, { tx: 6, to: 6 }));
+  const w = missedReplyWindow(shape, T);
+  assert.ok(w && w.missedInARow === 4 && w.heavyInARow === 1 && w.missShareSum < 0.15 * w.judgedBuckets, 'fixture guard');
+  assert.equal(raises(shape), undefined);
+});
+
+test('missed-replies: a raise on the heavy pair needs the hold rule on the same window', () => {
+  const shape = (open: { tx: number; to: number; rx: number }) => ring(...Array.from({ length: 30 }, (_, i) => bucket(3 + i, { tx: 1, rx: 1 })),
+    bucket(2, { tx: 6, to: 6 }), bucket(1, { tx: 6, to: 6 }), bucket(0, open));
+  const w = missedReplyWindow(shape({ tx: 7, to: 1, rx: 6 }), T);
+  assert.ok(w && w.heavyInARow === 2 && w.newestShare < 0.15 && w.missShareSum < 0.15 * w.judgedBuckets && w.timeouts >= 0.25 * w.tx, 'fixture guard');
+  assert.equal(raises(shape({ tx: 7, to: 1, rx: 6 })), undefined, 'the open half-hour missed 1 of 7: the hold fails, so no raise');
+  assert.ok(raises(shape({ tx: 6, to: 1, rx: 5 })), '1 of 6 holds');
 });
 
 test('missed-replies: the evidence percentage rounds a half up (review: 23 of 40 read 57 %)', () => {

@@ -14,33 +14,43 @@ instead.
   nodes with under 20 sends in 10 minutes, which the return-path detectors
   skip.
 - It raises on at least 4 reply timeouts and at least 25 % of acknowledged
-  sends, in at least 3 half-hours, with the newest 2 judged half-hours missed
-  the newest miss within the longer of 3 hours and the sweep cadence plus
-  1 hour, and at least 15 % of a judged half-hour's sends missed on average
-  (so a raise never rests on one half-hour, and is never cleared on the
-  next tick). Once raised it is judged on any acknowledged send in the 24 hours,
-  so a node read only a few times a day does not drop out between reads.
+  sends, in at least 3 half-hours, with the newest 2 judged half-hours missed,
+  the newest miss within the longer of 3 hours and the sweep cadence plus 1
+  hour, and either at least 15 % of a judged half-hour's sends missed on
+  average or the newest 2 closed judged half-hours each missing at least half
+  their sends, with the hold rule true on the same window. A raise never rests
+  on one lightly missed half-hour, and the hold does not clear it on the
+  window it raised on. Once raised it is judged on any acknowledged send in
+  the 24 hours, so a node read only a few times a day does not drop out
+  between reads.
 - It holds while, per half-hour that gave a verdict, at least 15 % of the
   half-hour's sends missed on average, or its newest judged half-hour missed
   at least 15 % of its own. An answered half-hour counts once however many
-  sends it holds, so Sets, reported back or not, do not dilute a node whose
-  every read misses, and old misses leaving the day do not clear one whose
-  newest half-hour still misses. It clears once both fall under 15 %, or
-  once the newest 3 judged half-hours are answered and the newest of them
-  began 6 hours or more after the newest miss. Once raised, a device that
-  loses its replies in pairs stays raised at any read cadence. One whose
-  replies come back clears 6 to 6.5 hours after its last missed reply where
-  something reads it every 30 minutes, 1, 1.5 or 2 hours, up to one read
-  interval later at other cadences or when the last miss's timeout was
-  booked in the half-hour after its send, and after three sweeps on a sweep
-  slower than 2 hours.
+  sends it holds: Sets with no report give no verdict, and a half-hour of Sets
+  reported back counts as one answered half-hour, so such traffic dilutes the
+  hold only by the half-hours it fills; old misses leaving the day do not
+  clear a node whose newest half-hour still misses at 15 % or more. It clears
+  once both fall under 15 %, or once the newest 3 judged half-hours are
+  answered and the newest of them began 6 hours or more after the newest miss.
+  Once raised, a device that loses its replies in pairs, with no answered
+  traffic between its reads, stays raised at any read cadence. One whose
+  replies come back clears by the evidence 6 to 6.5 hours after its last
+  missed reply where something reads it every 30 minutes, 1, 1.5 or 2 hours,
+  up to one read interval later at other cadences or when the last miss's
+  timeout was booked in the half-hour after its send, and after three sweeps
+  on a sweep slower than 2 hours; the share can clear it sooner, once the
+  misses that carried the average leave the day.
 - Limits: the counters cannot tell a reply from a report, so a device that
-  reports its state after each Set, or supervises its reports, and is
-  switched between reads around the clock can keep it from raising; heavy
-  traffic that expects no reply dilutes the share a raise needs, and the
-  hold only by the half-hours it fills or where it falls in the same
-  half-hours as the reads; and a node that only a sweep of 8 hours or slower
-  reads is never raised.
+  reports its state after each Set, or supervises its reports, and is switched
+  between reads around the clock can keep it from raising; heavy traffic that
+  expects no reply dilutes the share a raise needs, and the hold only by the
+  half-hours it fills or where it falls in the same half-hours as the reads; a
+  device that misses under half the sends of each half-hour raises, after a
+  day of answered half-hours, only once its misses average 15 % per judged
+  half-hour, up to three read intervals after the read that brings its
+  per-send share to 25 % (in simulation, 20–24 h after the first miss instead
+  of 12 h at a 4-hour sweep); and a node that only a sweep of 8 hours or
+  slower reads is never raised.
 - Severity warn. It opens no ledger episode, so no verification reads go to a
   node that does not answer them. It does not count toward a mesh event,
   though a mesh event or an edge cluster folds it under itself, as it does a
