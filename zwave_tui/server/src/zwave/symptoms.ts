@@ -215,6 +215,10 @@ export interface DetectInput {
    *  what kept such a reading out of the baseline; the caller now holds it out
    *  on this. Absent, nothing is told. */
   rttOverLine?: (nodeId: number) => void;
+  /** Told each node missed-replies judged this tick (v0.82.0), so the engine's
+   *  unmeasured count reads the verdict of the tick whose symptoms are shown,
+   *  not one recomputed later against a roster that has moved on (review). */
+  missedReplyRated?: (nodeId: number) => void;
   /** The CONFIGURED liveness-sweep cadence in ms (v0.63.0), or undefined when
    *  the sweep is off. quiet-node's dwell is derived from this rather than from
    *  the default the constant was written against — on an install that
@@ -702,22 +706,17 @@ export function missedReplyWindow(buckets: readonly CoarseBucket[], now: number,
  *  when it cannot be judged. To RAISE, the window must be able to hold a raise;
  *  a raised one is judged on any acknowledged send, so a node read four times
  *  a day does not drop out each time its oldest read leaves the day (review:
- *  it hid four times a day). The detector and the unmeasured count both read
- *  this, so a node with a symptom shown is never also "not rated". */
-export function missedReplyJudged(node: NodeSnapshot, buckets: readonly CoarseBucket[], now: number, settleMs: number, raised: boolean): MissedReplyWindow | null {
+ *  it hid four times a day). */
+function missedReplyJudged(node: NodeSnapshot, buckets: readonly CoarseBucket[], now: number, settleMs: number, raised: boolean): MissedReplyWindow | null {
   if (!missedReplyEligible(node)) return null;
   return raised ? missedReplyScan(buckets, now, settleMs) : missedReplyWindow(buckets, now, settleMs);
 }
 
-/** Whether node `nodeId` has a RAISED missed-replies entry in `state`. */
-export function missedReplyRaised(state: SymptomState, nodeId: number): boolean {
-  return state.get(key(nodeId, 'missed-replies'))?.raised === true;
-}
 
 /** Whether a node is judged for missed replies at all (v0.82.0): always
  *  listening, and not Dead (node-down owns that). No `ready` gate: a failed
  *  interview on the faulty node must not blind the detector. */
-export function missedReplyEligible(node: NodeSnapshot): boolean {
+function missedReplyEligible(node: NodeSnapshot): boolean {
   return node.isListening === true && node.status !== NS.Dead;
 }
 
@@ -734,8 +733,9 @@ function missedReplyRaises(w: MissedReplyWindow, now: number, sweepMs: number | 
     && now - w.newestMissAt < Math.max(MISSED_REPLY_RECENT_MS, (sweepMs ?? 0) + MISSED_REPLY_RECENT_MARGIN_MS);
 }
 
-/** A raised missed-replies symptom holds (v0.82.0) while the share stays at
- *  the absolute timeout line, until the newest three judged half-hours were
+/** A raised missed-replies symptom holds (v0.82.0) while its newest judged
+ *  half-hour missed or the share stays at the absolute timeout line, until the
+ *  newest three judged half-hours were
  *  answered AND the newest of them began 6 h or more after the newest miss.
  *  Both halves are EVIDENCE, not elapsed time: two answered half-hours let a
  *  node that loses replies in pairs clear and re-raise a dozen times a day,
@@ -747,7 +747,11 @@ function missedReplyRaises(w: MissedReplyWindow, now: number, sweepMs: number | 
 function missedReplyHolds(w: MissedReplyWindow): boolean {
   const recovered = w.answeredInARow >= MISSED_REPLY_CLEAR_IN_A_ROW
     && (w.newestMissAt == null || (w.newestAnsweredAt != null && w.newestAnsweredAt - w.newestMissAt >= MISSED_REPLY_CLEAR_AFTER_MS));
-  return w.timeouts >= TIMEOUT_RATE_ABS * w.tx && !recovered;
+  // The share counts every acknowledged send, those that expect no reply
+  // included, so a burst of Sets could dilute it under the line while every
+  // read still misses; the share clears it only once a judged half-hour after
+  // the newest miss was answered (review: Set traffic cleared a failing node).
+  return (w.missedInARow >= 1 || w.timeouts >= TIMEOUT_RATE_ABS * w.tx) && !recovered;
 }
 
 /** Count Alive↔Dead flap transitions in the window (event-driven dFlaps). */
@@ -1186,6 +1190,7 @@ export function detectSymptoms(input: DetectInput, state: SymptomState): Symptom
           else if (raised) me.held = true;
         }
       } else {
+        input.missedReplyRated?.(id);
         // A raised one is judged by the hold rule and shown with its first since.
         const b = raised ? missedReplyHolds(mw) : missedReplyRaises(mw, now, input.sweepMs);
         let since: number | null = null;
@@ -1202,17 +1207,21 @@ export function detectSymptoms(input: DetectInput, state: SymptomState): Symptom
         }
         if (since != null) {
           breaching = true;
-          const pct = Math.min(100, Math.round((mw.timeouts / mw.tx) * 100));
+          // A timeout can be booked in the half-hour after its send; for the
+          // half-hour after the send's leaves the day, the window holds more
+          // misses than sends. Counted as sent, never "4 of 3" (review).
+          const sends = Math.max(mw.tx, mw.timeouts);
+          const pct = Math.min(100, Math.round((mw.timeouts / sends) * 100));
           const times = mw.timeouts === 1 ? 'once' : `${mw.timeouts} times`;
           const halves = mw.missedBuckets === 1 ? 'in one half-hour' : `in ${mw.missedBuckets} separate half-hours`;
           out.push({
             kind: 'missed-replies', nodeId: id, severity: 'warn', sinceMs: since, basis: 'measured',
             evidence: [
-              { label: 'missed replies (24h)', value: `${mw.timeouts} of ${mw.tx} acknowledged sends (${pct}%)` },
+              { label: 'missed replies (24h)', value: `${mw.timeouts} of ${sends} acknowledged sends (${pct}%)` },
               { label: 'half-hours with a miss', value: `${mw.missedBuckets}; ${mw.answeredInARow > 1 ? `the newest ${mw.answeredInARow} answered` : mw.answeredInARow === 1 ? 'the newest was answered' : mw.missedInARow > 1 ? `newest ${mw.missedInARow} in a row` : 'the newest missed'}` },
               { label: 'commands received (24h)', value: `${mw.rx}` },
             ],
-            narrative: `${node.name} acknowledged ${mw.tx} of the controller's transmissions in the last 24 hours, but ${times} the reply the driver waited for did not come in time (${pct}%), ${halves}. `
+            narrative: `${node.name} acknowledged ${sends} of the controller's transmissions in the last 24 hours, but ${times} the reply the driver waited for did not come in time (${pct}%), ${halves}. `
               + 'Each of those requests was acknowledged, so it reached the device; what goes missing is the answer. '
               + 'The counters cannot tell whether a reply was never sent, was lost on the way back, or came too late. '
               + (mw.rx > 0

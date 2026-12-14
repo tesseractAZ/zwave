@@ -291,8 +291,11 @@ test('missed-replies: power-cycle first (physical), the path second, re-intervie
     assert.equal(cycle.blocked, null);
     // The refresh is named, not a row, in the FIRST sentence: REMEDY draws
     // the top candidate's rationale from its start (review: as the third
-    // sentence it was never on screen).
-    assert.match(cycle.rationale, /^Then refresh its values \(Actions menu\) to see if replies come back\. /, 'the refresh leads the rationale');
+    // sentence it was never on screen). On a read-only install the Actions
+    // menu refuses it, and the line says what it needs (review).
+    assert.match(cycle.rationale, ctx.writeActions
+      ? /^Then refresh its values \(Actions menu\) to see if replies come back\. /
+      : /^With write actions on, a value refresh shows if replies come back\. /, 'the refresh leads the rationale');
     assert.match(cycle.rationale, /The refresh changes nothing on the device/);
     assert.match(path.title, /what sits between it and the controller/);
     assert.equal(path.cost, 'physical');

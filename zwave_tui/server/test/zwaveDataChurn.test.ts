@@ -2653,40 +2653,60 @@ test('a node too quiet to rate is reported as UNMEASURED, not clear (v0.67.0)', 
   }
 });
 
-test('a node too quiet for 10 minutes but rated over 24 h by missed-replies is not UNMEASURED (v0.82.0)', async () => {
+test('a node too quiet for 10 minutes but rated over 24 h by missed-replies is not UNMEASURED, as of the tick its symptoms come from (v0.82.0)', async () => {
   const ha = fakeHa();
-  const zd = await bootedZwaveData(ha, { refreshMs: 60 });
+  const dir = mkdtempSync(join(tmpdir(), 'zwtui-mru-'));
+  const zd = await bootedZwaveData(ha, {
+    refreshMs: 80, routePollMs: 120, evidenceSampleMs: 80,
+    evidencePath: join(dir, 'evidence.json'), baselinesPath: join(dir, 'baselines.json'),
+    outcomesPath: join(dir, 'outcomes.json'), driverWsUrl: null,
+  });
   try {
     await waitFor(() => zd.snapshot().length > 0);
-    const inner = zd as unknown as { evidence: (id: number) => unknown[]; baselines: unknown; lastNodes: NodeSnapshot[];
-      coarseOf: (id: number) => readonly CoarseBucket[] };
+    const inner = zd as unknown as { runEngine: (now: number) => void; evidence: (id: number) => unknown[]; baselines: unknown;
+      lastNodes: NodeSnapshot[]; coarseOf: (id: number) => readonly CoarseBucket[];
+      symptomState: Map<string, { since: number; lastSeen: number; hits: number; raised?: true }> };
     const real = { evidence: inner.evidence, baselines: inner.baselines, lastNodes: inner.lastNodes, coarseOf: inner.coarseOf };
+    const ready = { timeoutNormal: () => ({ ready: true }), rttNormal: () => ({ ready: true }), rssiNormal: () => ({ ready: true }) };
     try {
-      inner.baselines = { timeoutNormal: () => ({ ready: true }), rttNormal: () => ({ ready: true }),
-        rssiNormal: () => ({ ready: true }) };
       inner.evidence = () => [];                       // every 10-minute window too thin
       const base = zd.snapshot().filter((n) => !n.isController);
       assert.ok(base.length > 0, 'fixture guard: there are scoreable nodes');
-      const as = (over: Partial<NodeSnapshot>) => { inner.lastNodes = base.map((n) => ({ ...n, ...over })); return zd.engineStatus().timeoutWindowBlind; };
+      // One engine tick on this roster, then the count as HA reads it. Nothing
+      // awaits in between, so no poll or tick of the running instance interleaves.
+      const tick = (nodes: NodeSnapshot[]) => { inner.lastNodes = nodes; inner.baselines = real.baselines; inner.runEngine(Date.now()); };
+      const count = () => { inner.baselines = ready; try { return zd.engineStatus().timeoutWindowBlind; } finally { inner.baselines = real.baselines; } };
+      const as = (over: Partial<NodeSnapshot>) => { tick(base.map((n) => ({ ...n, ...over }))); return count(); };
+      const alive = { isListening: true, status: NodeStatus.Alive };
       inner.coarseOf = () => missedReplyRing(Date.now());
-      assert.equal(as({ isListening: true, status: NodeStatus.Alive }), 0, 'rated over 24 h: not counted');
+      assert.equal(as(alive), 0, 'rated over 24 h: not counted');
       assert.equal(as({ isListening: false, status: NodeStatus.Asleep }), base.length, 'asleep: no timeout detector rates it');
       assert.equal(as({ isListening: true, status: NodeStatus.Dead }), base.length, 'Dead: counted');
       inner.coarseOf = () => [];
-      assert.equal(as({ isListening: true, status: NodeStatus.Alive }), base.length, 'thin in both windows: counted');
+      assert.equal(as(alive), base.length, 'thin in both windows: counted');
       // A raised symptom is judged on any send, so a node it is shown for on
       // a 24 h window too thin to RAISE is rated, not "not rated" (review).
       inner.coarseOf = () => missedReplyRing(Date.now()).slice(-3).map((b) => ({ ...b, dTx: 1, dTimeout: 1, dRx: 0 }));
-      assert.equal(as({ isListening: true, status: NodeStatus.Alive }), base.length, 'three sends, nothing raised: counted');
-      const st = (zd as unknown as { symptomState: Map<string, { since: number; lastSeen: number; hits: number; raised?: true }> }).symptomState;
+      assert.equal(as(alive), base.length, 'three sends, nothing raised: counted');
       const id0 = base[0].nodeId;
-      st.set(`${id0}:missed-replies`, { since: Date.now() - 3_600_000, lastSeen: Date.now(), hits: 1 });
-      assert.equal(as({ isListening: true, status: NodeStatus.Alive }), base.length, 'an arming entry is not raised: still counted');
-      st.set(`${id0}:missed-replies`, { since: Date.now() - 3_600_000, lastSeen: Date.now(), hits: 1, raised: true });
+      const k0 = `${id0}:missed-replies`;
+      inner.symptomState.set(k0, { since: Date.now() - 3_600_000, lastSeen: Date.now(), hits: 1 });
+      assert.equal(as(alive), base.length, 'an arming entry is not raised: still counted');
+      inner.symptomState.set(k0, { since: Date.now() - 3_600_000, lastSeen: Date.now(), hits: 1, raised: true });
       try {
-        assert.equal(as({ isListening: true, status: NodeStatus.Alive }), base.length - 1, 'raised and judged on three sends: rated');
+        assert.equal(as(alive), base.length - 1, 'raised and judged on three sends: rated');
+        assert.ok(zd.symptoms().some((x) => x.kind === 'missed-replies' && x.nodeId === id0), 'and shown, on the same tick');
+        // The roster is polled every 2 s and the engine ticks every 10 s. Read
+        // Dead between ticks, the node keeps the verdict its shown symptom
+        // came from (review: it was shown and counted at once).
+        const deadNow = base.map((n) => ({ ...n, ...alive, ...(n.nodeId === id0 ? { status: NodeStatus.Dead } : {}) }));
+        inner.lastNodes = deadNow;
+        assert.equal(count(), base.length - 1, 'read Dead between ticks: still rated, as shown');
+        tick(deadNow);
+        assert.ok(!zd.symptoms().some((x) => x.kind === 'missed-replies' && x.nodeId === id0), 'the next tick holds it, not shown');
+        assert.equal(count(), base.length, 'and counts it');
       } finally {
-        st.delete(`${id0}:missed-replies`);
+        inner.symptomState.delete(k0);
       }
     } finally {
       inner.evidence = real.evidence;

@@ -18,12 +18,20 @@ instead.
   and the newest miss within the longer of 3 hours and the sweep cadence plus
   1 hour. Once raised it is judged on any acknowledged send in the 24 hours,
   so a node read only a few times a day does not drop out between reads.
-- It holds while the share stays at or above 15 %, and clears once the newest
-  3 judged half-hours are answered and the newest of them began 6 hours or
-  more after the newest miss. A device that loses its replies in pairs stays
-  raised whatever its traffic. One whose replies come back clears 6 to
-  6.5 hours after its last missed reply where something reads it every
-  2 hours or more often, and after three sweeps on a slower sweep.
+- It holds while its newest judged half-hour missed or the share stays at or
+  above 15 %, and clears once the newest 3 judged half-hours are answered and
+  the newest of them began 6 hours or more after the newest miss. A device
+  that loses its replies in pairs stays raised at any read cadence. One
+  whose replies come back clears 6 to 6.5 hours after its last missed reply
+  where something reads it every 30 minutes, 1, 1.5 or 2 hours, up to one
+  read interval later at other cadences, and after three sweeps on a sweep
+  slower than 2 hours.
+- Limits: the counters cannot tell a reply from a report the controller
+  acknowledged, so a device that supervises its own reports and is operated
+  between reads can keep it from raising; heavy traffic that expects no reply
+  dilutes the share, which can keep it from raising and, once an answered
+  half-hour follows the newest miss, clear it; and a node that only a sweep
+  of 8 hours or slower reads is never raised.
 - Severity warn. It opens no ledger episode, so no verification reads go to a
   node that does not answer them. It does not count toward a mesh event,
   though a mesh event or an edge cluster folds it under itself, as it does a
@@ -31,7 +39,8 @@ instead.
 - REMEDY shows three steps: a power-cycle, then the path, then a re-interview,
   blocked while replies go missing. The power-cycle step's first line is a
   value refresh from the Actions menu, which shows at once whether replies
-  come back. There is no ping and no rebuild.
+  come back; on a read-only install it says the refresh needs write actions.
+  There is no ping and no rebuild.
 - Its dwell state is not carried across a restart: after one, it comes back
   when the raise rule holds again.
 
@@ -41,7 +50,9 @@ instead.
   timeout detector rates it: under 20 sends in 10 minutes and no 24-hour
   verdict from `missed-replies` either (too few sends, the node asleep or
   Dead, its listening flag unknown, or the clock stepped back). On a quiet
-  mesh it had counted almost every node.
+  mesh it had counted almost every node. It reads the verdicts of the engine
+  tick whose symptoms are shown, so a node shown with `missed-replies` is
+  never also counted.
 - REMEDY's unmeasured lines read "not rated — too quiet, asleep or Dead" where
   they read "too quiet in 10 min to rate".
 

@@ -125,7 +125,7 @@ test('missed-replies: recency follows the sweep cadence', () => {
 
 // ── hold and clear ───────────────────────────────────────────────────────────
 
-test('missed-replies: answered half-hours do not clear it while its newest miss is recent', () => {
+test('missed-replies: one or two answered half-hours do not clear it', () => {
   const misses = [bucket(6, { tx: 4, to: 2 }), bucket(5, { tx: 4, to: 2 }), bucket(4, { tx: 4, to: 2 }), bucket(3, { tx: 4, to: 2 })];
   const state: SymptomState = new Map();
   detectSymptoms(input(T, { 16: ring(...misses) }), state);
@@ -137,7 +137,7 @@ test('missed-replies: answered half-hours do not clear it while its newest miss 
   assert.equal(kept.evidence[1].value, '4; the newest was answered');
   const two = ring(...misses, bucket(2, { tx: 1, rx: 1 }), bucket(1, { tx: 1, rx: 1 }));
   const still = mr(detectSymptoms(input(T + 3 * DWELL_MS, { 16: two }), state));
-  assert.ok(still, 'two answered, the newest miss 2 h old: kept');
+  assert.ok(still, 'two answered: kept');
   assert.equal(still.sinceMs, T, 'not re-raised');
 });
 
@@ -238,25 +238,64 @@ test('missed-replies: an arming entry is judged by the raise rule on every tick 
   assert.equal(state.has(KEY), false);
 });
 
-test('missed-replies: the hold bar is inclusive — 3 of 20 (15 %) keeps it, 3 of 21 clears it', () => {
+test('missed-replies: the hold bar is inclusive — 3 of 20 (15 %) keeps it, 3 of 21 clears it, the newest half-hour answered', () => {
   const judge = (tx: number) => {
     const state: SymptomState = new Map([[KEY, matured()]]);
-    return mr(detectSymptoms(input(T, { 16: ring(bucket(3, { tx: 6, to: 1 }), bucket(2, { tx: 6, to: 1 }), bucket(1, { tx, to: 1 })) }), state));
+    return mr(detectSymptoms(input(T, { 16: ring(bucket(4, { tx: 6, to: 1 }), bucket(3, { tx: 6, to: 1 }), bucket(2, { tx, to: 1 }), bucket(1, { tx: 1, rx: 1 })) }), state));
   };
-  assert.ok(judge(8), '3 of 20');
-  assert.equal(judge(9), undefined, '3 of 21');
+  assert.ok(judge(7), '3 of 20');
+  assert.equal(judge(8), undefined, '3 of 21');
 });
 
-test('missed-replies: the hold bar is 15 % — 4 of 20 keeps, 4 of 29 clears', () => {
-  const four = [bucket(4, { tx: 4, to: 1 }), bucket(3, { tx: 4, to: 1 }), bucket(2, { tx: 4, to: 1 }), bucket(1, { tx: 4, to: 1 })];
+test('missed-replies: the hold bar is 15 % — 4 of 20 keeps, 4 of 29 clears, the newest half-hour answered', () => {
+  const four = [bucket(5, { tx: 4, to: 1 }), bucket(4, { tx: 4, to: 1 }), bucket(3, { tx: 4, to: 1 }), bucket(2, { tx: 4, to: 1 })];
   const run = (tx: number) => {
     const state: SymptomState = new Map();
     detectSymptoms(input(T, { 16: ring(...four) }), state);
     assert.ok(mr(detectSymptoms(input(T + DWELL_MS, { 16: ring(...four) }), state)), 'raised on 4 of 16');
-    return mr(detectSymptoms(input(T + 2 * DWELL_MS, { 16: ring(...four, bucket(0, { tx })) }), state));
+    return mr(detectSymptoms(input(T + 2 * DWELL_MS, { 16: ring(...four, bucket(1, { tx, rx: 1 })) }), state));
   };
   assert.ok(run(4), '4 of 20 (20 %) holds');
   assert.equal(run(13), undefined, '4 of 29 (13.8 %) clears');
+});
+
+test('missed-replies: while its newest judged half-hour missed, sends that expect no reply do not clear it (review)', () => {
+  // Every read missed, and an automation's Sets (acknowledged, no reply
+  // expected, no verdict) push the share to 10 %.
+  const reads = [bucket(8, { tx: 1, to: 1 }), bucket(6, { tx: 1, to: 1 }), bucket(4, { tx: 1, to: 1 })];
+  const sets = [bucket(7, { tx: 9 }), bucket(5, { tx: 9 }), bucket(3, { tx: 9 })];
+  const judge = (rest: CoarseBucket[]) => {
+    const state: SymptomState = new Map([[KEY, matured()]]);
+    return mr(detectSymptoms(input(T, { 16: ring(...reads, ...sets, ...rest) }), state));
+  };
+  const kept = judge([]);
+  assert.ok(kept, '3 of 30, the newest judged half-hour missed: kept');
+  assert.equal(kept.evidence[0].value, '3 of 30 acknowledged sends (10%)', 'fixture guard: under the line');
+  assert.equal(judge([bucket(2, { tx: 1, rx: 1 })]), undefined, 'an answered half-hour after it: the share clears it');
+});
+
+test('missed-replies: the detector tells the caller which nodes it judged this tick', () => {
+  const rated = (coarse: CoarseBucket[], state: SymptomState, over: Partial<NodeSnapshot> = {}) => {
+    const ids: number[] = [];
+    detectSymptoms({ ...input(T, { 16: coarse }, { nodes: [node(1), node(16, over)] }), missedReplyRated: (id) => { ids.push(id); } }, state);
+    return ids;
+  };
+  const thin = ring(bucket(3, { tx: 1, to: 1 }), bucket(2, { tx: 1, to: 1 }), bucket(1, { tx: 1, to: 1 }));
+  assert.deepEqual(rated(node16(), new Map()), [16], 'a window that can hold a raise');
+  assert.deepEqual(rated(thin, new Map()), [], 'thin, not raised: not judged');
+  assert.deepEqual(rated(thin, new Map([[KEY, matured()]])), [16], 'thin, raised: judged on the scan');
+  assert.deepEqual(rated(node16(), new Map([[KEY, matured()]]), { status: NodeStatus.Dead }), [], 'Dead: not judged');
+});
+
+test('missed-replies: a timeout booked after its send has left the day is counted as sent (review: "4 of 3")', () => {
+  // The send landed in the last seconds of a half-hour that is now 24 h old;
+  // its timeout was booked in the next one, still in the window.
+  const coarse = ring(bucket(47, { to: 1 }), bucket(30, { tx: 1, to: 1 }), bucket(15, { tx: 1, to: 1 }), bucket(2, { tx: 1, to: 1 }));
+  const state: SymptomState = new Map([[KEY, matured()]]);
+  const s = mr(detectSymptoms(input(T, { 16: coarse }), state));
+  assert.ok(s);
+  assert.equal(s.evidence[0].value, '4 of 4 acknowledged sends (100%)');
+  assert.match(s.narrative, /acknowledged 4 of the controller's transmissions/);
 });
 
 test('missed-replies: a raised one holds without the recency rule; a fresh state does not raise on the same window', () => {

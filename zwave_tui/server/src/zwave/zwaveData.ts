@@ -71,7 +71,7 @@ import { createBaselineStore, bandOf, N_BANDS, RTT_MAD_FLOOR, type BaselineStore
 import { refusalScope } from './planner';
 import { noteDrop, burstsOf, type Burst } from './repeatedFrames';
 import { sleeperWatch, latchWatch, type Declared, type SleeperWatch, type WatchLatch } from './missedReport';
-import { detectSymptoms, symptomaticNodes, armingNodes, heldSymptoms, nodeDownCarry, seedNodeDown, type DriverStart, windowTimeoutRate, missedReplyJudged, missedReplyRaised, rttFoldResidue, rttYardstick, type RttYardstick, WINDOW_MS as SYMPTOM_WINDOW_MS, DWELL_MS as SYMPTOM_DWELL_MS, WEAK_EVENT_LOOKBACK_MS, CHRONIC_DAYS_MS, type Symptom, type SymptomKind, type SymptomState, type Severity } from './symptoms';
+import { detectSymptoms, symptomaticNodes, armingNodes, heldSymptoms, nodeDownCarry, seedNodeDown, type DriverStart, windowTimeoutRate, rttFoldResidue, rttYardstick, type RttYardstick, WINDOW_MS as SYMPTOM_WINDOW_MS, DWELL_MS as SYMPTOM_DWELL_MS, WEAK_EVENT_LOOKBACK_MS, CHRONIC_DAYS_MS, type Symptom, type SymptomKind, type SymptomState, type Severity } from './symptoms';
 import { createOutcomeStore, windowMetrics, degradedSpan, confirmBurstDue, planEpisodeLifecycle, type OutcomeStore, type Efficacy, rttSeedBefore } from './outcomes';
 import { isPingCandidate, ANSWER_GRACE_MS, type AutoPingSnapshot } from './autoPing';
 import { createNodeDownHold } from './nodeDownHold';
@@ -1151,6 +1151,8 @@ class ZwaveDataImpl implements ZwaveData {
   private readonly baselines: BaselineStore | null;
   private readonly symptomState: SymptomState = new Map();
   private lastSymptoms: Symptom[] = [];
+  /** Nodes missed-replies judged on the tick that produced lastSymptoms (v0.82.0). */
+  private missedReplyRatedIds: ReadonlySet<number> = new Set();
   /** The degraded alarm's node-down hold (v0.80.1), judged once per engine
    *  tick, and what it held on the last one. */
   private readonly nodeDownHold = createNodeDownHold();
@@ -1831,6 +1833,7 @@ class ZwaveDataImpl implements ZwaveData {
     // whose RTT average is over the line (v0.78.0).
     const suspects = new Map<number, { t: number; raw: number | null }>();
     const rttOver = new Set<number>();
+    const mrRated = new Set<number>();
     // The tick that takes a restored carry (v0.79.5): its write-out does not start the prompt save's minute.
     let tookCarry = false;
     // v0.79.3: on the first tick — after the home id was bound, so another
@@ -1870,6 +1873,7 @@ class ZwaveDataImpl implements ZwaveData {
         rttConfirmable: (n) => this.rttConfirmable(n),
         rttSuspect: (id, f) => { suspects.set(id, f); },
         rttOverLine: (id) => { rttOver.add(id); },
+        missedReplyRated: (id) => { mrRated.add(id); },
         // The CONFIGURED sweep cadence (v0.63.0) — quiet-node's dwell derives
         // from it rather than from the default its constant was written
         // against. 0/absent when the sweep is off, which floors the dwell at
@@ -1894,6 +1898,7 @@ class ZwaveDataImpl implements ZwaveData {
       this.symptomState,
     );
     this.lastSymptoms = symptoms;
+    this.missedReplyRatedIds = mrRated;
     this.lastNodeDownHeld = this.nodeDownHold.judge(symptoms, this.autoPingState(), now);
     // v0.79.3: a raised node-down, a start death or a driver restart seen —
     // what a crash restart or a power cut must not lose — reaches disk within
@@ -2925,8 +2930,10 @@ class ZwaveDataImpl implements ZwaveData {
     // need a rate and still skip.) Since v0.82.0 a node counts only when no
     // timeout detector rates it: its 10-minute window too thin AND no 24 h
     // missed-replies verdict (too few sends, asleep or Dead, listening flag
-    // unknown, or a clock stepped back). The verdict is read through the
-    // detector's own predicate, so a node it shows is never also counted.
+    // unknown, or a clock stepped back). The verdict is the one the detector
+    // reached on the tick whose symptoms are shown (missedReplyRated), not one
+    // recomputed now against a roster polled since: a node it shows is never
+    // also counted (review: a node read Dead between ticks was both).
     let timeoutWindowBlind = 0;
     let total = 0;
     for (const n of this.lastNodes) {
@@ -2938,7 +2945,7 @@ class ZwaveDataImpl implements ZwaveData {
       else if (rttYardstick(rn, this.rttConfirmable(n))?.basis === 'ceiling') rttCeiling += 1;
       if (this.baselines.rssiNormal(n.nodeId, now)?.ready) rssiReady += 1;
       if (windowTimeoutRate(this.evidence(n.nodeId), now) == null
-        && missedReplyJudged(n, this.coarseOf(n.nodeId), now, this.probeSettleSpanMs(), missedReplyRaised(this.symptomState, n.nodeId)) == null) timeoutWindowBlind += 1;
+        && !this.missedReplyRatedIds.has(n.nodeId)) timeoutWindowBlind += 1;
     }
     // An engine with no evidence store never runs: nothing to wait for.
     return { enabled: true, ready: timeoutReady, total, timeoutReady, timeoutWindowBlind, rttReady, rttCeiling, rssiReady, band, bands: N_BANDS, ran: this.carryTaken || this.evidenceStore == null };
@@ -3649,6 +3656,7 @@ class ZwaveDataImpl implements ZwaveData {
         this.baselines?.reset();
         this.symptomState.clear();
         this.lastSymptoms = [];
+        this.missedReplyRatedIds = new Set();
         // A network change WIPES state; it does not "resolve" symptoms. No
         // clearance events on this path — the old mesh's symptoms did not end,
         // they stopped being ours to know about.

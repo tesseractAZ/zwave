@@ -1225,8 +1225,9 @@ test('with a runner the summary line says the engine can also write on its own, 
 test('the all-clear claims what its branch checked: no symptom firing, thin timeout windows counted, and no "nothing is acted on" under a runner (v0.79.9)', () => {
   // The branch tests `symptoms.length === 0`. "None is currently anomalous" was
   // a judgment no detector made on a node whose 10-minute window held fewer
-  // than MIN_WINDOW_TX sends (v0.82.0: and that missed-replies cannot rate
-  // over 24 h either, or that is asleep or Dead).
+  // than MIN_WINDOW_TX sends (v0.82.0: and that gets no 24 h missed-replies
+  // verdict either: too few sends, asleep or Dead, listening flag unknown, or
+  // a clock stepped back).
   const blind = plain(renderRemedy(engCtx(80, 30, { ...ENG, timeoutWindowBlind: 2 })));
   assert.match(blind, /✓ All clear — 3 nodes learned, no symptoms detected\./, 'fixture guard: the green branch');
   assert.doesNotMatch(blind, /anomalous/);
