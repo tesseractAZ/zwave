@@ -18,20 +18,22 @@ instead.
   and the newest miss within the longer of 3 hours and the sweep cadence plus
   1 hour. Once raised it is judged on any acknowledged send in the 24 hours,
   so a node read only a few times a day does not drop out between reads.
-- It holds while its newest judged half-hour missed or the share stays at or
-  above 15 %, and clears once the newest 3 judged half-hours are answered and
-  the newest of them began 6 hours or more after the newest miss. A device
-  that loses its replies in pairs stays raised at any read cadence. One
-  whose replies come back clears 6 to 6.5 hours after its last missed reply
-  where something reads it every 30 minutes, 1, 1.5 or 2 hours, up to one
-  read interval later at other cadences, and after three sweeps on a sweep
+- It holds while its misses stay at or above 15 % of the sends in the
+  half-hours that gave a verdict, so half-hours of Sets alone do not dilute
+  it, and clears once the newest 3 judged half-hours are answered and the
+  newest of them began 6 hours or more after the newest miss. A device that
+  loses its replies in pairs stays raised at any read cadence. One whose
+  replies come back clears 6 to 6.5 hours after its last missed reply where
+  something reads it every 30 minutes, 1, 1.5 or 2 hours, up to one read
+  interval later at other cadences or when the last miss's timeout was
+  booked in the half-hour after its send, and after three sweeps on a sweep
   slower than 2 hours.
 - Limits: the counters cannot tell a reply from a report the controller
   acknowledged, so a device that supervises its own reports and is operated
   between reads can keep it from raising; heavy traffic that expects no reply
-  dilutes the share, which can keep it from raising and, once an answered
-  half-hour follows the newest miss, clear it; and a node that only a sweep
-  of 8 hours or slower reads is never raised.
+  dilutes the share a raise needs, and once raised, the share that holds it
+  where it falls in the same half-hours as the reads; and a node that only a
+  sweep of 8 hours or slower reads is never raised.
 - Severity warn. It opens no ledger episode, so no verification reads go to a
   node that does not answer them. It does not count toward a mesh event,
   though a mesh event or an edge cluster folds it under itself, as it does a

@@ -259,9 +259,9 @@ test('missed-replies: the hold bar is 15 % — 4 of 20 keeps, 4 of 29 clears, th
   assert.equal(run(13), undefined, '4 of 29 (13.8 %) clears');
 });
 
-test('missed-replies: while its newest judged half-hour missed, sends that expect no reply do not clear it (review)', () => {
+test('missed-replies: the hold share counts the half-hours that gave a verdict, so Set-only half-hours do not dilute it (review)', () => {
   // Every read missed, and an automation's Sets (acknowledged, no reply
-  // expected, no verdict) push the share to 10 %.
+  // expected) in half-hours of their own: 3 of 30 sends, 3 of 3 judged.
   const reads = [bucket(8, { tx: 1, to: 1 }), bucket(6, { tx: 1, to: 1 }), bucket(4, { tx: 1, to: 1 })];
   const sets = [bucket(7, { tx: 9 }), bucket(5, { tx: 9 }), bucket(3, { tx: 9 })];
   const judge = (rest: CoarseBucket[]) => {
@@ -269,9 +269,29 @@ test('missed-replies: while its newest judged half-hour missed, sends that expec
     return mr(detectSymptoms(input(T, { 16: ring(...reads, ...sets, ...rest) }), state));
   };
   const kept = judge([]);
-  assert.ok(kept, '3 of 30, the newest judged half-hour missed: kept');
-  assert.equal(kept.evidence[0].value, '3 of 30 acknowledged sends (10%)', 'fixture guard: under the line');
-  assert.equal(judge([bucket(2, { tx: 1, rx: 1 })]), undefined, 'an answered half-hour after it: the share clears it');
+  assert.ok(kept, '3 of 30 sent, 3 of 3 judged: kept');
+  assert.equal(kept.evidence[0].value, '3 of 30 acknowledged sends (10%)', 'fixture guard: under the line over all sends');
+  assert.ok(judge([bucket(2, { tx: 1, rx: 1 })]), 'an answered half-hour after it: 3 of 4 judged, still kept');
+  // Sets in the same half-hours as the reads do count (documented limit).
+  const mixed = [bucket(8, { tx: 10, to: 1 }), bucket(6, { tx: 10, to: 1 }), bucket(4, { tx: 10, to: 1 })];
+  const state: SymptomState = new Map([[KEY, matured()]]);
+  assert.equal(mr(detectSymptoms(input(T, { 16: ring(...mixed) }), state)), undefined, '3 of 30 in judged half-hours: cleared');
+});
+
+test('missed-replies: a busy node that misses one reply in twenty is not held because every half-hour books a miss (review)', () => {
+  // Raised on a bad day, then the device mostly answers: 1 timeout among 20
+  // sends in every half-hour, so no half-hour is ever "answered".
+  const state: SymptomState = new Map([[KEY, matured()]]);
+  const busy = Array.from({ length: 46 }, (_, k) => bucket(k + 1, { tx: 20, rx: 19, to: 1 }));
+  assert.equal(mr(detectSymptoms(input(T, { 16: busy }), state)), undefined, '5 % of the judged sends: cleared');
+  const state2: SymptomState = new Map([[KEY, matured()]]);
+  const worse = Array.from({ length: 46 }, (_, k) => bucket(k + 1, { tx: 6, rx: 5, to: 1 }));
+  assert.ok(mr(detectSymptoms(input(T, { 16: worse }), state2)), '1 in 6 (17 %): held');
+});
+
+test('missed-replies: a raised one with sends but no judged half-hour and no miss in the day clears (no 0 of 0 hold)', () => {
+  const state: SymptomState = new Map([[KEY, matured()]]);
+  assert.equal(mr(detectSymptoms(input(T, { 16: ring(bucket(5, { tx: 3 }), bucket(3, { tx: 3 })) }), state)), undefined);
 });
 
 test('missed-replies: the detector tells the caller which nodes it judged this tick', () => {
