@@ -16,7 +16,9 @@ instead.
 - It raises on at least 4 reply timeouts and at least 25 % of acknowledged
   sends, in at least 3 half-hours, with the newest 2 judged half-hours missed
   the newest miss within the longer of 3 hours and the sweep cadence plus
-  1 hour, and the hold rule true on the same window. Once raised it is judged on any acknowledged send in the 24 hours,
+  1 hour, and at least 15 % of a judged half-hour's sends missed on average
+  (so a raise never rests on one half-hour, and is never cleared on the
+  next tick). Once raised it is judged on any acknowledged send in the 24 hours,
   so a node read only a few times a day does not drop out between reads.
 - It holds while, per half-hour that gave a verdict, at least 15 % of the
   half-hour's sends missed on average, or its newest judged half-hour missed

@@ -292,7 +292,7 @@ test('missed-replies: while its newest judged half-hour still misses at the line
     'a half-hour after them answered: 2 of 15, cleared');
 });
 
-test('missed-replies: a raise needs the hold rule on the same window, so it is never cleared on the next tick (review)', () => {
+test('missed-replies: a raise needs the per-half-hour average at the line, so it is never cleared on the next tick (review)', () => {
   // An old burst carries the share (32 of 100 sends); the two newest misses
   // are busy half-hours that lost 1 send in 20, among 20 answered half-hours.
   const answered = Array.from({ length: 20 }, (_, i) => bucket(4 + i, { tx: 1, rx: 1 }));
@@ -303,6 +303,31 @@ test('missed-replies: a raise needs the hold rule on the same window, so it is n
   detectSymptoms(input(T, { 16: shape }), state);
   assert.equal(mr(detectSymptoms(input(T + DWELL_MS, { 16: shape }), state)), undefined);
   assert.equal(state.has(KEY), false);
+});
+
+test('missed-replies: a dense burst lifting the day\'s share does not let a routine missed pair raise on its own half-hour (review: it flapped all day)', () => {
+  // A busy node polled six times a half-hour: one burst of 80 lost replies a
+  // day ago-ish, every other half-hour answered, then a routine pair (1 of 6
+  // each). 82 of 314 sends (26 %), but under 4 % per judged half-hour.
+  const answered = Array.from({ length: 36 }, (_, i) => bucket(4 + i, { tx: 6, rx: 6 }));
+  const shape = ring(bucket(40, { tx: 86, to: 80, rx: 6 }), ...answered, bucket(2, { tx: 6, to: 1, rx: 5 }), bucket(1, { tx: 6, to: 1, rx: 5 }));
+  const w = missedReplyWindow(shape, T);
+  assert.ok(w && w.timeouts >= 0.25 * w.tx && w.missedInARow >= 2 && w.newestShare >= 0.15, 'fixture guard: the per-send share and the newest half-hour are over the line');
+  assert.equal(raises(shape), undefined);
+});
+
+test('missed-replies: the raise\'s per-half-hour average is inclusive — 3 fully missed of 20 judged raises, of 21 does not', () => {
+  const at = (n: number) => ring(bucket(5, { tx: 4, to: 4 }), bucket(2, { tx: 4, to: 4 }), bucket(1, { tx: 4, to: 4 }),
+    ...Array.from({ length: n }, (_, i) => bucket(6 + i, { tx: 1, rx: 1 })));
+  assert.ok(raises(at(17)), '3 of 20 (15 %), 12 of 29 sends');
+  assert.equal(raises(at(18)), undefined, '3 of 21');
+});
+
+test('missed-replies: the evidence percentage rounds a half up (review: 23 of 40 read 57 %)', () => {
+  const s = raises(ring(bucket(1, { tx: 10, to: 6 }), bucket(2, { tx: 10, to: 6 }), bucket(3, { tx: 10, to: 6 }), bucket(4, { tx: 10, to: 5 })));
+  assert.ok(s);
+  assert.equal(s.evidence[0].value, '23 of 40 acknowledged sends (58%)');
+  assert.match(s.narrative ?? '', /\(58%\)/);
 });
 
 test('missed-replies window: the gate counts half-hours with a send or a miss, so a timeout booked after its send does not blind it (review)', () => {

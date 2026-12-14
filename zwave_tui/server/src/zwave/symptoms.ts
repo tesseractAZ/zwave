@@ -741,8 +741,12 @@ function missedReplyEligible(node: NodeSnapshot): boolean {
 /** A fresh missed-replies breach (v0.82.0): enough misses, at a high enough
  *  share, spread over separate half-hours, the newest judged ones missed, the
  *  newest miss recent — within the larger of 3 h and the sweep cadence plus an
- *  hour — and the hold rule true on the same window, so a raise is never
- *  cleared on the next tick. A node read only by a sweep of 8 h or slower
+ *  hour — and the hold's per-half-hour average at the line. That average makes
+ *  the hold true on the same window, so a raise is never cleared on the next
+ *  tick, and keeps a raise from resting on one half-hour's own share: a dense
+ *  burst lifted the per-send share over the line for a day, and each routine
+ *  missed pair of a busy node raised it until the next answered half-hour
+ *  cleared it (review). A node read only by a sweep of 8 h or slower
  *  never has 4 reads, so 4 timeouts, inside one 24 h window, and is never
  *  raised; a slower sweep below that delays the first raise, as it takes
  *  longer to collect them. */
@@ -753,7 +757,7 @@ function missedReplyRaises(w: MissedReplyWindow, now: number, sweepMs: number | 
     && w.missedInARow >= MISSED_REPLY_IN_A_ROW
     && w.newestMissAt != null
     && now - w.newestMissAt < Math.max(MISSED_REPLY_RECENT_MS, (sweepMs ?? 0) + MISSED_REPLY_RECENT_MARGIN_MS)
-    && missedReplyHolds(w);
+    && w.missShareSum >= TIMEOUT_RATE_ABS * w.judgedBuckets;
 }
 
 /** A raised missed-replies symptom holds (v0.82.0) while its misses, averaged
@@ -1242,7 +1246,7 @@ export function detectSymptoms(input: DetectInput, state: SymptomState): Symptom
           // half-hour after the send's leaves the day, the window holds more
           // misses than sends. Counted as sent, never "4 of 3" (review).
           const sends = Math.max(mw.tx, mw.timeouts);
-          const pct = Math.min(100, Math.round((mw.timeouts / sends) * 100));
+          const pct = Math.min(100, Math.round((100 * mw.timeouts) / sends)); // multiply first: (23 / 40) * 100 is 57.49999…
           const times = mw.timeouts === 1 ? 'once' : `${mw.timeouts} times`;
           const halves = mw.missedBuckets === 1 ? 'in one half-hour' : `in ${mw.missedBuckets} separate half-hours`;
           out.push({
