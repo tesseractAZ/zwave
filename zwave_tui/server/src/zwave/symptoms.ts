@@ -136,11 +136,15 @@ export interface DwellEntry {
   since: number;
   lastSeen: number;
   hits: number;
-  /** A matured symptom HELD through a dark lane (v0.76.0: s2-desync). It is not
-   *  emitted while held, but stays live for the episode lifecycle and the
-   *  activity log, and its 30-min window is judged on recency alone until no
-   *  unseen sample is left in it. */
+  /** A matured symptom HELD: not emitted while held, but live for the episode
+   *  lifecycle and the activity log. s2-desync (v0.76.0): through a dark lane,
+   *  its 30-min window judged on recency alone until no unseen sample is left
+   *  in it. missed-replies (v0.82.0): while its 24 h window cannot be judged,
+   *  for up to MISSED_REPLY_WINDOW_MS after it was last judged. */
   held?: true;
+  /** missed-replies (v0.82.0): matured once, so the hold rule judges it from
+   *  then on and it is shown with its first `since`, whatever the clock does. */
+  raised?: true;
   /** rtt-degraded (v0.79.1): the newest fresh reading of a MATURED breach —
    *  the average, what was judged against the line after the restart
    *  allowance, its time, and the two newest raw round trips — kept so the
@@ -294,13 +298,14 @@ export const CHRONIC_DAYS_MS = 2 * 24 * 60_000 * 60; // 2 days sustained → chr
 // Read from the coarse tier (30-min buckets): a quiet node never fills the
 // 10-minute window the return-path detectors need (MIN_WINDOW_TX). Over 14
 // days of the reference mesh no healthy node's 24 h window reached 25 %; the
-// worst was 3 timeouts in 36 sends (8 %).
+// worst was 9 % (3 timeouts in 35 sends).
 export const MISSED_REPLY_WINDOW_MS = 24 * 60 * 60_000;
 const MISSED_REPLY_MIN_TIMEOUTS = 4; // at least this many missed replies…
 const MISSED_REPLY_MIN_RATE = 0.25; // …at least this share of acknowledged sends…
 const MISSED_REPLY_MIN_BUCKETS = 3; // …in at least this many half-hours…
 const MISSED_REPLY_IN_A_ROW = 2; // …the newest this many judged half-hours all missed
-const MISSED_REPLY_CLEAR_IN_A_ROW = 2; // a raised one clears after this many answered in a row
+const MISSED_REPLY_CLEAR_IN_A_ROW = 3; // a raised one clears after this many answered in a row…
+const MISSED_REPLY_CLEAR_AFTER_MS = 6 * 60 * 60_000; // …the newest begun at least this long after the newest miss
 const MISSED_REPLY_RECENT_MS = 3 * 60 * 60_000; // to RAISE, the newest miss no older than this…
 const MISSED_REPLY_RECENT_MARGIN_MS = 60 * 60_000; // …or than the sweep cadence plus this
 const RTT_Z = 4; // z-score over route-stratified baseline
@@ -632,10 +637,11 @@ export function windowTimeoutRate(samples: EvidenceSample[], now: number, window
  *  A bucket is MISSED when it booked a reply timeout (at once, the open bucket
  *  included); ANSWERED when it booked none, at least one acknowledged send and
  *  at least one received command, and it is closed with its settle span past;
- *  otherwise it gives no verdict and is skipped. Null when the window cannot
- *  hold a raise: fewer acknowledged sends than the timeouts a raise needs,
- *  fewer half-hours with a send than it needs, or a bucket dated after now
- *  (the clock stepped back). */
+ *  otherwise it gives no verdict and is skipped. missedReplyScan gives null
+ *  with no acknowledged send in the window or a bucket dated after now (the
+ *  clock stepped back); missedReplyWindow also when the window cannot hold a
+ *  raise: fewer acknowledged sends than the timeouts a raise needs, or fewer
+ *  half-hours with a send than it needs. */
 export interface MissedReplyWindow {
   tx: number;
   timeouts: number;
@@ -648,8 +654,10 @@ export interface MissedReplyWindow {
   answeredInARow: number;
   /** Start of the newest bucket with a miss. */
   newestMissAt: number | null;
+  /** Start of the newest answered bucket. */
+  newestAnsweredAt: number | null;
 }
-export function missedReplyWindow(buckets: readonly CoarseBucket[], now: number, settleMs = PROBE_ANSWER_SPAN_MS): MissedReplyWindow | null {
+export function missedReplyScan(buckets: readonly CoarseBucket[], now: number, settleMs = PROBE_ANSWER_SPAN_MS): MissedReplyWindow | null {
   let tx = 0;
   let timeouts = 0;
   let rx = 0;
@@ -659,6 +667,7 @@ export function missedReplyWindow(buckets: readonly CoarseBucket[], now: number,
   let answeredInARow = 0;
   let streak: 'missed' | 'answered' | 'done' | null = null;
   let newestMissAt: number | null = null;
+  let newestAnsweredAt: number | null = null;
   for (let i = buckets.length - 1; i >= 0; i--) {
     const b = buckets[i];
     if (b.t0 > now) return null; // the clock stepped back
@@ -673,14 +682,36 @@ export function missedReplyWindow(buckets: readonly CoarseBucket[], now: number,
       missedBuckets += 1;
       if (newestMissAt == null) newestMissAt = b.t0;
     }
+    if (answered && newestAnsweredAt == null) newestAnsweredAt = b.t0;
     if (!missed && !answered) continue;
     if (streak == null) streak = missed ? 'missed' : 'answered';
     if (streak === 'missed' && missed) missedInARow += 1;
     else if (streak === 'answered' && answered) answeredInARow += 1;
     else streak = 'done';
   }
-  if (tx < MISSED_REPLY_MIN_TIMEOUTS || sendBuckets < MISSED_REPLY_MIN_BUCKETS) return null;
-  return { tx, timeouts, rx, missedBuckets, sendBuckets, missedInARow, answeredInARow, newestMissAt };
+  if (tx === 0) return null;
+  return { tx, timeouts, rx, missedBuckets, sendBuckets, missedInARow, answeredInARow, newestMissAt, newestAnsweredAt };
+}
+export function missedReplyWindow(buckets: readonly CoarseBucket[], now: number, settleMs = PROBE_ANSWER_SPAN_MS): MissedReplyWindow | null {
+  const w = missedReplyScan(buckets, now, settleMs);
+  if (w == null || w.tx < MISSED_REPLY_MIN_TIMEOUTS || w.sendBuckets < MISSED_REPLY_MIN_BUCKETS) return null;
+  return w;
+}
+
+/** The window a node's missed-replies verdict reads now (v0.82.0), or null
+ *  when it cannot be judged. To RAISE, the window must be able to hold a raise;
+ *  a raised one is judged on any acknowledged send, so a node read four times
+ *  a day does not drop out each time its oldest read leaves the day (review:
+ *  it hid four times a day). The detector and the unmeasured count both read
+ *  this, so a node with a symptom shown is never also "not rated". */
+export function missedReplyJudged(node: NodeSnapshot, buckets: readonly CoarseBucket[], now: number, settleMs: number, raised: boolean): MissedReplyWindow | null {
+  if (!missedReplyEligible(node)) return null;
+  return raised ? missedReplyScan(buckets, now, settleMs) : missedReplyWindow(buckets, now, settleMs);
+}
+
+/** Whether node `nodeId` has a RAISED missed-replies entry in `state`. */
+export function missedReplyRaised(state: SymptomState, nodeId: number): boolean {
+  return state.get(key(nodeId, 'missed-replies'))?.raised === true;
 }
 
 /** Whether a node is judged for missed replies at all (v0.82.0): always
@@ -704,10 +735,19 @@ function missedReplyRaises(w: MissedReplyWindow, now: number, sweepMs: number | 
 }
 
 /** A raised missed-replies symptom holds (v0.82.0) while the share stays at
- *  the absolute timeout line and the newest judged half-hours are not two
- *  answered in a row. No recency rule: the next sweep may be two hours off. */
+ *  the absolute timeout line, until the newest three judged half-hours were
+ *  answered AND the newest of them began 6 h or more after the newest miss.
+ *  Both halves are EVIDENCE, not elapsed time: two answered half-hours let a
+ *  node that loses replies in pairs clear and re-raise a dozen times a day,
+ *  and "6 h since the miss" let a node read every 2 h clear on the clock just
+ *  before its next read missed again (review). A run of three answered reads
+ *  that reaches 6 h past the last miss is what a working device produces; one
+ *  losing every other pair never does. No recency rule to hold: the next sweep
+ *  may be hours off. */
 function missedReplyHolds(w: MissedReplyWindow): boolean {
-  return w.timeouts >= TIMEOUT_RATE_ABS * w.tx && w.answeredInARow < MISSED_REPLY_CLEAR_IN_A_ROW;
+  const recovered = w.answeredInARow >= MISSED_REPLY_CLEAR_IN_A_ROW
+    && (w.newestMissAt == null || (w.newestAnsweredAt != null && w.newestAnsweredAt - w.newestMissAt >= MISSED_REPLY_CLEAR_AFTER_MS));
+  return w.timeouts >= TIMEOUT_RATE_ABS * w.tx && !recovered;
 }
 
 /** Count Alive↔Dead flap transitions in the window (event-driven dFlaps). */
@@ -1131,23 +1171,35 @@ export function detectSymptoms(input: DetectInput, state: SymptomState): Symptom
     {
       const mk = key(id, 'missed-replies');
       const me = state.get(mk);
-      const mw = missedReplyEligible(node)
-        ? missedReplyWindow(input.coarse(id), now, input.probeAnswerSpanMs ?? PROBE_ANSWER_SPAN_MS)
-        : null;
+      // Raised is read from the entry's own flag, not from its clocks: a clock
+      // stepped back must not send it through the dwell again (review: it was
+      // withdrawn as "cleared").
+      const raised = me?.raised === true;
+      const mw = missedReplyJudged(node, input.coarse(id), now, input.probeAnswerSpanMs ?? PROBE_ANSWER_SPAN_MS, raised);
       if (mw == null) {
-        // Cannot judge (asleep, Dead, too quiet, clock behind). An arming entry
-        // goes after the dwell; a raised one is HELD (not shown, still live)
-        // for a day after it was last judged, then goes.
+        // Cannot judge (asleep, Dead, listening flag unknown, clock behind; to
+        // raise, too few sends; raised, none). An arming entry goes after the
+        // dwell; a raised one is HELD (not shown, still live) for a day after
+        // it was last judged, then goes.
         if (me) {
-          const raised = me.lastSeen - me.since >= DWELL_MS;
           if (now - me.lastSeen > (raised ? MISSED_REPLY_WINDOW_MS : DWELL_MS)) state.delete(mk);
           else if (raised) me.held = true;
         }
       } else {
-        const raised = me != null && me.lastSeen - me.since >= DWELL_MS;
+        // A raised one is judged by the hold rule and shown with its first since.
         const b = raised ? missedReplyHolds(mw) : missedReplyRaises(mw, now, input.sweepMs);
-        if (me && b) delete me.held;
-        const since = dwell(state, mk, b, now);
+        let since: number | null = null;
+        if (!b) state.delete(mk);
+        else if (raised && me) {
+          delete me.held;
+          me.lastSeen = now;
+          me.hits += 1;
+          since = me.since;
+        } else {
+          since = dwell(state, mk, true, now);
+          const e = state.get(mk);
+          if (since != null && e) e.raised = true;
+        }
         if (since != null) {
           breaching = true;
           const pct = Math.min(100, Math.round((mw.timeouts / mw.tx) * 100));
@@ -1157,7 +1209,7 @@ export function detectSymptoms(input: DetectInput, state: SymptomState): Symptom
             kind: 'missed-replies', nodeId: id, severity: 'warn', sinceMs: since, basis: 'measured',
             evidence: [
               { label: 'missed replies (24h)', value: `${mw.timeouts} of ${mw.tx} acknowledged sends (${pct}%)` },
-              { label: 'half-hours with a miss', value: mw.answeredInARow > 0 ? `${mw.missedBuckets}; the newest was answered` : `${mw.missedBuckets}; newest ${mw.missedInARow} in a row` },
+              { label: 'half-hours with a miss', value: `${mw.missedBuckets}; ${mw.answeredInARow > 1 ? `the newest ${mw.answeredInARow} answered` : mw.answeredInARow === 1 ? 'the newest was answered' : mw.missedInARow > 1 ? `newest ${mw.missedInARow} in a row` : 'the newest missed'}` },
               { label: 'commands received (24h)', value: `${mw.rx}` },
             ],
             narrative: `${node.name} acknowledged ${mw.tx} of the controller's transmissions in the last 24 hours, but ${times} the reply the driver waited for did not come in time (${pct}%), ${halves}. `
@@ -1633,9 +1685,10 @@ export function symptomaticNodes(symptoms: Symptom[]): Set<number> {
  * samples ratchets the baseline toward the pathology and desensitizes the very
  * detector that would catch it next time.
  */
-/** Symptoms HELD through a dark lane (v0.76.0): not emitted — there is nothing
- *  to show — but still live, so the episode lifecycle and the activity log
- *  neither close them during a storm pause nor reopen them on resume. */
+/** Symptoms HELD (v0.76.0: s2-desync through a dark lane; v0.82.0:
+ *  missed-replies while its 24 h window cannot be judged): not emitted — there
+ *  is nothing to show — but still live, so the episode lifecycle and the
+ *  activity log neither close them during the gap nor reopen them after it. */
 export function heldSymptoms(state: SymptomState): { key: string; nodeId: number; kind: SymptomKind }[] {
   const out: { key: string; nodeId: number; kind: SymptomKind }[] = [];
   for (const [k, e] of state) {
@@ -1714,7 +1767,8 @@ export function armingNodes(state: SymptomState, now: number): Set<number> {
   const s = new Set<number>();
   for (const [k, e] of state) {
     if (k.endsWith(CHRONIC_RP_SUFFIX) && now - e.lastSeen > DWELL_MS) continue;
-    if (k.endsWith(MISSED_REPLIES_SUFFIX) && now - e.lastSeen > DWELL_MS) continue;
+    // A clock stepped back behind its last judgement leaves it unjudged too.
+    if (k.endsWith(MISSED_REPLIES_SUFFIX) && (now - e.lastSeen > DWELL_MS || now < e.lastSeen)) continue;
     const idPart = k.slice(0, k.indexOf(':'));
     const id = Number(idPart);
     if (Number.isInteger(id) && id > 0) s.add(id);

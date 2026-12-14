@@ -283,6 +283,6 @@ configuration:
       complemento sigue supervisando a través de Home Assistant, pero sin los
       indicadores de capacidad de los dispositivos y el flujo de registro que
       aporta esta conexión, el ping automático y el sondeo de vida no pueden
-      ejecutarse, y los detectores quiet-node, missed-report, s2-desync y
-      repeated-frames quedan en silencio. Esta conexión nunca se usa para
+      ejecutarse, y los detectores quiet-node, missed-report, missed-replies,
+      s2-desync y repeated-frames quedan en silencio. Esta conexión nunca se usa para
       controlar la malla.

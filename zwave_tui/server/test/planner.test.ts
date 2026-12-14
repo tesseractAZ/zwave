@@ -278,18 +278,24 @@ test('the quiet-node ping card says the node is not marked Dead, never that no t
   assert.match(ping!.rationale, /^The node hasn’t communicated in a while, yet it is not marked Dead — silence is not proof of failure\./);
 });
 
-test('missed-replies: power-cycle first (physical), refresh second, re-interview blocked, no ping, no rebuild (v0.82.0)', () => {
+test('missed-replies: power-cycle first (physical), the path second, re-interview blocked third, no ping, no rebuild (v0.82.0)', () => {
   for (const ctx of [ON, OFF]) {
     const p = planFor(sym('missed-replies', { nodeId: 7 }), node(7), ctx);
     assert.equal(p.headline, 'Requests reach it, its replies go missing — start with the device');
-    assert.deepEqual(p.candidates.map((c) => c.action), [null, 'refreshValues', null, 'reInterview']);
-    const [cycle, refresh, path, interview] = p.candidates;
+    // THREE: REMEDY draws three, and the blocked re-interview is the row that
+    // prevents harm (review: as a fourth it was never drawn).
+    assert.deepEqual(p.candidates.map((c) => c.action), [null, null, 'reInterview']);
+    const [cycle, path, interview] = p.candidates;
     assert.match(cycle.title, /^Power-cycle the device/);
     assert.equal(cycle.cost, 'physical');
     assert.equal(cycle.blocked, null);
-    assert.equal(refresh.cost, 'safe');
-    assert.equal(refresh.blocked == null, ctx === ON, 'refresh runs only with write actions on');
+    // The refresh is named, not a row, in the FIRST sentence: REMEDY draws
+    // the top candidate's rationale from its start (review: as the third
+    // sentence it was never on screen).
+    assert.match(cycle.rationale, /^Then refresh its values \(Actions menu\) to see if replies come back\. /, 'the refresh leads the rationale');
+    assert.match(cycle.rationale, /The refresh changes nothing on the device/);
     assert.match(path.title, /what sits between it and the controller/);
+    assert.equal(path.cost, 'physical');
     assert.equal(interview.blocked, 'replies lost — an interview needs them');
     assert.ok(!p.candidates.some((c) => c.action === 'ping' || c.action === 'healNode'), 'no ping, no rebuild');
   }
@@ -297,11 +303,12 @@ test('missed-replies: power-cycle first (physical), refresh second, re-interview
 
 test('missed-replies on a Long-Range node names no repeater in any title or rationale', () => {
   const p = planFor(sym('missed-replies', { nodeId: 300 }), node(300, { isLongRange: true }), ON);
-  assert.match(p.candidates[2].title, /Long-Range is a direct link/);
+  assert.match(p.candidates[1].title, /Long-Range is a direct link/);
   for (const c of p.candidates) assert.ok(!/repeater/i.test(`${c.title} ${c.rationale}`), c.title);
 });
 
-test('missed-replies on a Dead node blocks the refresh with the Dead reason', () => {
+test('missed-replies keeps its re-interview blocked on a Dead node and offers no refresh to block', () => {
   const p = planFor(sym('missed-replies', { nodeId: 7 }), node(7, { status: NodeStatus.Dead }), ON);
-  assert.match(String(p.candidates.find((c) => c.action === 'refreshValues')?.blocked), /node is Dead — zwave-js skips a value refresh/);
+  assert.equal(p.candidates.some((c) => c.action === 'refreshValues'), false);
+  assert.equal(p.candidates[2].blocked, 'replies lost — an interview needs them');
 });

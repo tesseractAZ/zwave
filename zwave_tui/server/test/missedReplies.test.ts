@@ -4,80 +4,11 @@
 // the mutation harness can tell the rules apart.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { detectSymptoms, heldSymptoms, missedReplyWindow, armingNodes, DWELL_MS, PROBE_ANSWER_SPAN_MS, MISSED_REPLY_WINDOW_MS, type DetectInput, type Symptom, type SymptomState } from '../src/zwave/symptoms';
-import type { BaselineStore, RateNormal, ContNormal } from '../src/zwave/baselines';
-import { NodeStatus, type NodeSnapshot, type ControllerSnapshot } from '../src/types';
-import { COARSE_BUCKET_MS, type CoarseBucket } from '../src/zwave/evidenceStore';
+import { detectSymptoms, heldSymptoms, missedReplyWindow, missedReplyScan, armingNodes, DWELL_MS, PROBE_ANSWER_SPAN_MS, MISSED_REPLY_WINDOW_MS, type SymptomState } from '../src/zwave/symptoms';
+import { NodeStatus, type NodeSnapshot } from '../src/types';
+import type { CoarseBucket, EvidenceSample } from '../src/zwave/evidenceStore';
+import { T, H, B0, MIN, DAY, node, bucket, ring, node16, input, mr, raises, KEY, matured } from './_missedReplies';
 
-const T = 1_000_000_000_000;
-const H = COARSE_BUCKET_MS;
-/** The bucket `T` falls in: `T` is 1 000 000 ms (16 min 40 s) into it. */
-const B0 = Math.floor(T / H) * H;
-const MIN = 60_000;
-const DAY = 86_400_000;
-
-function node(id: number, over: Partial<NodeSnapshot> = {}): NodeSnapshot {
-  return {
-    nodeId: id, deviceId: 'd' + id, name: `Node ${id}`, area: null, status: NodeStatus.Alive,
-    statusLabel: 'alive', ready: true, isRouting: true, isListening: true, isLongRange: false,
-    isController: id === 1, isSecure: true, securityClass: 'S2', manufacturer: null, model: null,
-    battery: null, firmware: null, stats: {} as never, entities: [], ...over,
-  };
-}
-
-/** One full coarse bucket `k` half-hours before the current one. */
-function bucket(k: number, c: { tx?: number; to?: number; rx?: number } = {}): CoarseBucket {
-  return {
-    t0: B0 - k * H, n: 180, freshN: 180, invalidW: 0, dTx: c.tx ?? 0, dTimeout: c.to ?? 0, dDropTx: 0, dRx: c.rx ?? 0,
-    flaps: 0, routeChanges: 0, s2: 0, s2N: 0, rssiN: 0, rssiSum: 0, rssiMin: null, rssiMax: null, rttN: 0, rttSum: 0, rateMin: null,
-  };
-}
-const ring = (...bs: CoarseBucket[]): CoarseBucket[] => [...bs].sort((a, b) => a.t0 - b.t0);
-
-/** Node 16's live shape on 12-14: 72 acknowledged sends, 48 replies missing,
- *  every one of the 18 half-hours with a send missed at least once. */
-function node16(): CoarseBucket[] {
-  const out: CoarseBucket[] = [];
-  for (let i = 0; i < 18; i++) out.push(bucket(1 + 2 * i, { tx: 4, to: i < 12 ? 3 : 2, rx: 1 }));
-  return ring(...out);
-}
-
-function baselines(): BaselineStore {
-  const timeout: RateNormal = { rate: 0.02, trials: 500, ready: true, days: 5 };
-  const cont: ContNormal = { median: 30, scale: 8, ready: true, days: 5 };
-  return {
-    path: '/x', observe() {}, resetNode() {}, reset() {}, load() {}, save() {},
-    timeoutNormal: () => timeout, rssiNormal: () => cont, rttNormal: () => cont,
-  } as unknown as BaselineStore;
-}
-
-function input(now: number, coarse: Record<number, CoarseBucket[]>, opts: { nodes?: NodeSnapshot[]; sweepMs?: number } = {}): DetectInput {
-  return {
-    now,
-    nodes: opts.nodes ?? [node(1), node(16)],
-    controller: { backgroundRSSI: [] } as unknown as ControllerSnapshot,
-    baselines: baselines(),
-    latest: () => undefined, recent: () => [],
-    controllerSamples: () => [], coverage: () => null, rateRun: () => null, rttSeed: () => null,
-    ...(opts.sweepMs != null ? { sweepMs: opts.sweepMs } : {}),
-    recordingSince: () => now - 30 * DAY,
-    sleeperWatch: () => null, duplicateBursts: () => [],
-    coarse: (id) => coarse[id] ?? [],
-  };
-}
-
-const mr = (out: Symptom[], id = 16): Symptom | undefined => out.find((s) => s.kind === 'missed-replies' && s.nodeId === id);
-
-/** Two ticks a dwell apart, on a fresh state: whether it raised. */
-function raises(coarse: CoarseBucket[], opts: { nodes?: NodeSnapshot[]; sweepMs?: number; id?: number } = {}): Symptom | undefined {
-  const state: SymptomState = new Map();
-  detectSymptoms(input(T, { [opts.id ?? 16]: coarse }, opts), state);
-  return mr(detectSymptoms(input(T + DWELL_MS, { [opts.id ?? 16]: coarse }, opts), state), opts.id);
-}
-
-const KEY = '16:missed-replies';
-/** A raised entry, matured an hour ago and judged 10 s ago. */
-const matured = () => ({ since: T - 3_600_000, lastSeen: T - 10_000, hits: 300 });
 
 // ── the window ───────────────────────────────────────────────────────────────
 
@@ -108,6 +39,16 @@ test('missed-replies window: null under 4 acknowledged sends or under 3 half-hou
   const ok = missedReplyWindow(ring(bucket(1, { tx: 2, to: 1 }), bucket(2, { tx: 1, to: 1 }), bucket(3, { tx: 1, to: 1 })), T);
   assert.ok(ok);
   assert.deepEqual([ok.tx, ok.sendBuckets], [4, 3]);
+});
+
+test('missed-replies scan: a thin window is still read; null only with no send or the clock behind', () => {
+  // A raised one is judged on the scan, so a node read four times a day does
+  // not drop out each time its oldest read leaves the day (review).
+  const thin = missedReplyScan(ring(bucket(1, { tx: 1, to: 1 }), bucket(2, { tx: 1, to: 1 }), bucket(3, { tx: 1, to: 1 })), T);
+  assert.ok(thin, 'three sends: read');
+  assert.deepEqual([thin.tx, thin.timeouts, thin.sendBuckets], [3, 3, 3]);
+  assert.equal(missedReplyScan(ring(bucket(1, { rx: 3 }), bucket(2, { to: 1 })), T), null, 'no acknowledged send: null');
+  assert.equal(missedReplyScan(ring(bucket(1, { tx: 1, to: 1 }), { ...bucket(0, { tx: 1 }), t0: T + 1 }), T), null, 'clock behind: null');
 });
 
 test('missed-replies window: it ends 24 h back, exclusive', () => {
@@ -184,7 +125,7 @@ test('missed-replies: recency follows the sweep cadence', () => {
 
 // ── hold and clear ───────────────────────────────────────────────────────────
 
-test('missed-replies: one answered half-hour keeps it; two clear it', () => {
+test('missed-replies: answered half-hours do not clear it while its newest miss is recent', () => {
   const misses = [bucket(6, { tx: 4, to: 2 }), bucket(5, { tx: 4, to: 2 }), bucket(4, { tx: 4, to: 2 }), bucket(3, { tx: 4, to: 2 })];
   const state: SymptomState = new Map();
   detectSymptoms(input(T, { 16: ring(...misses) }), state);
@@ -195,8 +136,115 @@ test('missed-replies: one answered half-hour keeps it; two clear it', () => {
   assert.equal(kept.sinceMs, T);
   assert.equal(kept.evidence[1].value, '4; the newest was answered');
   const two = ring(...misses, bucket(2, { tx: 1, rx: 1 }), bucket(1, { tx: 1, rx: 1 }));
-  assert.equal(mr(detectSymptoms(input(T + 3 * DWELL_MS, { 16: two }), state)), undefined, 'two answered: cleared');
+  const still = mr(detectSymptoms(input(T + 3 * DWELL_MS, { 16: two }), state));
+  assert.ok(still, 'two answered, the newest miss 2 h old: kept');
+  assert.equal(still.sinceMs, T, 'not re-raised');
+});
+
+test('missed-replies: it clears once three half-hours in a row are answered, the newest begun 6 h after the newest miss', () => {
+  const MISS = B0 - 12 * H; // the newest missed half-hour, bucket 12
+  const misses = [bucket(14, { tx: 4, to: 2 }), bucket(13, { tx: 4, to: 2 }), bucket(12, { tx: 4, to: 2 })];
+  const ans = (t0: number): CoarseBucket => ({ ...bucket(0, { tx: 1, rx: 1 }), t0 });
+  const NOW = B0 + 2 * DAY / 48 + PROBE_ANSWER_SPAN_MS; // every bucket up to B0 + H closed and settled
+  const judge = (answered: number[]) => {
+    const state: SymptomState = new Map([[KEY, { ...matured(), lastSeen: NOW - 10_000 }]]);
+    return mr(detectSymptoms(input(NOW, { 16: ring(...misses, ...answered.map(ans)) }), state));
+  };
+  const at6h = MISS + 6 * 3_600_000;
+  assert.equal(at6h, B0, 'fixture guard');
+  assert.equal(judge([B0 - 2 * H, B0 - H, at6h]), undefined, 'three answered, the newest begun 6 h after the miss: cleared');
+  assert.ok(judge([B0 - 2 * H, B0 - H, at6h - 1]), 'the newest begun a millisecond short of 6 h: kept');
+  assert.ok(judge([B0 - H, at6h]), 'two answered, however late: kept');
+  assert.ok(judge([B0 - 4 * H, B0 - 3 * H, B0 - 2 * H]), 'three answered within 5 h of the miss: kept');
+  // Time alone is not evidence: 7 h after the miss, three answered
+  // half-hours right after it and nothing since keep it.
+  assert.ok(judge([MISS + H, MISS + 2 * H, MISS + 3 * H]), 'three answered right after the miss, then silence: kept');
+});
+
+/** Drive the real detector over `days`, one read every `everyMs` landing
+ *  20 min into its half-hour, missed or answered by `missed(i)` for the i-th
+ *  read. Returns the onsets, and the ticks after the first onset it was shown
+ *  and not shown. */
+function drive(everyMs: number, days: number, missed: (i: number) => boolean, sweepMs?: number) {
+  const state: SymptomState = new Map();
+  const buckets: CoarseBucket[] = [];
+  let onsets = 0, clears = 0, shown = false, after = 0, shownAfter = 0, reads = 0, lastMissAt = 0, clearedAt: number | null = null;
+  for (let now = B0; now <= B0 + days * DAY; now += 5 * MIN) {
+    if ((now - B0) % everyMs === 20 * MIN) {
+      const t0 = Math.floor(now / H) * H;
+      const m = missed(reads++);
+      if (m) lastMissAt = now;
+      buckets.push({ ...bucket(0, m ? { tx: 1, to: 1 } : { tx: 1, rx: 1 }), t0 });
+    }
+    const s = mr(detectSymptoms(input(now, { 16: buckets }, sweepMs != null ? { sweepMs } : {}), state));
+    if (s && !shown) onsets += 1;
+    if (!s && shown) { clears += 1; clearedAt = now - lastMissAt; }
+    shown = s != null;
+    if (onsets > 0) { after += 1; if (shown) shownAfter += 1; }
+  }
+  return { onsets, clears, after, shownAfter, clearedAt };
+}
+
+test('missed-replies: a node that loses every other pair of replies raises once and stays raised (review: it flapped)', () => {
+  // Missed, missed, answered, answered, … A clear on two answered half-hours
+  // raised it again after the next two misses, a dozen onsets a day for a
+  // device failing all along. Each read lands 20 min into its half-hour, so
+  // the second answered half-hour settles before the next miss arrives (a
+  // fixture booking each read at the start of its half-hour never let two
+  // answered ones count, and passed on the old rule; review).
+  for (const [every, label] of [[H, 'every half-hour'], [2 * 3_600_000, 'every 2 h (the default sweep)'], [3 * 3_600_000, 'every 3 h']] as const) {
+    const r = drive(every, 3, (i) => i % 4 < 2);
+    assert.equal(r.onsets, 1, `${label}: one onset in three days`);
+    assert.equal(r.shownAfter, r.after, `${label}: shown on every tick after it`);
+  }
+});
+
+test('missed-replies: a device whose replies come back clears after three answered reads, 6 h on', () => {
+  // Read every 2 h: it fails for a day, then every reply comes back.
+  const r = drive(2 * 3_600_000, 3, (i) => i < 12, 2 * 3_600_000);
+  assert.equal(r.onsets, 1, 'raised once');
+  assert.equal(r.clears, 1, 'cleared once');
+  assert.ok(r.clearedAt != null && r.clearedAt >= 6 * 3_600_000 && r.clearedAt < 7 * 3_600_000, `cleared 6–7 h after the last missed reply (${r.clearedAt})`);
+});
+
+test('missed-replies: a raised one read every 6 h stays shown while its oldest read leaves the day (review: it hid)', () => {
+  // Four reads a day, every one missed. Each time the oldest read leaves the
+  // 24 h window before the next one arrives, the window holds 3 sends, too
+  // few to RAISE; a raised one is judged on it all the same.
+  const r = drive(6 * 3_600_000, 4, () => true, 6 * 3_600_000);
+  assert.equal(r.onsets, 1, 'one onset');
+  assert.equal(r.shownAfter, r.after, 'shown on every tick after it');
+});
+
+test('missed-replies: the evidence row says how the newest half-hours went', () => {
+  const misses = [bucket(8, { tx: 4, to: 2 }), bucket(7, { tx: 4, to: 2 }), bucket(6, { tx: 4, to: 2 })];
+  const row = (rest: CoarseBucket[]) => {
+    const state: SymptomState = new Map([[KEY, matured()]]);
+    return mr(detectSymptoms(input(T, { 16: ring(...misses, ...rest) }), state))?.evidence[1].value;
+  };
+  assert.equal(row([bucket(5, { tx: 1, rx: 1 }), bucket(4, { tx: 1, to: 1 })]), '4; the newest missed', 'a run of one is not "in a row"');
+  assert.equal(row([bucket(5, { tx: 1, to: 1 })]), '4; newest 4 in a row');
+  assert.equal(row([bucket(5, { tx: 1, rx: 1 })]), '3; the newest was answered');
+  assert.equal(row([bucket(5, { tx: 1, rx: 1 }), bucket(4, { tx: 1, rx: 1 })]), '3; the newest 2 answered');
+});
+
+test('missed-replies: an arming entry is judged by the raise rule on every tick of its dwell', () => {
+  const four = [bucket(4, { tx: 4, to: 1 }), bucket(3, { tx: 4, to: 1 }), bucket(2, { tx: 4, to: 1 }), bucket(1, { tx: 4, to: 1 })];
+  const state: SymptomState = new Map();
+  detectSymptoms(input(T, { 16: ring(...four) }), state);
+  assert.equal(state.has(KEY), true, 'armed on 4 of 16');
+  const out = detectSymptoms(input(T + DWELL_MS, { 16: ring(...four, bucket(0, { tx: 4 })) }), state);
+  assert.equal(mr(out), undefined, '4 of 20 passes the hold bar, not the raise bar');
   assert.equal(state.has(KEY), false);
+});
+
+test('missed-replies: the hold bar is inclusive — 3 of 20 (15 %) keeps it, 3 of 21 clears it', () => {
+  const judge = (tx: number) => {
+    const state: SymptomState = new Map([[KEY, matured()]]);
+    return mr(detectSymptoms(input(T, { 16: ring(bucket(3, { tx: 6, to: 1 }), bucket(2, { tx: 6, to: 1 }), bucket(1, { tx, to: 1 })) }), state));
+  };
+  assert.ok(judge(8), '3 of 20');
+  assert.equal(judge(9), undefined, '3 of 21');
 });
 
 test('missed-replies: the hold bar is 15 % — 4 of 20 keeps, 4 of 29 clears', () => {
@@ -229,6 +277,28 @@ test('missed-replies: clock behind — a raised one is held, not shown', () => {
   assert.deepEqual(heldSymptoms(state).map((h) => h.key), [KEY], 'still live');
 });
 
+test('missed-replies: after the clock steps back, a raised one is held, then shown again with its first since (review: it was withdrawn)', () => {
+  const since = T - 6 * MIN;
+  const state: SymptomState = new Map([[KEY, { since, lastSeen: T - 10_000, hits: 40, raised: true as const }]]);
+  const coarse = ring(...node16(), bucket(0, { tx: 1 })); // the open bucket began at B0, 16 min 40 s before T
+  const behind = T - 40 * MIN;
+  assert.ok(behind < B0, 'fixture guard: the clock is behind the open bucket');
+  assert.equal(mr(detectSymptoms(input(behind, { 16: coarse }), state)), undefined, 'cannot judge: held');
+  assert.deepEqual(heldSymptoms(state).map((h) => h.key), [KEY]);
+  assert.equal(armingNodes(state, behind).has(16), false, 'last judged after "now": out of the quarantine');
+  const back = B0 + 30_000;
+  assert.ok(back < since + DWELL_MS, 'fixture guard: judged again before since + the dwell');
+  for (const at of [back, back + 10_000]) {
+    const s = mr(detectSymptoms(input(at, { 16: coarse }), state));
+    assert.ok(s, `${at - back} ms after: shown, not withdrawn`);
+    assert.equal(s.sinceMs, since);
+  }
+  assert.deepEqual(heldSymptoms(state), []);
+  assert.equal(armingNodes(state, back + 10_000).has(16), true, 'judged now: in the quarantine');
+  detectSymptoms(input(back + 20_000, {}), state);
+  assert.deepEqual(heldSymptoms(state).map((h) => h.key), [KEY], 'unjudged again: still a raised one, held');
+});
+
 test('missed-replies: cannot judge — a raised one is held for 24 h after it was last judged; an arming one goes after the dwell', () => {
   const L = T - 10_000;
   const at = (now: number, seed: { since: number; lastSeen: number; hits: number }) => {
@@ -248,7 +318,7 @@ test('missed-replies: cannot judge — a raised one is held for 24 h after it wa
 });
 
 test('missed-replies: returning from a hold keeps the original since and clears the hold', () => {
-  const state: SymptomState = new Map([[KEY, { since: T - 7_200_000, lastSeen: T - 3_600_000, hits: 300, held: true as const }]]);
+  const state: SymptomState = new Map([[KEY, { since: T - 7_200_000, lastSeen: T - 3_600_000, hits: 300, held: true as const, raised: true as const }]]);
   const s = mr(detectSymptoms(input(T, { 16: node16() }), state));
   assert.ok(s);
   assert.equal(s.sinceMs, T - 7_200_000);
@@ -256,7 +326,7 @@ test('missed-replies: returning from a hold keeps the original since and clears 
 });
 
 test('missed-replies: a held entry leaves the quarantine once no tick has judged it for a dwell', () => {
-  const state: SymptomState = new Map([[KEY, { since: T - 7_200_000, lastSeen: T - 3_600_000, hits: 300, held: true as const }]]);
+  const state: SymptomState = new Map([[KEY, { since: T - 7_200_000, lastSeen: T - 3_600_000, hits: 300, held: true as const, raised: true as const }]]);
   assert.equal(armingNodes(state, T).has(16), false, 'a day-long hold says nothing about the node now');
   state.set(KEY, matured());
   assert.equal(armingNodes(state, T).has(16), true, 'judged 10 s ago');
@@ -277,9 +347,18 @@ test('missed-replies does not raise a mesh event on 8 such nodes', () => {
   const ids = [10, 11, 12, 13, 14, 15, 16, 17];
   const nodes = [node(1), ...ids.map((i) => node(i))];
   const coarse = Object.fromEntries(ids.map((i) => [i, node16()]));
+  // Each node sent in the last 10 minutes, under the 20 sends the return-path
+  // detectors need: all 8 are ACTIVE, so a missed-replies node counted as
+  // degrading would reach the mesh threshold (review: with no recent samples
+  // no node was active and this could not fail).
+  const thin = (now: number) => (): EvidenceSample[] => Array.from({ length: 5 }, (_, i) => ({
+    t: now - (i + 1) * MIN, dTx: 1, dTimeout: 0, dDropTx: 0, dRx: 1, dFlaps: 0, dRouteChanges: 0, dS2Resync: null,
+    fresh: true, rtt: null, rssi: null, rateKbps: null, routeKey: null, status: NodeStatus.Alive, lastSeen: null,
+    isListening: true, isFrequentListening: false,
+  }));
   const state: SymptomState = new Map();
-  detectSymptoms(input(T, coarse, { nodes }), state);
-  const out = detectSymptoms(input(T + DWELL_MS, coarse, { nodes }), state);
+  detectSymptoms(input(T, coarse, { nodes, recent: thin(T) }), state);
+  const out = detectSymptoms(input(T + DWELL_MS, coarse, { nodes, recent: thin(T + DWELL_MS) }), state);
   assert.equal(out.filter((s) => s.kind === 'missed-replies').length, 8);
   assert.equal(out.some((s) => s.kind === 'mesh-interference'), false);
   assert.ok(out.every((s) => s.subsumedBy == null), 'none subsumed');

@@ -2674,6 +2674,20 @@ test('a node too quiet for 10 minutes but rated over 24 h by missed-replies is n
       assert.equal(as({ isListening: true, status: NodeStatus.Dead }), base.length, 'Dead: counted');
       inner.coarseOf = () => [];
       assert.equal(as({ isListening: true, status: NodeStatus.Alive }), base.length, 'thin in both windows: counted');
+      // A raised symptom is judged on any send, so a node it is shown for on
+      // a 24 h window too thin to RAISE is rated, not "not rated" (review).
+      inner.coarseOf = () => missedReplyRing(Date.now()).slice(-3).map((b) => ({ ...b, dTx: 1, dTimeout: 1, dRx: 0 }));
+      assert.equal(as({ isListening: true, status: NodeStatus.Alive }), base.length, 'three sends, nothing raised: counted');
+      const st = (zd as unknown as { symptomState: Map<string, { since: number; lastSeen: number; hits: number; raised?: true }> }).symptomState;
+      const id0 = base[0].nodeId;
+      st.set(`${id0}:missed-replies`, { since: Date.now() - 3_600_000, lastSeen: Date.now(), hits: 1 });
+      assert.equal(as({ isListening: true, status: NodeStatus.Alive }), base.length, 'an arming entry is not raised: still counted');
+      st.set(`${id0}:missed-replies`, { since: Date.now() - 3_600_000, lastSeen: Date.now(), hits: 1, raised: true });
+      try {
+        assert.equal(as({ isListening: true, status: NodeStatus.Alive }), base.length - 1, 'raised and judged on three sends: rated');
+      } finally {
+        st.delete(`${id0}:missed-replies`);
+      }
     } finally {
       inner.evidence = real.evidence;
       inner.baselines = real.baselines;

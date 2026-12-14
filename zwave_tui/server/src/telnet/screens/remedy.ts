@@ -495,7 +495,10 @@ function symptomBlock(sym: Symptom, now: number, W: number, nameOf: (id: number)
         '    ○ auto-ping off: no verify probes',
       ];
       rows.push(c.grey(clipWords(forms.find((f) => visLen(f) <= W) ?? forms[forms.length - 1], W)));
-    } else if (owed > 0) {
+    } else if (owed > 0 && unscoreableReason(sym.kind) == null) {
+      // Not on a kind the ledger never scores (v0.82.0 review): the probes are
+      // owed to another episode on the node, and "the score is pending" would
+      // sit right above "not measured by the ledger".
       const probes = `verification probe${owed === 1 ? '' : 's'}`;
       rows.push(tally([
         `○ ${owed} ${probes} still owed — the score is pending, not absent`,
@@ -841,8 +844,9 @@ export function renderRemedy(ctx: ScreenCtx): string[] {
       const counts = (): string[] => [
         c.grey(`      timeouts ${eng.timeoutReady}/${eng.total}`),
         // v0.80.0: nodes no timeout detector can RATE (v0.82.0: under 20 sends
-        // in 10 min, and too quiet over 24 h for missed-replies, or asleep or
-        // Dead) — `timeouts 33/39` alone read as 33 nodes judged. Its own field
+        // in 10 min AND no 24 h missed-replies verdict — too few sends, asleep
+        // or Dead, listening flag unknown, or a clock stepped back) —
+        // `timeouts 33/39` alone read as 33 nodes judged. Its own field
         // beside the series it qualifies.
         ...(eng.timeoutWindowBlind > 0 ? [c.grey(`unmeasured ${eng.timeoutWindowBlind}`)] : []),
         c.grey(`rtt ${eng.rttReady}/${eng.total}`),

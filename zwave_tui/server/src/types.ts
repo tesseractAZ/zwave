@@ -240,9 +240,9 @@ export interface EngineStatus {
   /** Nodes whose timeout baseline has graduated in `band`. */
   timeoutReady: number;
   /** Nodes no timeout detector could rate this tick: the 10-minute window
-   *  held fewer than the minimum transmissions AND missed-replies' 24 h window
-   *  cannot rate them either, or the node is asleep or Dead (v0.82.0). They
-   *  are NOT clear — they are unmeasured. `weak-signal` falls back to a recent
+   *  held fewer than the minimum transmissions AND missed-replies gives no
+   *  24 h verdict (too few sends, asleep or Dead, listening flag unknown, or
+   *  a clock stepped back; v0.82.0). They are NOT clear — they are unmeasured. `weak-signal` falls back to a recent
    *  failed delivery (v0.67.0, v0.69.0). */
   timeoutWindowBlind: number;
   /** Nodes whose RTT baseline has graduated in `band`. */

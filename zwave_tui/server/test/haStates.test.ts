@@ -2,6 +2,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { buildStates, startHaStates, failureReason, conclusionsReady, healthConclusions, ENTITY_DEGRADED, ENTITY_SUMMONS, ENTITY_ENGINE, ENTITY_ROUTE_FAILURES, ENTITY_RECOMMENDATION, ROUTE_FAIL_WINDOW_MS } from '../src/haStates';
 import type { DataProvider, Symptom } from '../src/types';
+import { raisedMissedReplies } from './_missedReplies';
 
 const AP = (over: Record<string, unknown> = {}) => ({
   lastTickMs: 1, suppressed: 'none', listening: 35, deadListening: 0, capabilityUnknown: 0,
@@ -690,8 +691,12 @@ test('the first full publish after a failure logs the recovery: how long it last
     'one line, at info, on the first tick that published every entity — a partly failed tick is a failed tick');
 });
 
-test('a missed-replies warn raises no summons and leaves degraded off (v0.82.0)', () => {
-  const s = buildStates(data({ symptoms: () => [sym({ kind: 'missed-replies', nodeId: 16 })] }));
+test('a missed-replies symptom as the detector publishes it raises no summons and leaves degraded off (v0.82.0)', () => {
+  // From a real detector run, not a fixture's severity (review: a 'warn'
+  // written here could not catch the detector publishing 'crit').
+  const mr = raisedMissedReplies();
+  assert.equal(mr.severity, 'warn', 'fixture guard');
+  const s = buildStates(data({ symptoms: () => [mr] }));
   assert.equal(by(s, ENTITY_DEGRADED).state, 'off');
   assert.equal(by(s, ENTITY_SUMMONS).state, '0');
 });

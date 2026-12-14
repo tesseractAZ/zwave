@@ -15,24 +15,42 @@ instead.
   skip.
 - It raises on at least 4 reply timeouts and at least 25 % of acknowledged
   sends, in at least 3 half-hours, with the newest 2 judged half-hours missed
-  and the newest miss within 3 hours (or the sweep cadence plus 1 hour). It
-  holds while the share stays at or above 15 %, and clears after 2 answered
-  half-hours in a row.
+  and the newest miss within the longer of 3 hours and the sweep cadence plus
+  1 hour. Once raised it is judged on any acknowledged send in the 24 hours,
+  so a node read only a few times a day does not drop out between reads.
+- It holds while the share stays at or above 15 %, and clears once the newest
+  3 judged half-hours are answered and the newest of them began 6 hours or
+  more after the newest miss. A device that loses its replies in pairs stays
+  raised whatever its traffic. One whose replies come back clears 6 to
+  6.5 hours after its last missed reply where something reads it every
+  2 hours or more often, and after three sweeps on a slower sweep.
 - Severity warn. It opens no ledger episode, so no verification reads go to a
-  node that does not answer them, takes no part in a mesh event, and raises no
-  summons.
-- REMEDY starts with a power-cycle, then a non-mutating refresh to re-measure,
-  then the path. A re-interview is blocked while replies go missing; there is
-  no ping and no rebuild.
+  node that does not answer them. It does not count toward a mesh event,
+  though a mesh event or an edge cluster folds it under itself, as it does a
+  return-path symptom, and it raises no summons.
+- REMEDY shows three steps: a power-cycle, then the path, then a re-interview,
+  blocked while replies go missing. The power-cycle step's first line is a
+  value refresh from the Actions menu, which shows at once whether replies
+  come back. There is no ping and no rebuild.
+- Its dwell state is not carried across a restart: after one, it comes back
+  when the raise rule holds again.
 
 ### Changed — what "unmeasured" counts
 
 - `detectors_unmeasured` and REMEDY's `unmeasured N` count a node only when no
-  timeout detector rates it: under 20 sends in 10 minutes and too few sends
-  over 24 hours for `missed-replies`, or the node asleep or Dead. On a quiet
+  timeout detector rates it: under 20 sends in 10 minutes and no 24-hour
+  verdict from `missed-replies` either (too few sends, the node asleep or
+  Dead, its listening flag unknown, or the clock stepped back). On a quiet
   mesh it had counted almost every node.
 - REMEDY's unmeasured lines read "not rated — too quiet, asleep or Dead" where
   they read "too quiet in 10 min to rate".
+
+### Changed — REMEDY
+
+- A card of a kind the ledger never scores (`node-down`, `missed-report`,
+  `repeated-frames`, `missed-replies`) no longer says its node's owed
+  verification probes leave a score pending. Those probes belong to another
+  episode on the same node.
 
 ### Tests
 

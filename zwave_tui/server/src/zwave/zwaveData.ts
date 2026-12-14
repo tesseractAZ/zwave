@@ -71,7 +71,7 @@ import { createBaselineStore, bandOf, N_BANDS, RTT_MAD_FLOOR, type BaselineStore
 import { refusalScope } from './planner';
 import { noteDrop, burstsOf, type Burst } from './repeatedFrames';
 import { sleeperWatch, latchWatch, type Declared, type SleeperWatch, type WatchLatch } from './missedReport';
-import { detectSymptoms, symptomaticNodes, armingNodes, heldSymptoms, nodeDownCarry, seedNodeDown, type DriverStart, windowTimeoutRate, missedReplyWindow, missedReplyEligible, rttFoldResidue, rttYardstick, type RttYardstick, WINDOW_MS as SYMPTOM_WINDOW_MS, DWELL_MS as SYMPTOM_DWELL_MS, WEAK_EVENT_LOOKBACK_MS, CHRONIC_DAYS_MS, type Symptom, type SymptomKind, type SymptomState, type Severity } from './symptoms';
+import { detectSymptoms, symptomaticNodes, armingNodes, heldSymptoms, nodeDownCarry, seedNodeDown, type DriverStart, windowTimeoutRate, missedReplyJudged, missedReplyRaised, rttFoldResidue, rttYardstick, type RttYardstick, WINDOW_MS as SYMPTOM_WINDOW_MS, DWELL_MS as SYMPTOM_DWELL_MS, WEAK_EVENT_LOOKBACK_MS, CHRONIC_DAYS_MS, type Symptom, type SymptomKind, type SymptomState, type Severity } from './symptoms';
 import { createOutcomeStore, windowMetrics, degradedSpan, confirmBurstDue, planEpisodeLifecycle, type OutcomeStore, type Efficacy, rttSeedBefore } from './outcomes';
 import { isPingCandidate, ANSWER_GRACE_MS, type AutoPingSnapshot } from './autoPing';
 import { createNodeDownHold } from './nodeDownHold';
@@ -2923,8 +2923,10 @@ class ZwaveDataImpl implements ZwaveData {
     // `weak-signal` no longer skips: on an unmeasured window it corroborates
     // on a recent failed delivery instead. The two return-path detectors still
     // need a rate and still skip.) Since v0.82.0 a node counts only when no
-    // timeout detector rates it: its 10-minute window too thin AND, over 24 h,
-    // too few sends for missed-replies, or the node asleep or Dead.
+    // timeout detector rates it: its 10-minute window too thin AND no 24 h
+    // missed-replies verdict (too few sends, asleep or Dead, listening flag
+    // unknown, or a clock stepped back). The verdict is read through the
+    // detector's own predicate, so a node it shows is never also counted.
     let timeoutWindowBlind = 0;
     let total = 0;
     for (const n of this.lastNodes) {
@@ -2936,7 +2938,7 @@ class ZwaveDataImpl implements ZwaveData {
       else if (rttYardstick(rn, this.rttConfirmable(n))?.basis === 'ceiling') rttCeiling += 1;
       if (this.baselines.rssiNormal(n.nodeId, now)?.ready) rssiReady += 1;
       if (windowTimeoutRate(this.evidence(n.nodeId), now) == null
-        && (!missedReplyEligible(n) || missedReplyWindow(this.coarseOf(n.nodeId), now, this.probeSettleSpanMs()) == null)) timeoutWindowBlind += 1;
+        && missedReplyJudged(n, this.coarseOf(n.nodeId), now, this.probeSettleSpanMs(), missedReplyRaised(this.symptomState, n.nodeId)) == null) timeoutWindowBlind += 1;
     }
     // An engine with no evidence store never runs: nothing to wait for.
     return { enabled: true, ready: timeoutReady, total, timeoutReady, timeoutWindowBlind, rttReady, rttCeiling, rssiReady, band, bands: N_BANDS, ran: this.carryTaken || this.evidenceStore == null };

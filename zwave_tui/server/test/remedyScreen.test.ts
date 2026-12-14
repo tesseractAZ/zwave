@@ -1134,6 +1134,28 @@ test('with no auto-ping runner a card says no verification probe is sent, never 
   }
 });
 
+test('a missed-replies card draws its blocked re-interview, and no owed probes under "not measured" (v0.82.0 review)', () => {
+  // The plan's re-interview row is the one that prevents harm: the Actions
+  // menu offers a re-interview with no warning. As a fourth candidate it was
+  // never drawn. The node may owe probes to ANOTHER episode (return-path on a
+  // busy window); "the score is pending" would sit right above "not measured
+  // by the ledger" on this card.
+  const mr = sym({ kind: 'missed-replies', nodeId: 6,
+    evidence: [{ label: 'missed replies (24h)', value: '48 of 72 acknowledged sends (67%)' }],
+    narrative: 'Node 6 acknowledged 72 of the controller\'s transmissions in the last 24 hours, but 48 times the reply did not come in time.' });
+  for (const cols of [80, 120, 200]) {
+    const j = plain(renderRemedy(ctxWith(cols, 40, [mr], { probeable: () => true, verifyOwedFor: () => 3, autoPingState: () => apSnap() })));
+    assert.match(j, /Power-cycle the device/, `${cols}: fixture guard`);
+    assert.match(j, /Then refresh its values \(Actions menu\) to see if replies come back\./, `${cols}: the value refresh is on screen, whole`);
+    assert.match(j, /Re-interview/, `${cols}: the third row is drawn`);
+    assert.match(j, /replies lost — an interview needs them/, `${cols}: with its whole blocked chip`);
+    assert.doesNotMatch(j, /still owed|score pending|owed — pending/, `${cols}: no owed line`);
+  }
+  // Control: a scored kind on the same node still says its probes are owed.
+  const rp = plain(renderRemedy(ctxWith(200, 40, [sym()], { probeable: () => true, verifyOwedFor: () => 3, autoPingState: () => apSnap() })));
+  assert.match(rp, /3 verification probes still owed — the score is pending, not absent/);
+});
+
 test('with no auto-ping runner only a card of a kind with a recovery metric says auto-ping is off (v0.79.9)', () => {
   // ghost-suspect, chatty-device and edge-cluster have metric 'none': no
   // traffic scores their recovery, so "any score must come from the node's

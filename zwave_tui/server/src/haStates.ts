@@ -333,8 +333,9 @@ export function buildStates(data: DataProvider, now: number = Date.now(), bo: Bu
         // deciding whether to trust a quiet screen needs it (v0.46.0).
         detectors_ready: eng.timeoutReady,
         // Not clear — unmeasured: no timeout detector rates the node (v0.67.0;
-        // v0.82.0: a 10-minute window too thin AND too few sends over 24 h
-        // for missed-replies, or the node asleep or Dead).
+        // v0.82.0: a 10-minute window too thin AND no 24 h missed-replies
+        // verdict — too few sends, asleep or Dead, listening flag unknown, or
+        // a clock stepped back).
         detectors_unmeasured: eng.timeoutWindowBlind,
         detectors_total: eng.total,
         rtt_ready: eng.rttReady,
