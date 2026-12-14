@@ -21,7 +21,7 @@ import type { SleeperWatch } from './missedReport';
 import { repeatsFrames, type Burst } from './repeatedFrames';
 import type { NodeSnapshot, ControllerSnapshot, NodeStatus } from '../types';
 import { NodeStatus as NS } from '../types';
-import { rawRttFrames, type EvidenceSample, type ControllerSample, type NodeCoverage, type RateRun, type RttSeed } from './evidenceStore';
+import { rawRttFrames, COARSE_BUCKET_MS, type CoarseBucket, type EvidenceSample, type ControllerSample, type NodeCoverage, type RateRun, type RttSeed } from './evidenceStore';
 import type { BaselineStore, ContNormal } from './baselines';
 import { medianNoiseFloor, DEFAULT_NOISE_FLOOR } from './health';
 
@@ -81,6 +81,16 @@ export type SymptomKind =
    * had two bursts in 24 h, or one large one (see repeatedFrames.ts).
    */
   | 'repeated-frames'
+  /**
+   * A listening node that acknowledges the controller's requests while the
+   * replies it owes keep going missing (v0.82.0), judged over the last 24 h of
+   * the coarse tier. The return-path detectors read a 10-minute window that
+   * needs 20 sends, which a quiet node never has, so a device that answered
+   * none of its reads for a day was never judged. Opens no ledger episode:
+   * an episode's verification reads would go to a node that does not answer
+   * them.
+   */
+  | 'missed-replies'
   | 'rate-fallback'
   | 'route-churn'
   | 's2-desync'
@@ -240,8 +250,9 @@ export interface DetectInput {
   duplicateBursts: (nodeId: number) => Burst[];
   // No `hasRealNoise` (removed v0.75.2): whether the floor is measured is read
   // from `controller.backgroundRSSI` by the same rule that computes it.
-  // No `coarse` (removed v0.79.5): no detector read the coarse tier; it feeds
-  // the screens only (evidenceStore.ts header).
+  /** The node's coarse tier, sorted ascending by t0 (v0.82.0: missed-replies
+   *  reads it; removed in v0.79.5 when no detector did). Read-only. */
+  coarse: (nodeId: number) => readonly CoarseBucket[];
 }
 
 // ── Tunables (documented; ship as constants — shareability rule) ─────────────
@@ -279,6 +290,19 @@ const MIN_WINDOW_TX = 20; // minimum successful sends for a rate to be meaningfu
 const TIMEOUT_RATE_ABS = 0.15; // chronic absolute threshold (health-check rubric)
 const TIMEOUT_RATE_MULT = 3; // relative: window rate ≫ this × baseline
 export const CHRONIC_DAYS_MS = 2 * 24 * 60_000 * 60; // 2 days sustained → chronic
+// missed-replies (v0.82.0): requests acknowledged, replies missing, over a day.
+// Read from the coarse tier (30-min buckets): a quiet node never fills the
+// 10-minute window the return-path detectors need (MIN_WINDOW_TX). Over 14
+// days of the reference mesh no healthy node's 24 h window reached 25 %; the
+// worst was 3 timeouts in 36 sends (8 %).
+export const MISSED_REPLY_WINDOW_MS = 24 * 60 * 60_000;
+const MISSED_REPLY_MIN_TIMEOUTS = 4; // at least this many missed replies…
+const MISSED_REPLY_MIN_RATE = 0.25; // …at least this share of acknowledged sends…
+const MISSED_REPLY_MIN_BUCKETS = 3; // …in at least this many half-hours…
+const MISSED_REPLY_IN_A_ROW = 2; // …the newest this many judged half-hours all missed
+const MISSED_REPLY_CLEAR_IN_A_ROW = 2; // a raised one clears after this many answered in a row
+const MISSED_REPLY_RECENT_MS = 3 * 60 * 60_000; // to RAISE, the newest miss no older than this…
+const MISSED_REPLY_RECENT_MARGIN_MS = 60 * 60_000; // …or than the sweep cadence plus this
 const RTT_Z = 4; // z-score over route-stratified baseline
 /**
  * The fixed RTT ceiling (v0.79.0): a raw round trip over it is slow on any
@@ -602,6 +626,88 @@ export function windowTimeoutRate(samples: EvidenceSample[], now: number, window
   }
   if (tx < MIN_WINDOW_TX) return null;
   return { rate: to / tx, tx };
+}
+
+/** A node's last 24 h of coarse buckets, judged for missed replies (v0.82.0).
+ *  A bucket is MISSED when it booked a reply timeout (at once, the open bucket
+ *  included); ANSWERED when it booked none, at least one acknowledged send and
+ *  at least one received command, and it is closed with its settle span past;
+ *  otherwise it gives no verdict and is skipped. Null when the window cannot
+ *  hold a raise: fewer acknowledged sends than the timeouts a raise needs,
+ *  fewer half-hours with a send than it needs, or a bucket dated after now
+ *  (the clock stepped back). */
+export interface MissedReplyWindow {
+  tx: number;
+  timeouts: number;
+  rx: number;
+  missedBuckets: number;
+  sendBuckets: number;
+  /** The newest judged half-hours that all missed, counted from the newest. */
+  missedInARow: number;
+  /** The newest judged half-hours that were all answered, counted from the newest. */
+  answeredInARow: number;
+  /** Start of the newest bucket with a miss. */
+  newestMissAt: number | null;
+}
+export function missedReplyWindow(buckets: readonly CoarseBucket[], now: number, settleMs = PROBE_ANSWER_SPAN_MS): MissedReplyWindow | null {
+  let tx = 0;
+  let timeouts = 0;
+  let rx = 0;
+  let missedBuckets = 0;
+  let sendBuckets = 0;
+  let missedInARow = 0;
+  let answeredInARow = 0;
+  let streak: 'missed' | 'answered' | 'done' | null = null;
+  let newestMissAt: number | null = null;
+  for (let i = buckets.length - 1; i >= 0; i--) {
+    const b = buckets[i];
+    if (b.t0 > now) return null; // the clock stepped back
+    if (now - b.t0 >= MISSED_REPLY_WINDOW_MS) break;
+    tx += b.dTx;
+    timeouts += b.dTimeout;
+    rx += b.dRx;
+    if (b.dTx >= 1) sendBuckets += 1;
+    const missed = b.dTimeout >= 1;
+    const answered = !missed && b.dTx >= 1 && b.dRx >= 1 && b.t0 + COARSE_BUCKET_MS + settleMs <= now;
+    if (missed) {
+      missedBuckets += 1;
+      if (newestMissAt == null) newestMissAt = b.t0;
+    }
+    if (!missed && !answered) continue;
+    if (streak == null) streak = missed ? 'missed' : 'answered';
+    if (streak === 'missed' && missed) missedInARow += 1;
+    else if (streak === 'answered' && answered) answeredInARow += 1;
+    else streak = 'done';
+  }
+  if (tx < MISSED_REPLY_MIN_TIMEOUTS || sendBuckets < MISSED_REPLY_MIN_BUCKETS) return null;
+  return { tx, timeouts, rx, missedBuckets, sendBuckets, missedInARow, answeredInARow, newestMissAt };
+}
+
+/** Whether a node is judged for missed replies at all (v0.82.0): always
+ *  listening, and not Dead (node-down owns that). No `ready` gate: a failed
+ *  interview on the faulty node must not blind the detector. */
+export function missedReplyEligible(node: NodeSnapshot): boolean {
+  return node.isListening === true && node.status !== NS.Dead;
+}
+
+/** A fresh missed-replies breach (v0.82.0): enough misses, at a high enough
+ *  share, spread over separate half-hours, the newest judged ones missed, and
+ *  the newest miss recent — within the larger of 3 h and the sweep cadence
+ *  plus an hour, so a slower sweep only delays the first raise. */
+function missedReplyRaises(w: MissedReplyWindow, now: number, sweepMs: number | undefined): boolean {
+  return w.timeouts >= MISSED_REPLY_MIN_TIMEOUTS
+    && w.timeouts >= MISSED_REPLY_MIN_RATE * w.tx
+    && w.missedBuckets >= MISSED_REPLY_MIN_BUCKETS
+    && w.missedInARow >= MISSED_REPLY_IN_A_ROW
+    && w.newestMissAt != null
+    && now - w.newestMissAt < Math.max(MISSED_REPLY_RECENT_MS, (sweepMs ?? 0) + MISSED_REPLY_RECENT_MARGIN_MS);
+}
+
+/** A raised missed-replies symptom holds (v0.82.0) while the share stays at
+ *  the absolute timeout line and the newest judged half-hours are not two
+ *  answered in a row. No recency rule: the next sweep may be two hours off. */
+function missedReplyHolds(w: MissedReplyWindow): boolean {
+  return w.timeouts >= TIMEOUT_RATE_ABS * w.tx && w.answeredInARow < MISSED_REPLY_CLEAR_IN_A_ROW;
 }
 
 /** Count Alive↔Dead flap transitions in the window (event-driven dFlaps). */
@@ -1015,6 +1121,53 @@ export function detectSymptoms(input: DetectInput, state: SymptomState): Symptom
         const rk = key(id, 'return-path-degraded');
         const r = state.get(rk);
         if (r && now - r.lastSeen > DWELL_MS) state.delete(rk);
+      }
+    }
+
+    // missed-replies (v0.82.0): requests acknowledged, replies missing, over a
+    // day. The 10-minute window above needs 20 sends; a quiet node never has
+    // them, so this reads the coarse tier. No markDegrading: a 24 h verdict
+    // says nothing about the mesh in the last ten minutes.
+    {
+      const mk = key(id, 'missed-replies');
+      const me = state.get(mk);
+      const mw = missedReplyEligible(node)
+        ? missedReplyWindow(input.coarse(id), now, input.probeAnswerSpanMs ?? PROBE_ANSWER_SPAN_MS)
+        : null;
+      if (mw == null) {
+        // Cannot judge (asleep, Dead, too quiet, clock behind). An arming entry
+        // goes after the dwell; a raised one is HELD (not shown, still live)
+        // for a day after it was last judged, then goes.
+        if (me) {
+          const raised = me.lastSeen - me.since >= DWELL_MS;
+          if (now - me.lastSeen > (raised ? MISSED_REPLY_WINDOW_MS : DWELL_MS)) state.delete(mk);
+          else if (raised) me.held = true;
+        }
+      } else {
+        const raised = me != null && me.lastSeen - me.since >= DWELL_MS;
+        const b = raised ? missedReplyHolds(mw) : missedReplyRaises(mw, now, input.sweepMs);
+        if (me && b) delete me.held;
+        const since = dwell(state, mk, b, now);
+        if (since != null) {
+          breaching = true;
+          const pct = Math.min(100, Math.round((mw.timeouts / mw.tx) * 100));
+          const times = mw.timeouts === 1 ? 'once' : `${mw.timeouts} times`;
+          const halves = mw.missedBuckets === 1 ? 'in one half-hour' : `in ${mw.missedBuckets} separate half-hours`;
+          out.push({
+            kind: 'missed-replies', nodeId: id, severity: 'warn', sinceMs: since, basis: 'measured',
+            evidence: [
+              { label: 'missed replies (24h)', value: `${mw.timeouts} of ${mw.tx} acknowledged sends (${pct}%)` },
+              { label: 'half-hours with a miss', value: mw.answeredInARow > 0 ? `${mw.missedBuckets}; the newest was answered` : `${mw.missedBuckets}; newest ${mw.missedInARow} in a row` },
+              { label: 'commands received (24h)', value: `${mw.rx}` },
+            ],
+            narrative: `${node.name} acknowledged ${mw.tx} of the controller's transmissions in the last 24 hours, but ${times} the reply the driver waited for did not come in time (${pct}%), ${halves}. `
+              + 'Each of those requests was acknowledged, so it reached the device; what goes missing is the answer. '
+              + 'The counters cannot tell whether a reply was never sent, was lost on the way back, or came too late. '
+              + (mw.rx > 0
+                ? `${mw.rx} command${mw.rx === 1 ? '' : 's'} from it reached the controller in that time, so some of its frames do get through.`
+                : 'No command from it reached the controller in that time, only its acknowledgements.'),
+          });
+        }
       }
     }
 
@@ -1547,18 +1700,21 @@ export function seedNodeDown(state: SymptomState, carried: readonly NodeDownCarr
 const NODE_DOWN_SUFFIX = ':node-down';
 
 const CHRONIC_RP_SUFFIX = ':chronic-return-path';
+const MISSED_REPLIES_SUFFIX = ':missed-replies';
 
 /**
  * Nodes with a dwell entry: the arming half of zwaveData's quarantine, whose
  * baselines are not folded. Every entry counts, armed, matured or held, but a
- * chronic-return-path entry no tick has judged breaching for longer than the
- * dwell: detectSymptoms keeps it across windows too thin to judge, so its
- * days-long verdict survives them, and it says nothing about the node now.
+ * chronic-return-path or missed-replies entry no tick has judged breaching
+ * for longer than the dwell: detectSymptoms keeps it across windows too thin
+ * to judge (missed-replies for up to a day, v0.82.0), so its verdict survives
+ * them, and it says nothing about the node now.
  */
 export function armingNodes(state: SymptomState, now: number): Set<number> {
   const s = new Set<number>();
   for (const [k, e] of state) {
     if (k.endsWith(CHRONIC_RP_SUFFIX) && now - e.lastSeen > DWELL_MS) continue;
+    if (k.endsWith(MISSED_REPLIES_SUFFIX) && now - e.lastSeen > DWELL_MS) continue;
     const idPart = k.slice(0, k.indexOf(':'));
     const id = Number(idPart);
     if (Number.isInteger(id) && id > 0) s.add(id);

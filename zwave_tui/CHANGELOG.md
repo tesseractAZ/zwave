@@ -1,5 +1,43 @@
 # Changelog
 
+## 0.82.0
+
+A device that hears every request but whose replies keep going missing is now
+flagged, even when it is too quiet for the ten-minute window the return-path
+detectors read. The new `missed-replies` symptom judges the last 24 hours
+instead.
+
+### Added — `missed-replies`
+
+- A listening, non-Dead node whose requests are acknowledged while the replies
+  it owes keep timing out. It reads the 30-minute coarse tier, so it judges
+  nodes with under 20 sends in 10 minutes, which the return-path detectors
+  skip.
+- It raises on at least 4 reply timeouts and at least 25 % of acknowledged
+  sends, in at least 3 half-hours, with the newest 2 judged half-hours missed
+  and the newest miss within 3 hours (or the sweep cadence plus 1 hour). It
+  holds while the share stays at or above 15 %, and clears after 2 answered
+  half-hours in a row.
+- Severity warn. It opens no ledger episode, so no verification reads go to a
+  node that does not answer them, takes no part in a mesh event, and raises no
+  summons.
+- REMEDY starts with a power-cycle, then a non-mutating refresh to re-measure,
+  then the path. A re-interview is blocked while replies go missing; there is
+  no ping and no rebuild.
+
+### Changed — what "unmeasured" counts
+
+- `detectors_unmeasured` and REMEDY's `unmeasured N` count a node only when no
+  timeout detector rates it: under 20 sends in 10 minutes and too few sends
+  over 24 hours for `missed-replies`, or the node asleep or Dead. On a quiet
+  mesh it had counted almost every node.
+- REMEDY's unmeasured lines read "not rated — too quiet, asleep or Dead" where
+  they read "too quiet in 10 min to rate".
+
+### Tests
+
+- __TESTS__ tests. __MUTANTS__ mutation-harness entries (19 labelled equivalent).
+
 ## 0.81.0
 
 The Supervisor's Unix socket is now the only way the add-on reaches Home

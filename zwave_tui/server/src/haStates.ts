@@ -332,8 +332,9 @@ export function buildStates(data: DataProvider, now: number = Date.now(), bo: Bu
         // Coverage is a statement about the INSTRUMENT, and an operator
         // deciding whether to trust a quiet screen needs it (v0.46.0).
         detectors_ready: eng.timeoutReady,
-        // Not clear — unmeasured: the return-path detectors skip a node whose
-        // 10-minute window holds too few transmissions to rate (v0.67.0).
+        // Not clear — unmeasured: no timeout detector rates the node (v0.67.0;
+        // v0.82.0: a 10-minute window too thin AND too few sends over 24 h
+        // for missed-replies, or the node asleep or Dead).
         detectors_unmeasured: eng.timeoutWindowBlind,
         detectors_total: eng.total,
         rtt_ready: eng.rttReady,

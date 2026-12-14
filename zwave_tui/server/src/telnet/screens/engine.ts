@@ -61,7 +61,7 @@ const SCORED_KINDS: SymptomKind[] = [
  * `unscoreableReason` has a sentence for, bound in both directions by a test so
  * a future unscoreable kind cannot be silently omitted here.
  */
-const UNSCORED_KINDS: SymptomKind[] = ['node-down', 'missed-report', 'repeated-frames'];
+const UNSCORED_KINDS: SymptomKind[] = ['node-down', 'missed-report', 'repeated-frames', 'missed-replies'];
 
 /** Kinds a driver refusal can indict that SCORED_KINDS omits (today
  *  ghost-suspect); LEARNED shows only their refusal tally (v0.79.9). Derived
@@ -98,6 +98,7 @@ const UNSCORED_FORMS: Partial<Record<SymptomKind, string[]>> = {
   'node-down': UNSCORED_NOTE_FORMS,
   'missed-report': ['○ not scored by design — a sleeping device cannot be probed, so no episode opens. See its REMEDY card.', ...UNSCORED_NOTE_FORMS.slice(2)],
   'repeated-frames': ['○ not scored by design — a 24 h count of duplicate bursts, not a per-sample reading. See its REMEDY card.', ...UNSCORED_NOTE_FORMS.slice(2)],
+  'missed-replies': ['○ not scored by design — a 24 h count of missed replies, not a per-sample reading. See its REMEDY card.', ...UNSCORED_NOTE_FORMS.slice(2)],
 };
 
 /** Actions the ledger can carry an arm for. */

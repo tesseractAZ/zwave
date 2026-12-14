@@ -26,8 +26,8 @@ health endpoint.
   - Baselines are learned per time-of-day band, across several distinct days.
   - Windows that contain a symptom are quarantined, so a fault cannot teach its own baseline to accept it.
   - Counter resets and quiet windows never produce invented readings.
-- **Detects faults.** Fourteen per-node detectors cover:
-  - acute and chronic return-path loss;
+- **Detects faults.** Fifteen per-node detectors cover:
+  - acute and chronic return-path loss, and replies that keep going missing on a device too quiet for a ten-minute window;
   - dead-flapping, node down and quiet nodes;
   - rate fallback, RTT degradation and weak signal;
   - route churn, chatty devices and suspected ghosts;
@@ -55,7 +55,7 @@ health endpoint.
 | | |
 | --- | --- |
 | Server | about 32,000 lines of TypeScript; 9 screens; SSH, browser and Home Assistant entity interfaces |
-| Detection | 14 per-node detectors, 2 cross-node correlations, controller serial-link health |
+| Detection | 15 per-node detectors, 2 cross-node correlations, controller serial-link health |
 | Verification | 2,095 tests; a mutation-testing harness of 2,375 hand-written mutants (19 labelled equivalent), run in full on each release |
 | Integration | Home Assistant Core WebSocket (roster, statistics, gated actions) plus a read-only Z-Wave JS driver WebSocket (noise floor, capabilities, log stream) |
 

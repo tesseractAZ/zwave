@@ -829,6 +829,7 @@ test('EVERY symptom kind holds the width contract at the narrowest terminal (v0.
     'return-path-degraded', 'chronic-return-path', 'dead-flap', 'node-down', 'quiet-node',
     'rate-fallback', 'route-churn', 'rtt-degraded', 'weak-signal', 'chatty-device',
     'ghost-suspect', 'controller-degraded', 'edge-cluster', 'mesh-interference', 's2-desync',
+    'missed-report', 'repeated-frames', 'missed-replies',
   ];
   for (const kind of KINDS) {
     const nodeId = kind === 'controller-degraded' || kind === 'mesh-interference' ? null : 6;
@@ -1202,15 +1203,16 @@ test('with a runner the summary line says the engine can also write on its own, 
 test('the all-clear claims what its branch checked: no symptom firing, thin timeout windows counted, and no "nothing is acted on" under a runner (v0.79.9)', () => {
   // The branch tests `symptoms.length === 0`. "None is currently anomalous" was
   // a judgment no detector made on a node whose 10-minute window held fewer
-  // than MIN_WINDOW_TX sends: both return-path detectors skip it.
+  // than MIN_WINDOW_TX sends (v0.82.0: and that missed-replies cannot rate
+  // over 24 h either, or that is asleep or Dead).
   const blind = plain(renderRemedy(engCtx(80, 30, { ...ENG, timeoutWindowBlind: 2 })));
   assert.match(blind, /✓ All clear — 3 nodes learned, no symptoms detected\./, 'fixture guard: the green branch');
   assert.doesNotMatch(blind, /anomalous/);
   assert.match(blind, /for the 12:00–16:00 band, and no symptom is firing\./);
-  assert.match(blind, /\(2 of 3: too little traffic in 10 min to rate timeouts\.\)/, 'a count, no verdict word');
+  assert.match(blind, /\(2 of 3: not rated on timeouts — too quiet, asleep or Dead\.\)/, 'a count, no verdict word');
   assert.doesNotMatch(blind, /not clear/);
   // Control: no thin window, no note.
-  assert.doesNotMatch(plain(renderRemedy(engCtx(80, 30, ENG))), /too little traffic|too quiet/);
+  assert.doesNotMatch(plain(renderRemedy(engCtx(80, 30, ENG))), /not rated|too quiet/);
   // Under a runner "nothing is acted on" is false; without one it stays.
   const clear = (cols: number, over: Partial<DataProvider>): string[] =>
     renderRemedy({ view: mkView(cols, 30), data: { ...data([]), engineStatus: () => ENG, ...over }, visibleNodes: nodes, filtering: false, actionsEnabled: true });
@@ -1225,7 +1227,7 @@ test('the all-clear claims what its branch checked: no symptom firing, thin time
     fits(lines, cols, `${cols}`);
     const txt = plain(lines);
     assert.doesNotMatch(txt, /…/, `${cols}: nothing clipped mid-claim`);
-    assert.match(txt, /\(38(?: of |\/)38:? too (?:little traffic in 10 min|quiet in 10 min|quiet) to rate timeouts\.\)/, `${cols}`);
+    assert.match(txt, /\(38(?: of |\/)38:? (?:not rated on timeouts(?: — too quiet, asleep or Dead)?|too quiet, asleep or Dead to rate timeouts)\.\)/, `${cols}`);
     assert.match(txt, /(?:the )?engine can (?:also )?write on its own/i, `${cols}`);
   }
 });
@@ -1332,11 +1334,12 @@ const PARTIAL = { enabled: true as const, ready: 33, total: 39, timeoutReady: 33
 test('partial coverage counts the nodes too quiet to rate timeouts, beside the timeout count (v0.80.0)', () => {
   // `timeouts 33/39` read as 33 nodes judged while the two return-path
   // detectors skip every node whose 10-minute window holds under 20 sends —
-  // and the output was byte-identical for timeoutWindowBlind 0 and 39.
+  // and the output was byte-identical for timeoutWindowBlind 0 and 39. Since
+  // v0.82.0 the count is the nodes NO timeout detector rates.
   const quiet = plain(renderRemedy(engCtx(80, 24, { ...PARTIAL, timeoutWindowBlind: 38 })));
   assert.match(quiet, /timeouts 33\/39\s+unmeasured 38\s+rtt 23\/39/, `the token follows the series it qualifies: ${quiet}`);
-  assert.match(quiet, /timeout: 38 too quiet in 10 min to rate — return-path detectors skip them\./, quiet);
-  assert.match(plain(renderRemedy(engCtx(120, 24, { ...PARTIAL, timeoutWindowBlind: 38 }))), /— the return-path detectors skip them\./);
+  assert.match(quiet, /timeout: 38 too quiet, asleep or Dead — timeout detectors skip them\./, quiet);
+  assert.match(plain(renderRemedy(engCtx(120, 24, { ...PARTIAL, timeoutWindowBlind: 38 }))), /timeout: 38 not rated — too quiet, asleep or Dead; no timeout detector judges them\./);
   const none = plain(renderRemedy(engCtx(80, 24, PARTIAL)));
   assert.doesNotMatch(none, /unmeasured|too quiet/, 'no thin window ⇒ neither the token nor the line');
   assert.notEqual(quiet, none, 'the screen changes with timeoutWindowBlind');
@@ -1444,12 +1447,12 @@ test('the learning state says what its `unmeasured N` means, on a line of its ow
   const quiet = plain(renderRemedy(engCtx(80, 24, { ...LEARN, timeoutWindowBlind: 38 })));
   assert.match(quiet, /◷ Learning/, 'fixture guard: the learning branch');
   assert.match(quiet, /timeouts 0\/39\s+unmeasured 38/, quiet);
-  assert.match(quiet, /\n {4}timeout: 38 too quiet in 10 min to rate — return-path detectors skip them\.\n/, quiet);
-  assert.match(plain(renderRemedy(engCtx(120, 24, { ...LEARN, timeoutWindowBlind: 38 }))), /— the return-path detectors skip them\./);
+  assert.match(quiet, /\n {4}timeout: 38 too quiet, asleep or Dead — timeout detectors skip them\.\n/, quiet);
+  assert.match(plain(renderRemedy(engCtx(120, 24, { ...LEARN, timeoutWindowBlind: 38 }))), /; no timeout detector judges them\./);
   // It follows the paragraph, and comes before the ceiling note.
   const both = plain(renderRemedy(engCtx(80, 24, { ...LEARN, timeoutWindowBlind: 38, rttCeiling: 9 }))).split('\n');
   const para = both.findIndex((l) => /Nothing here is a health claim yet/.test(l));
-  const line = both.findIndex((l) => /too quiet in 10 min to rate/.test(l));
+  const line = both.findIndex((l) => /too quiet, asleep or Dead/.test(l));
   const ceil = both.findIndex((l) => /^ {4}rtt: 9 with no learned normal/.test(l));
   assert.ok(para >= 0 && line === para + 1 && ceil === line + 1, `order: ${para}, ${line}, ${ceil}`);
   // Control: no thin window, neither the token nor the line.

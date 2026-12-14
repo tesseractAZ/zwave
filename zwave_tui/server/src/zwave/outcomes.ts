@@ -608,6 +608,8 @@ export function metricOf(kind: SymptomKind): RecoveryMetric {
       return 'rate'; // negotiated rate back to 100k
     case 'route-churn':
       return 'route'; // LWR re-routes subsiding
+    case 'missed-replies':
+      return 'none'; // v0.82.0: no episode opens (zwaveData updateEpisodes)
     default:
       // TWO different reasons live here, and conflating them is exactly how
       // route-churn stayed mis-justified for two minor versions:

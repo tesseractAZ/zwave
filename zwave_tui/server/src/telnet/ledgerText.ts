@@ -86,6 +86,9 @@ export function unscoreableReason(kind: string): string | null {
     case 'repeated-frames':
       return 'not measured by the ledger: it is a 24-hour count of duplicate bursts, which no per-sample '
         + 'reading can score, and an episode would send verification reads to the failing link (v0.74.1).';
+    case 'missed-replies':
+      return 'not measured by the ledger: it is a 24-hour count of missed replies, which no per-sample '
+        + 'reading can score, and an episode would send verification reads to a node that does not answer them (v0.82.0).';
     default:
       return null;
   }

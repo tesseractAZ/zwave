@@ -1335,6 +1335,7 @@ test('the unscoreable SENTENCE and the recovery METRIC cannot drift apart (v0.44
     'return-path-degraded', 'chronic-return-path', 'dead-flap', 'node-down', 'quiet-node',
     'rate-fallback', 'route-churn', 'rtt-degraded', 'weak-signal', 'chatty-device',
     'ghost-suspect', 'controller-degraded', 'edge-cluster', 'mesh-interference', 's2-desync',
+    'missed-report', 'repeated-frames', 'missed-replies',
   ];
   for (const k of kinds) {
     if (unscoreableReason(k) != null) {

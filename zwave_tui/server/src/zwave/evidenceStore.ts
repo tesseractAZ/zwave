@@ -12,7 +12,8 @@
  *   - COARSE tier: 30-min buckets × 14 days / node — multi-day history for
  *     the screens: INTERFERENCE's diurnal heatmap, measured route stability
  *     (TOPOLOGY's panel, DETAIL's RTT-normal note) and DETAIL's EVIDENCE
- *     section. No detector reads it, and baselines are not built from it.
+ *     section. One detector reads it (missed-replies, v0.82.0); baselines are
+ *     not built from it.
  *     Staleness is PER-TIER: the 1 h maxAge kills only the fine ring; coarse
  *     buckets are pruned individually to the horizon. Under boot-grace (host
  *     just booted, no-RTC clock may be pre-NTP) the coarse tier + coverage

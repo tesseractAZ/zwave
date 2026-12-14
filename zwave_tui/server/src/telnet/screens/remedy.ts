@@ -840,9 +840,10 @@ export function renderRemedy(ctx: ScreenCtx): string[] {
         '    ' + clipWords((forms.find((f) => visLen(f) <= W) ?? forms[forms.length - 1]).slice(4), W - 4);
       const counts = (): string[] => [
         c.grey(`      timeouts ${eng.timeoutReady}/${eng.total}`),
-        // v0.80.0: nodes whose 10-minute window is too thin to RATE timeouts —
-        // the return-path detectors skip them, so `timeouts 33/39` alone read
-        // as 33 nodes judged. Its own field beside the series it qualifies.
+        // v0.80.0: nodes no timeout detector can RATE (v0.82.0: under 20 sends
+        // in 10 min, and too quiet over 24 h for missed-replies, or asleep or
+        // Dead) — `timeouts 33/39` alone read as 33 nodes judged. Its own field
+        // beside the series it qualifies.
         ...(eng.timeoutWindowBlind > 0 ? [c.grey(`unmeasured ${eng.timeoutWindowBlind}`)] : []),
         c.grey(`rtt ${eng.rttReady}/${eng.total}`),
         // v0.79.0: rtt nodes with no learned band whom the fixed ceiling still
@@ -881,13 +882,15 @@ export function renderRemedy(ctx: ScreenCtx): string[] {
       // The thin windows, in the partial and learning states too (v0.80.0).
       // The all-clear has counted them since v0.79.9; the partial state is the
       // one a routed mesh sits in, and its counts said nothing about them.
+      // v0.82.0: no timeout detector rates them — missed-replies judges a
+      // quiet listening node over 24 h, so only the truly unrated are counted.
       const unmeasuredNote = (): string[] => (eng.timeoutWindowBlind > 0
         ? [c.grey(fitForm([
-          `    timeout: ${eng.timeoutWindowBlind} too quiet in 10 min to rate — the return-path detectors skip them.`,
-          `    timeout: ${eng.timeoutWindowBlind} too quiet in 10 min to rate — return-path detectors skip them.`,
-          `    timeout: ${eng.timeoutWindowBlind} too quiet to rate; return-path skips them.`,
-          `    timeout: ${eng.timeoutWindowBlind} too quiet in 10 min to rate.`,
-          `    timeout: ${eng.timeoutWindowBlind} too quiet to rate.`,
+          `    timeout: ${eng.timeoutWindowBlind} not rated — too quiet, asleep or Dead; no timeout detector judges them.`,
+          `    timeout: ${eng.timeoutWindowBlind} not rated — too quiet, asleep or Dead; timeout detectors skip them.`,
+          `    timeout: ${eng.timeoutWindowBlind} too quiet, asleep or Dead — timeout detectors skip them.`,
+          `    timeout: ${eng.timeoutWindowBlind} too quiet, asleep or Dead to rate.`,
+          `    timeout: ${eng.timeoutWindowBlind} not rated.`,
         ]))]
         : []);
       const episodeLine = (): string[] => {
@@ -1007,9 +1010,9 @@ export function renderRemedy(ctx: ScreenCtx): string[] {
         if (eng.timeoutWindowBlind > 0) {
           const b = eng.timeoutWindowBlind;
           const forms = [
-            `    (${b} of ${eng.total}: too little traffic in 10 min to rate timeouts.)`,
-            `    (${b} of ${eng.total}: too quiet in 10 min to rate timeouts.)`,
-            `    (${b}/${eng.total} too quiet to rate timeouts.)`,
+            `    (${b} of ${eng.total}: not rated on timeouts — too quiet, asleep or Dead.)`,
+            `    (${b} of ${eng.total}: too quiet, asleep or Dead to rate timeouts.)`,
+            `    (${b}/${eng.total} not rated on timeouts.)`,
           ];
           body.push(c.grey(clipWords(forms.find((f) => visLen(f) <= W) ?? forms[forms.length - 1], W)));
         }

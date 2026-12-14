@@ -6,7 +6,7 @@ import { planEpisodeLifecycle } from '../src/zwave/outcomes';
 import { diffSymptomLog } from '../src/zwave/zwaveData';
 import type { RateNormal, ContNormal, BaselineStore } from '../src/zwave/baselines';
 import { NodeStatus, type NodeSnapshot, type ControllerSnapshot } from '../src/types';
-import type { EvidenceSample, ControllerSample, NodeCoverage } from '../src/zwave/evidenceStore';
+import type { EvidenceSample, ControllerSample, NodeCoverage, CoarseBucket } from '../src/zwave/evidenceStore';
 import { foldRateRun, type RateRun, type RttSeed } from '../src/zwave/evidenceStore';
 
 const T = 1_000_000_000_000;
@@ -81,6 +81,8 @@ interface Fixture {
   driverStarts?: { from: number; to: number }[];
   /** v0.80.3: when our last sweep or verification probe left for each node. */
   probeAt?: Map<number, number>;
+  /** v0.82.0: each node's coarse tier, sorted ascending by t0. */
+  coarse?: Record<number, CoarseBucket[]>;
 }
 function input(f: Fixture): DetectInput {
   return {
@@ -104,6 +106,7 @@ function input(f: Fixture): DetectInput {
     recordingSince: () => T - 30 * 86_400_000,
     sleeperWatch: (n) => f.sleeperWatch?.(n) ?? null,
     duplicateBursts: (id) => f.duplicateBursts?.(id) ?? [],
+    coarse: (id) => f.coarse?.[id] ?? [],
   };
 }
 
@@ -2140,4 +2143,19 @@ test('rtt-degraded: nothing is extended with the sweep off — no hold to extend
     if (now > at + WINDOW_MS && out.some((x) => x.kind === 'rtt-degraded')) held = true;
   }
   assert.equal(held, false);
+});
+
+test('missed-replies and return-path-degraded can both show for one node; neither suppresses the other (v0.82.0)', () => {
+  const H = 1_800_000;
+  const b0 = Math.floor(T / H) * H;
+  const coarse: CoarseBucket[] = [];
+  for (let k = 8; k >= 1; k--) {
+    coarse.push({ t0: b0 - k * H, n: 180, freshN: 180, invalidW: 0, dTx: 4, dTimeout: 2, dDropTx: 0, dRx: 1, flaps: 0, routeChanges: 0,
+      s2: 0, s2N: 0, rssiN: 0, rssiSum: 0, rssiMin: null, rssiMax: null, rttN: 0, rttSum: 0, rateMin: null });
+  }
+  const nodes = [node(1), node(6)];
+  const inp = (now: number) => input({ nodes, recent: new Map([[6, window(now, 12, { dTx: 100, dTimeout: 30 })]]), now, coarse: { 6: coarse } });
+  const out = settle(inp, new Map(), T, 6);
+  assert.ok(out.some((s) => s.kind === 'return-path-degraded' && s.nodeId === 6), 'the 10-minute detector');
+  assert.ok(out.some((s) => s.kind === 'missed-replies' && s.nodeId === 6), 'and the 24 h one');
 });

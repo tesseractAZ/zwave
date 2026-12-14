@@ -25,7 +25,7 @@ const ALL_KINDS = [
   'return-path-degraded', 'chronic-return-path', 'dead-flap', 'node-down', 'quiet-node',
   'rate-fallback', 'route-churn', 'rtt-degraded', 'weak-signal', 'chatty-device',
   'ghost-suspect', 'controller-degraded', 'edge-cluster', 'mesh-interference',
-  's2-desync', 'missed-report', 'repeated-frames',
+  's2-desync', 'missed-report', 'repeated-frames', 'missed-replies',
 ] as const satisfies readonly SymptomKind[];
 // Compile-time exhaustiveness: if this errors, a SymptomKind is missing above.
 type _MissingKind = Exclude<SymptomKind, (typeof ALL_KINDS)[number]>;
@@ -73,7 +73,7 @@ test('Long-Range nodes never receive a route/repeater/heal candidate (rebuild TH
     for (const c of p.candidates) {
       assert.notEqual(c.action, 'healNode', `${kind}: no heal on LR`);
       assert.ok(!/repeater/i.test(c.title), `${kind}: no repeater title on LR ("${c.title}")`);
-      if (kind === 'repeated-frames') assert.ok(!/repeater/i.test(c.rationale), `${kind}: no repeater advice on LR ("${c.rationale}")`);
+      if (kind === 'repeated-frames' || kind === 'missed-replies') assert.ok(!/repeater/i.test(c.rationale), `${kind}: no repeater advice on LR ("${c.rationale}")`);
     }
   }
 });
@@ -276,4 +276,32 @@ test('the quiet-node ping card says the node is not marked Dead, never that no t
   assert.ok(ping, 'fixture guard: the quiet-node plan offers a consented ping');
   assert.doesNotMatch(ping!.rationale, /no traffic was attempted/);
   assert.match(ping!.rationale, /^The node hasn’t communicated in a while, yet it is not marked Dead — silence is not proof of failure\./);
+});
+
+test('missed-replies: power-cycle first (physical), refresh second, re-interview blocked, no ping, no rebuild (v0.82.0)', () => {
+  for (const ctx of [ON, OFF]) {
+    const p = planFor(sym('missed-replies', { nodeId: 7 }), node(7), ctx);
+    assert.equal(p.headline, 'Requests reach it, its replies go missing — start with the device');
+    assert.deepEqual(p.candidates.map((c) => c.action), [null, 'refreshValues', null, 'reInterview']);
+    const [cycle, refresh, path, interview] = p.candidates;
+    assert.match(cycle.title, /^Power-cycle the device/);
+    assert.equal(cycle.cost, 'physical');
+    assert.equal(cycle.blocked, null);
+    assert.equal(refresh.cost, 'safe');
+    assert.equal(refresh.blocked == null, ctx === ON, 'refresh runs only with write actions on');
+    assert.match(path.title, /what sits between it and the controller/);
+    assert.equal(interview.blocked, 'replies lost — an interview needs them');
+    assert.ok(!p.candidates.some((c) => c.action === 'ping' || c.action === 'healNode'), 'no ping, no rebuild');
+  }
+});
+
+test('missed-replies on a Long-Range node names no repeater in any title or rationale', () => {
+  const p = planFor(sym('missed-replies', { nodeId: 300 }), node(300, { isLongRange: true }), ON);
+  assert.match(p.candidates[2].title, /Long-Range is a direct link/);
+  for (const c of p.candidates) assert.ok(!/repeater/i.test(`${c.title} ${c.rationale}`), c.title);
+});
+
+test('missed-replies on a Dead node blocks the refresh with the Dead reason', () => {
+  const p = planFor(sym('missed-replies', { nodeId: 7 }), node(7, { status: NodeStatus.Dead }), ON);
+  assert.match(String(p.candidates.find((c) => c.action === 'refreshValues')?.blocked), /node is Dead — zwave-js skips a value refresh/);
 });

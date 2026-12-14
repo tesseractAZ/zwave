@@ -103,6 +103,15 @@ function gateExecutable(node: NodeSnapshot | undefined, ctx: PlanContext, opts: 
   return null;
 }
 
+/** Gate a value refresh (v0.70.0): blocked on a Dead node, where
+ *  zwave_js/refresh_node_values runs the driver's refresh task, which returns
+ *  before querying anything, and HA reports success anyway — an action that
+ *  says it ran and sent nothing. One rule for every card that offers it
+ *  (v0.82.0: return-path and missed-replies). */
+function refreshBlocked(node: NodeSnapshot | undefined, ctx: PlanContext): string | null {
+  return node?.status === NodeStatus.Dead ? 'node is Dead — zwave-js skips a value refresh on a Dead node, so this would send nothing' : gateExecutable(node, ctx);
+}
+
 /** The repeater-placement physical candidate — the recurring first-line fix. */
 function repeaterCandidate(): PlanCandidate {
   return { action: null, title: 'Add/relocate a repeater on an interior path', rationale: REPEATER_RATIONALE, basis: 'lore', cost: 'physical', blocked: null };
@@ -152,11 +161,8 @@ export function planFor(symptom: Symptom, node: NodeSnapshot | undefined, ctx: P
       } else {
         candidates.push(repeaterCandidate());
         // A benign re-poll can confirm the current values without touching routes.
-        // Blocked on a Dead node (v0.70.0): zwave_js/refresh_node_values runs the
-        // driver's refresh task, which returns before querying anything when the
-        // node is Dead, and HA reports success anyway — an action that says it
-        // ran and sent nothing.
-        candidates.push({ action: 'refreshValues', title: 'Refresh values (re-poll, non-mutating)', rationale: 'Re-reads the node’s current values without changing any route. Confirms the live state; it does not fix a marginal link.', basis: 'source', cost: 'safe', blocked: node?.status === NodeStatus.Dead ? 'node is Dead — zwave-js skips a value refresh on a Dead node, so this would send nothing' : gateExecutable(node, ctx) });
+        // Blocked on a Dead node (v0.70.0, refreshBlocked).
+        candidates.push({ action: 'refreshValues', title: 'Refresh values (re-poll, non-mutating)', rationale: 'Re-reads the node’s current values without changing any route. Confirms the live state; it does not fix a marginal link.', basis: 'source', cost: 'safe', blocked: refreshBlocked(node, ctx) });
         // Rebuild is the anti-pattern here — offered only to say NOT to.
         candidates.push({ action: 'healNode', title: 'Rebuild routes — NOT recommended here', rationale: 'Rebuilding routes does not fix a physically marginal link and can regress a working route; it also deletes any manually-set priority routes. Only use it after devices were physically moved/added/removed.', basis: 'source', cost: 'disruptive', blocked: 'no topology change — won’t help' });
       }
@@ -237,6 +243,22 @@ export function planFor(symptom: Symptom, node: NodeSnapshot | undefined, ctx: P
         // not fix a physically bad link, and it deletes priority routes.
         candidates.push({ action: 'healNode', title: 'Rebuild routes — only after the path changed', rationale: 'A rebuild re-discovers neighbours and assigns new return routes, which is the path the acknowledgement travels, so it can help AFTER a repeater was added or a device moved. On an unchanged path the repeats come back, and it deletes any manual priority routes.', basis: 'source', cost: 'disruptive', blocked: 'no topology change — fix the path first' });
       }
+      break;
+    }
+
+    case 'missed-replies': {
+      // v0.82.0: requests acknowledged, replies missing. The counters cannot
+      // say why, so the cheapest test that touches nothing comes first and the
+      // path after it. No ping (an answered ping proves nothing about replies)
+      // and no rebuild (nothing points at the route).
+      headline = 'Requests reach it, its replies go missing — start with the device';
+      const mrLR = isLR(node, symptom.nodeId);
+      candidates.push({ action: null, title: 'Power-cycle the device, then see whether replies come back', short: 'Power-cycle the device', rationale: 'Every one of these requests was acknowledged, so the device hears the controller; what goes missing is the reply it should send back. A device whose radio or firmware has wedged does this, and taking its power away for 30 seconds (on an in-wall switch, its air-gap tab or the breaker) is the cheapest test. If replies come back, this clears on its own.', basis: 'lore', cost: 'physical', blocked: null });
+      candidates.push({ action: 'refreshValues', title: 'Refresh values to re-measure (non-mutating)', rationale: 'Re-reads the node’s values without changing any route. Each read is a request that needs a reply, so the result shows whether replies arrive again, after a power-cycle for instance. It fixes nothing by itself.', basis: 'source', cost: 'safe', blocked: refreshBlocked(node, ctx) });
+      candidates.push(mrLR
+        ? { action: null, title: 'Close the distance or clear the obstruction (Long-Range is a direct link)', short: 'Close the distance or clear the obstruction', rationale: 'If a power-cycle does not bring the replies back, the link may be dropping them. A Long-Range node talks to the controller directly, so only distance, obstruction or the antenna placement can change that: move the device or the controller, or clear what sits between them.', basis: 'lore', cost: 'physical', blocked: null }
+        : { action: null, title: 'If replies stay missing, check what sits between it and the controller', short: 'Then check what sits between it and the controller', rationale: 'If a power-cycle does not bring the replies back, check the link: a repeater on the way that is switched off or failing, a metal box, or distance can make a link fail one way. A mains device placed between this node and the controller strengthens it.', basis: 'lore', cost: 'physical', blocked: null });
+      candidates.push({ action: 'reInterview', title: 'Re-interview — not while replies go missing', rationale: 'An interview is a long run of requests that each need a reply. While replies go missing it stalls or ends with the device half-known, which is worse than now. Re-interview only after replies come back, and only if its values are wrong.', basis: 'source', cost: 'caution', blocked: 'replies lost — an interview needs them' });
       break;
     }
 

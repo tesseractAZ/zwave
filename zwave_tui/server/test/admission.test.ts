@@ -55,7 +55,7 @@ test('every planned action carries a short reason a person runs it (v0.72.0)', (
     entities: [] };
   const kinds: SymptomKind[] = ['return-path-degraded', 'chronic-return-path', 'dead-flap', 'node-down', 'quiet-node', 'rate-fallback',
     'route-churn', 'rtt-degraded', 'weak-signal', 'chatty-device', 'ghost-suspect', 'controller-degraded', 'edge-cluster',
-    'mesh-interference', 's2-desync'];
+    'mesh-interference', 's2-desync', 'missed-report', 'repeated-frames', 'missed-replies'];
   let seen = 0;
   for (const kind of kinds) {
     const s: Symptom = { kind, nodeId: kind === 'controller-degraded' || kind === 'mesh-interference' ? null : 7, severity: 'warn',

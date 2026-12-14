@@ -689,3 +689,9 @@ test('the first full publish after a failure logs the recovery: how long it last
   assert.deepEqual(plain, ['ha-states: publish recovered after 93 s (3 tick(s) failed)'],
     'one line, at info, on the first tick that published every entity — a partly failed tick is a failed tick');
 });
+
+test('a missed-replies warn raises no summons and leaves degraded off (v0.82.0)', () => {
+  const s = buildStates(data({ symptoms: () => [sym({ kind: 'missed-replies', nodeId: 16 })] }));
+  assert.equal(by(s, ENTITY_DEGRADED).state, 'off');
+  assert.equal(by(s, ENTITY_SUMMONS).state, '0');
+});

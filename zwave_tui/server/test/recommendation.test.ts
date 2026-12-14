@@ -142,3 +142,14 @@ test('automatic is false in every state, and the attribute set is exactly the al
     assert.equal(none.attrs[k], null, `${k} is null on none`);
   }
 });
+
+test('missed-replies recommends the power-cycle after the persistence bar, with write actions on and off (v0.82.0)', () => {
+  for (const writeActions of [true, false]) {
+    assert.equal(buildRecommendation(inp({ writeActions, symptoms: [sym('missed-replies', 16, RECOMMEND_PERSIST_MS - 1000)] })).state, 'none');
+    const r = buildRecommendation(inp({ writeActions, symptoms: [sym('missed-replies', 16, RECOMMEND_PERSIST_MS)] }));
+    assert.equal(r.state, 'physical', `writeActions ${writeActions}`);
+    assert.equal(r.attrs.action, null);
+    assert.equal(r.attrs.symptom, 'missed-replies');
+    assert.match(String(r.attrs.recommendation), /^Power-cycle the device/);
+  }
+});

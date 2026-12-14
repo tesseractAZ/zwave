@@ -22,7 +22,7 @@ import type { HaWsClient, HaEventHandler, HaSubscription } from '../src/ha/haWsC
 import { mockServer } from './_driverWsMock';
 import { createRefreshTrial, trialHandle } from '../src/zwave/refreshTrial';
 import type { WindowMetrics } from '../src/zwave/outcomes';
-import { createEvidenceStore, COARSE_BUCKET_MS } from '../src/zwave/evidenceStore';
+import { createEvidenceStore, COARSE_BUCKET_MS, type CoarseBucket } from '../src/zwave/evidenceStore';
 import { renderRemedy } from '../src/telnet/screens/remedy';
 import { renderDetail } from '../src/telnet/screens/detail';
 import { renderEngine } from '../src/telnet/screens/engine';
@@ -2653,6 +2653,38 @@ test('a node too quiet to rate is reported as UNMEASURED, not clear (v0.67.0)', 
   }
 });
 
+test('a node too quiet for 10 minutes but rated over 24 h by missed-replies is not UNMEASURED (v0.82.0)', async () => {
+  const ha = fakeHa();
+  const zd = await bootedZwaveData(ha, { refreshMs: 60 });
+  try {
+    await waitFor(() => zd.snapshot().length > 0);
+    const inner = zd as unknown as { evidence: (id: number) => unknown[]; baselines: unknown; lastNodes: NodeSnapshot[];
+      coarseOf: (id: number) => readonly CoarseBucket[] };
+    const real = { evidence: inner.evidence, baselines: inner.baselines, lastNodes: inner.lastNodes, coarseOf: inner.coarseOf };
+    try {
+      inner.baselines = { timeoutNormal: () => ({ ready: true }), rttNormal: () => ({ ready: true }),
+        rssiNormal: () => ({ ready: true }) };
+      inner.evidence = () => [];                       // every 10-minute window too thin
+      const base = zd.snapshot().filter((n) => !n.isController);
+      assert.ok(base.length > 0, 'fixture guard: there are scoreable nodes');
+      const as = (over: Partial<NodeSnapshot>) => { inner.lastNodes = base.map((n) => ({ ...n, ...over })); return zd.engineStatus().timeoutWindowBlind; };
+      inner.coarseOf = () => missedReplyRing(Date.now());
+      assert.equal(as({ isListening: true, status: NodeStatus.Alive }), 0, 'rated over 24 h: not counted');
+      assert.equal(as({ isListening: false, status: NodeStatus.Asleep }), base.length, 'asleep: no timeout detector rates it');
+      assert.equal(as({ isListening: true, status: NodeStatus.Dead }), base.length, 'Dead: counted');
+      inner.coarseOf = () => [];
+      assert.equal(as({ isListening: true, status: NodeStatus.Alive }), base.length, 'thin in both windows: counted');
+    } finally {
+      inner.evidence = real.evidence;
+      inner.baselines = real.baselines;
+      inner.lastNodes = real.lastNodes;
+      inner.coarseOf = real.coarseOf;
+    }
+  } finally {
+    zd.stop();
+  }
+});
+
 test('a routed read targets the node\'s own switch value, and nothing that merely LOOKS like one (v0.70.0)', async () => {
   const ent = (entity_id: string, unique_id: string, over: Record<string, unknown> = {}) =>
     ({ entity_id, unique_id, device_id: DEV_ID, disabled_by: null, platform: 'zwave_js', original_name: entity_id, ...over });
@@ -3592,6 +3624,46 @@ test('the detector reads the drop record: repeated-frames fires from zwaveData, 
     priv.runEngine(t0 + 6 * 60_000);
     assert.ok(zd.symptoms().some((x) => x.kind === 'repeated-frames' && x.nodeId === 7), `symptoms: ${JSON.stringify(zd.symptoms().map((x) => x.kind))}`);
     assert.ok(!priv.outcomes.openEpisodeDetails().some((e) => e.kind === 'repeated-frames'), 'no episode for a 24 h count');
+  } finally { zd.stop(); }
+});
+
+/** A coarse ring with node 16's shape on 12-14 (v0.82.0): 18 half-hours, each
+ *  with 4 acknowledged sends, 2 or 3 replies missing and 1 command received,
+ *  every other half-hour back from the one before `now`'s. */
+function missedReplyRing(now: number): CoarseBucket[] {
+  const b0 = Math.floor(now / COARSE_BUCKET_MS) * COARSE_BUCKET_MS;
+  const out: CoarseBucket[] = [];
+  for (let i = 17; i >= 0; i--) {
+    out.push({ t0: b0 - (1 + 2 * i) * COARSE_BUCKET_MS, n: 180, freshN: 180, invalidW: 0, dTx: 4, dTimeout: i < 12 ? 3 : 2, dDropTx: 0, dRx: 1,
+      flaps: 0, routeChanges: 0, s2: 0, s2N: 0, rssiN: 0, rssiSum: 0, rssiMin: null, rssiMax: null, rttN: 0, rttSum: 0, rateMin: null });
+  }
+  return out;
+}
+
+test('missed-replies is wired from the coarse tier and opens no episode (v0.82.0)', async () => {
+  // The store's own coarse tier reaches the detector (coarseOf), the symptom
+  // fires on a listening node, and updateEpisodes skips it by kind: an
+  // episode's verification reads would go to a node that does not answer them.
+  const ha = fakeHa();
+  const dir = mkdtempSync(join(tmpdir(), 'zwtui-mr-'));
+  const zd = await bootedZwaveData(ha, {
+    refreshMs: 80, routePollMs: 120, evidenceSampleMs: 80,
+    evidencePath: join(dir, 'evidence.json'), baselinesPath: join(dir, 'baselines.json'),
+    outcomesPath: join(dir, 'outcomes.json'), driverWsUrl: null,
+  });
+  try {
+    const priv = zd as unknown as { runEngine: (now: number) => void; lastNodes: NodeSnapshot[];
+      evidenceStore: { coarseForNode: (id: number) => CoarseBucket[] };
+      outcomes: { openEpisodeDetails: () => { kind: string; nodeId: number | null }[] } };
+    priv.lastNodes = zd.snapshot().map((n) => (n.nodeId === 7 ? { ...n, isListening: true, status: NodeStatus.Alive } : n));
+    const t0 = Date.now();
+    const shape = missedReplyRing(t0);
+    priv.evidenceStore.coarseForNode = (id) => (id === 7 ? shape : []);
+    priv.runEngine(t0);
+    priv.runEngine(t0 + 6 * 60_000);
+    assert.ok(zd.symptoms().some((x) => x.kind === 'missed-replies' && x.nodeId === 7), `symptoms: ${JSON.stringify(zd.symptoms().map((x) => x.kind))}`);
+    assert.ok(!priv.outcomes.openEpisodeDetails().some((e) => e.nodeId === 7), 'no episode for a 24 h count');
+    assert.equal(zd.verifyOwedFor(7), 0, 'no verification reads owed');
   } finally { zd.stop(); }
 });
 

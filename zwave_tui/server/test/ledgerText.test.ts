@@ -16,7 +16,8 @@ test('a share never rounds into a claim: 100% only for all, 0% only for none (v0
 });
 
 test('every kind that opens no episode has the ledger\'s reason (v0.74.1)', () => {
-  for (const k of ['node-down', 'missed-report', 'repeated-frames']) assert.match(String(unscoreableReason(k)), /not measured by the ledger/, k);
+  for (const k of ['node-down', 'missed-report', 'repeated-frames', 'missed-replies']) assert.match(String(unscoreableReason(k)), /not measured by the ledger/, k);
+  assert.match(String(unscoreableReason('missed-replies')), /a node that does not answer them/);
   assert.equal(unscoreableReason('rtt-degraded'), null);
 });
 

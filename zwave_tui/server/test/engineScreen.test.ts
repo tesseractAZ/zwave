@@ -480,6 +480,7 @@ test('ENGINE names every kind the shared ORACLE calls unscoreable (v0.55.0)', ()
   const KINDS: SymptomKind[] = [
     'return-path-degraded', 'chronic-return-path', 'quiet-node', 'dead-flap', 's2-desync',
     'weak-signal', 'rtt-degraded', 'rate-fallback', 'route-churn', 'node-down',
+    'missed-report', 'repeated-frames', 'missed-replies',
   ];
   for (const k of KINDS) {
     if (unscoreableReason(k) != null) {
@@ -738,10 +739,10 @@ test('ENGINE says how many sleepers the missed-report watch covers, and why each
   assert.doesNotMatch(none, /SLEEPERS/, 'a mesh with no sleepers has no row');
 });
 
-test('ENGINE names missed-report and repeated-frames as not scored, each with its own reason (v0.74.1)', () => {
+test('ENGINE names missed-report, repeated-frames and missed-replies as not scored, each with its own reason (v0.74.1, v0.82.0)', () => {
   for (const cols of [40, 60, 80, 120, 200]) {
     const joined = plain(renderEngine(ctx(cols, 60)));
-    for (const kind of ['missed-report', 'repeated-frames']) {
+    for (const kind of ['missed-report', 'repeated-frames', 'missed-replies']) {
       const at = joined.split('\n').findIndex((l) => l.trim() === kind);
       assert.ok(at >= 0, `${cols}: ${kind} must be named`);
       const row = joined.split('\n')[at + 1] ?? '';
@@ -753,6 +754,7 @@ test('ENGINE names missed-report and repeated-frames as not scored, each with it
   const wide = plain(renderEngine(ctx(200, 60)));
   assert.match(wide, /sleeping device cannot be probed/);
   assert.match(wide, /duplicate bursts/);
+  assert.match(wide, /a 24 h count of missed replies/);
 });
 
 

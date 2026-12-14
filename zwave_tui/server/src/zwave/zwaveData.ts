@@ -71,7 +71,7 @@ import { createBaselineStore, bandOf, N_BANDS, RTT_MAD_FLOOR, type BaselineStore
 import { refusalScope } from './planner';
 import { noteDrop, burstsOf, type Burst } from './repeatedFrames';
 import { sleeperWatch, latchWatch, type Declared, type SleeperWatch, type WatchLatch } from './missedReport';
-import { detectSymptoms, symptomaticNodes, armingNodes, heldSymptoms, nodeDownCarry, seedNodeDown, type DriverStart, windowTimeoutRate, rttFoldResidue, rttYardstick, type RttYardstick, WINDOW_MS as SYMPTOM_WINDOW_MS, DWELL_MS as SYMPTOM_DWELL_MS, WEAK_EVENT_LOOKBACK_MS, CHRONIC_DAYS_MS, type Symptom, type SymptomKind, type SymptomState, type Severity } from './symptoms';
+import { detectSymptoms, symptomaticNodes, armingNodes, heldSymptoms, nodeDownCarry, seedNodeDown, type DriverStart, windowTimeoutRate, missedReplyWindow, missedReplyEligible, rttFoldResidue, rttYardstick, type RttYardstick, WINDOW_MS as SYMPTOM_WINDOW_MS, DWELL_MS as SYMPTOM_DWELL_MS, WEAK_EVENT_LOOKBACK_MS, CHRONIC_DAYS_MS, type Symptom, type SymptomKind, type SymptomState, type Severity } from './symptoms';
 import { createOutcomeStore, windowMetrics, degradedSpan, confirmBurstDue, planEpisodeLifecycle, type OutcomeStore, type Efficacy, rttSeedBefore } from './outcomes';
 import { isPingCandidate, ANSWER_GRACE_MS, type AutoPingSnapshot } from './autoPing';
 import { createNodeDownHold } from './nodeDownHold';
@@ -1888,6 +1888,8 @@ class ZwaveDataImpl implements ZwaveData {
         recordingSince: () => ev.recordingSince(),
         sleeperWatch: (n) => this.sleeperWatchFor(n, now),
         duplicateBursts: (id) => this.duplicateBursts(id, now),
+        // v0.82.0: missed-replies judges the last 24 h of the coarse tier.
+        coarse: (id) => this.coarseOf(id),
       },
       this.symptomState,
     );
@@ -2017,6 +2019,10 @@ class ZwaveDataImpl implements ZwaveData {
       // duplicate bursts, which no per-sample metric can score, and an episode
       // would queue verification reads to the very node whose link is failing.
       if (s.kind === 'repeated-frames') continue;
+      // Nor does missed-replies (v0.82.0): a 24 h count of missed replies that
+      // no per-sample window can score, and its verification reads would go to
+      // a node that does not answer them.
+      if (s.kind === 'missed-replies') continue;
       // An UNPROBEABLE node opens no episode either (v0.38.1). Its evidence
       // windows can never be filled — no lane may wake a sleeping battery or
       // FLiRS device — so every episode it opened closed `unverifiable` by
@@ -2916,7 +2922,9 @@ class ZwaveDataImpl implements ZwaveData {
     // Unmeasured is a third state, and it is now published. (Since v0.69.0
     // `weak-signal` no longer skips: on an unmeasured window it corroborates
     // on a recent failed delivery instead. The two return-path detectors still
-    // need a rate and still skip.)
+    // need a rate and still skip.) Since v0.82.0 a node counts only when no
+    // timeout detector rates it: its 10-minute window too thin AND, over 24 h,
+    // too few sends for missed-replies, or the node asleep or Dead.
     let timeoutWindowBlind = 0;
     let total = 0;
     for (const n of this.lastNodes) {
@@ -2927,7 +2935,8 @@ class ZwaveDataImpl implements ZwaveData {
       if (rn?.ready) rttReady += 1;
       else if (rttYardstick(rn, this.rttConfirmable(n))?.basis === 'ceiling') rttCeiling += 1;
       if (this.baselines.rssiNormal(n.nodeId, now)?.ready) rssiReady += 1;
-      if (windowTimeoutRate(this.evidence(n.nodeId), now) == null) timeoutWindowBlind += 1;
+      if (windowTimeoutRate(this.evidence(n.nodeId), now) == null
+        && (!missedReplyEligible(n) || missedReplyWindow(this.coarseOf(n.nodeId), now, this.probeSettleSpanMs()) == null)) timeoutWindowBlind += 1;
     }
     // An engine with no evidence store never runs: nothing to wait for.
     return { enabled: true, ready: timeoutReady, total, timeoutReady, timeoutWindowBlind, rttReady, rttCeiling, rssiReady, band, bands: N_BANDS, ran: this.carryTaken || this.evidenceStore == null };
@@ -5175,6 +5184,12 @@ class ZwaveDataImpl implements ZwaveData {
 
   evidenceCoarse(nodeId: number): CoarseBucket[] {
     return this.evidenceStore ? [...this.evidenceStore.coarseForNode(nodeId)] : [];
+  }
+
+  /** The coarse tier the detectors read (v0.82.0): the store's own array, not
+   *  a copy — detectSymptoms only reads it. [] with no store. */
+  private coarseOf(nodeId: number): readonly CoarseBucket[] {
+    return this.evidenceStore?.coarseForNode(nodeId) ?? [];
   }
 
   /**
