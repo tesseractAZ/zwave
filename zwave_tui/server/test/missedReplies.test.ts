@@ -106,6 +106,7 @@ test('missed-replies: the newest two judged half-hours must both be misses; a Se
   // Misses, then a closed Set-only half-hour and an open receive-only one.
   const misses = [bucket(5, { tx: 4, to: 2 }), bucket(4, { tx: 4, to: 2 }), bucket(3, { tx: 4, to: 2 }), bucket(2, { tx: 4, to: 2 })];
   assert.ok(raises(ring(...misses, bucket(1, { tx: 2 }), bucket(0, { rx: 3 }))), 'neither is a verdict');
+  assert.ok(raises(ring(...misses, bucket(1, { rx: 3 }))), 'a closed, settled receive-only half-hour is no verdict either (review: the open one could not tell)');
 });
 
 test('missed-replies: to raise, the newest miss must be recent', () => {
@@ -338,6 +339,9 @@ test('missed-replies: after an answered day, a node whose every read misses rais
   assert.ok(raises(shape({ tx: 6, to: 6 })), 'two closed half-hours fully missed');
   assert.ok(raises(shape({ tx: 6, to: 3 })), 'half the sends missed is heavy');
   assert.equal(raises(shape({ tx: 6, to: 2 })), undefined, 'a third missed is not');
+  const pair = (older: { tx: number; to: number }) => ring(...answeredDay(13), bucket(12, older), bucket(6, older), bucket(0, { tx: 6, to: 6 }));
+  assert.ok(raises(pair({ tx: 20, to: 10 })), '10 of 20 in each closed half-hour: heavy');
+  assert.equal(raises(pair({ tx: 20, to: 9 })), undefined, '9 of 20: not heavy, and under the average (review: 40-45 % lines passed)');
 });
 
 test('missed-replies: the heavy pair skips the open half-hour, where one lost send reads 100 %', () => {
@@ -384,7 +388,7 @@ test('missed-replies: one stray miss earlier in the day sends the heavy pair bac
   assert.equal(raises(shape), undefined);
 });
 
-test('missed-replies: the only episode of a clean day raises on the heavy pair, and the next answered half-hour clears it (review: documented, one onset per episode)', () => {
+test('missed-replies: the only episode of a clean day raises on the heavy pair, and the next answered half-hour clears it (review: documented)', () => {
   const episode = (k: number) => [bucket(k + 2, { tx: 32, to: 30, rx: 2 }), bucket(k + 1, { tx: 2, to: 1, rx: 1 }), bucket(k, { tx: 2, to: 1, rx: 1 })];
   const answered = (from: number, to: number) => Array.from({ length: to - from + 1 }, (_, i) => bucket(from + i, { tx: 2, rx: 2 }));
   const shape = ring(...answered(4, 47), ...episode(1), bucket(0, { tx: 1, rx: 1 }));
@@ -395,6 +399,102 @@ test('missed-replies: the only episode of a clean day raises on the heavy pair, 
   const later = ring(...answered(5, 47), ...episode(2), bucket(1, { tx: 2, rx: 2 }), bucket(0, { tx: 1, rx: 1 }));
   const state: SymptomState = new Map([[KEY, matured()]]);
   assert.equal(mr(detectSymptoms(input(T, { 16: later }), state)), undefined, 'the half-hour after it answered: cleared');
+});
+
+// ── boundaries the mutation review found unpinned (round 10) ────────────────
+
+const seededArming = (now: number): SymptomState => new Map([[KEY, { since: now - DWELL_MS, lastSeen: now - 10_000, hits: 30 }]]);
+const oneTick = (now: number, coarse: CoarseBucket[], opts: { sweepMs?: number } = {}) =>
+  mr(detectSymptoms(input(now, { 16: coarse }, opts), seededArming(now)));
+
+test('missed-replies window: a bucket opened exactly at now is judged, not taken for a clock behind', () => {
+  assert.ok(missedReplyScan(ring(bucket(3, { tx: 1, to: 1 }), bucket(2, { tx: 1, to: 1 }), bucket(1, { tx: 1, to: 1 }), bucket(0, { tx: 1 })), B0));
+});
+
+test('missed-replies: a half-hour that books its own timeout and one carried from the half-hour before counts both', () => {
+  const shape = ring(bucket(4, { tx: 2, to: 1 }), bucket(2, { tx: 1, to: 1 }), bucket(1, { tx: 1, to: 2 }));
+  assert.equal(missedReplyWindow(shape, T)?.timeouts, 4);
+  assert.ok(raises(shape), 'the fourth timeout raises');
+});
+
+test('missed-replies window: a half-hour with one send and no timeout counts toward the gate', () => {
+  const w = missedReplyWindow(ring(bucket(3, { tx: 2, to: 1 }), bucket(2, { tx: 1, rx: 1 }), bucket(1, { tx: 1, rx: 1 })), T);
+  assert.equal(w?.activeBuckets, 3, 'a node the sweep reads once a half-hour is rated');
+});
+
+test('missed-replies: a half-hour that missed a reply is never answered, though replies came in it', () => {
+  const state: SymptomState = new Map([[KEY, matured()]]);
+  const s = mr(detectSymptoms(input(T, { 16: ring(bucket(14, { tx: 2, to: 1, rx: 1 }), bucket(2, { tx: 1, rx: 1 }), bucket(1, { tx: 1, rx: 1 })) }), state));
+  assert.ok(s, 'two answered half-hours after it do not complete three');
+  assert.equal(s.evidence[1].value, '1; the newest 2 answered');
+});
+
+test('missed-replies: a half-hour that closes exactly at now is closed for the heavy pair', () => {
+  const answered = Array.from({ length: 24 }, (_, i) => bucket(4 + i, { tx: 1, rx: 1 }));
+  const shape = ring(...answered, bucket(3, { tx: 6, to: 1, rx: 5 }), bucket(2, { tx: 6, to: 6 }), bucket(1, { tx: 6, to: 6 }));
+  const w = missedReplyWindow(shape, B0);
+  assert.ok(w && w.heavyInARow === 2 && w.missShareSum < 0.15 * w.judgedBuckets, 'fixture guard: the pair, under the average');
+  assert.ok(oneTick(B0, shape), 'raised at the instant the newer of the pair closes');
+});
+
+test('missed-replies: the recency allowance is exclusive — 3 h with no sweep, the sweep plus 1 h with one', () => {
+  // Four missed half-hours whose newest begins `gap` before now (t0 off the half-hour grid, to land on each edge).
+  const shape = (newest: number) => ring(...[3, 2, 1, 0].map((k) => ({ ...bucket(0, { tx: 4, to: 2 }), t0: newest - k * H })));
+  const at = (gap: number, sweepMs?: number) => oneTick(NOW, shape(NOW - gap), sweepMs != null ? { sweepMs } : {});
+  const NOW = B0 + 10 * H + 5 * MIN;
+  assert.ok(at(3 * 3_600_000 - 1), 'no sweep: 1 ms inside 3 h');
+  assert.equal(at(3 * 3_600_000), undefined, 'no sweep: exactly 3 h');
+  assert.ok(at(4 * 3_600_000 - 1, 3 * 3_600_000), '3 h sweep: 1 ms inside 4 h');
+  assert.equal(at(4 * 3_600_000, 3 * 3_600_000), undefined, '3 h sweep: exactly 4 h');
+});
+
+test('missed-replies: a raised one with one miss left in the day holds, and says so in the singular', () => {
+  const state: SymptomState = new Map([[KEY, matured()]]);
+  const s = mr(detectSymptoms(input(T, { 16: ring(bucket(3, { tx: 1, rx: 1 }), bucket(2, { tx: 1, to: 1 })) }), state));
+  assert.ok(s, 'held on 1 missed of 2 judged');
+  assert.equal(s.evidence[0].value, '1 of 2 acknowledged sends (50%)');
+  assert.match(s.narrative, /but once the reply the driver waited for did not come in time \(50%\), in one half-hour\./);
+  assert.match(s.narrative, /1 command from it reached the controller in that time/);
+});
+
+test('missed-replies: the engine\'s settle span reaches the window and the detector', () => {
+  // Bucket 1 closed at B0; 60 s later it is settled under the 30 s default, not under a 120 s span.
+  const misses = [bucket(5, { tx: 4, to: 2 }), bucket(4, { tx: 4, to: 2 }), bucket(3, { tx: 4, to: 2 })];
+  const shape = ring(...misses, bucket(2, { tx: 1, rx: 1 }), bucket(1, { tx: 1, rx: 1 }));
+  const now = B0 + 60_000;
+  assert.ok(60_000 > PROBE_ANSWER_SPAN_MS, 'fixture guard: settled under the default');
+  assert.equal(missedReplyWindow(shape, now, 120_000)?.answeredInARow, 1, 'the window: unsettled under 120 s');
+  const state: SymptomState = new Map([[KEY, matured()]]);
+  const s = mr(detectSymptoms({ ...input(now, { 16: shape }), probeAnswerSpanMs: 120_000 }, state));
+  assert.equal(s?.evidence[1].value, '3; the newest was answered', 'the detector: the span it was given');
+});
+
+test('missed-replies: a held entry stays in the quarantine for the dwell after it was last judged, inclusive', () => {
+  const at = (ago: number) => armingNodes(new Map([[KEY, { ...matured(), lastSeen: T - ago, held: true as const }]]), T).has(16);
+  assert.equal(at(10_000), true, 'judged 10 s ago, held now');
+  assert.equal(at(DWELL_MS), true, 'exactly the dwell');
+  assert.equal(at(DWELL_MS + 1), false, '1 ms past');
+});
+
+test('missed-replies: a cleared raised one is gone from the state; one later miss does not bring it back', () => {
+  const misses = [bucket(30, { tx: 4, to: 2 }), bucket(29, { tx: 4, to: 2 }), bucket(28, { tx: 4, to: 2 })];
+  const answered = Array.from({ length: 14 }, (_, i) => bucket(3 + i, { tx: 1, rx: 1 }));
+  const state: SymptomState = new Map([[KEY, matured()]]);
+  assert.equal(mr(detectSymptoms(input(T, { 16: ring(...misses, ...answered) }), state)), undefined, 'cleared');
+  assert.equal(state.has(KEY), false, 'no entry left');
+  assert.deepEqual(heldSymptoms(state), [], 'not held');
+  assert.equal(mr(detectSymptoms(input(T + 10_000, { 16: ring(...misses, ...answered, bucket(0, { tx: 1, to: 1 })) }), state)), undefined,
+    'one new miss does not show it again');
+});
+
+test('missed-replies: the narrative counts the missed half-hours and names the node', () => {
+  const state: SymptomState = new Map([[KEY, matured()]]);
+  const misses = [bucket(6, { tx: 4, to: 2 }), bucket(5, { tx: 4, to: 2 }), bucket(4, { tx: 4, to: 2 }), bucket(3, { tx: 4, to: 2 })];
+  const s = mr(detectSymptoms(input(T, { 16: ring(...misses, bucket(2, { tx: 1, rx: 1 })) }), state));
+  assert.match(s?.narrative ?? '', /, in 4 separate half-hours\./, 'missed half-hours, not every half-hour with a send');
+  const named = raises(ring(bucket(4, { tx: 4, to: 2 }), bucket(3, { tx: 4, to: 2 }), bucket(2, { tx: 4, to: 2 }), bucket(1, { tx: 4, to: 2 })),
+    { nodes: [node(1), node(16, { name: 'Hall Dimmer' })] });
+  assert.match(named?.narrative ?? '', /^Hall Dimmer acknowledged/);
 });
 
 test('missed-replies: the evidence percentage rounds a half up (review: 23 of 40 read 57 %)', () => {
