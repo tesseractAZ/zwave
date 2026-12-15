@@ -227,6 +227,8 @@ test('missed-replies: the evidence row says how the newest half-hours went', () 
   };
   assert.equal(row([bucket(5, { tx: 1, rx: 1 }), bucket(4, { tx: 1, to: 1 })]), '4; the newest missed', 'a run of one is not "in a row"');
   assert.equal(row([bucket(5, { tx: 1, to: 1 })]), '4; newest 4 in a row');
+  assert.equal(row([bucket(5, { tx: 1, rx: 1 }), bucket(4, { tx: 1, to: 1 }), bucket(3, { tx: 1, to: 1 })]), '5; newest 2 in a row',
+    'a run of two, the shortest a raise takes, is "in a row" (review)');
   assert.equal(row([bucket(5, { tx: 1, rx: 1 })]), '3; the newest was answered');
   assert.equal(row([bucket(5, { tx: 1, rx: 1 }), bucket(4, { tx: 1, rx: 1 })]), '3; the newest 2 answered');
 });
@@ -458,6 +460,18 @@ test('missed-replies: a raised one with one miss left in the day holds, and says
   assert.equal(s.evidence[0].value, '1 of 2 acknowledged sends (50%)');
   assert.match(s.narrative, /but once the reply the driver waited for did not come in time \(50%\), in one half-hour\./);
   assert.match(s.narrative, /1 command from it reached the controller in that time/);
+});
+
+test('missed-replies: a raised one is judged on a single acknowledged send (review)', () => {
+  assert.equal(missedReplyScan(ring(bucket(2, { tx: 1, to: 1 })), T)?.tx, 1, 'one send: read');
+  const ids: number[] = [];
+  const missed: SymptomState = new Map([[KEY, matured()]]);
+  const s = mr(detectSymptoms({ ...input(T, { 16: ring(bucket(2, { tx: 1, to: 1 })) }), missedReplyRated: (id) => { ids.push(id); } }, missed));
+  assert.equal(s?.evidence[0].value, '1 of 1 acknowledged sends (100%)', 'shown, not held');
+  assert.deepEqual(ids, [16], 'and rated');
+  const answered: SymptomState = new Map([[KEY, matured()]]);
+  assert.equal(mr(detectSymptoms(input(T, { 16: ring(bucket(2, { tx: 1, rx: 1 })) }), answered)), undefined);
+  assert.equal(answered.has(KEY), false, 'cleared on its one answered send, not held for a day');
 });
 
 test('missed-replies: the engine\'s settle span reaches the window and the detector', () => {
