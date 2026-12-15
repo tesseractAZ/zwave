@@ -122,8 +122,8 @@ measured evidence:**
    fires while the condition is *still happening* — a burst that ends de-asserts
    rather than maturing into a "persistent" symptom. Missed replies is judged
    over a day by design: it clears once its misses fall under 15 % per judged
-   half-hour, its newest half-hour included, or once three answered
-   half-hours in a row, the newest beginning at least 6 h after the last miss's half-hour, show the
+   half-hour, its newest half-hour included, or once three judged
+   half-hours in a row are answered (half-hours with no verdict are skipped), the newest beginning at least 6 h after the last miss's half-hour, show the
    replies coming back.
    Rate fallback is the other exception: a slow reading within 30 s of the last counted one is the same
    exchange, so one retried exchange never fires it, but once two separate slow

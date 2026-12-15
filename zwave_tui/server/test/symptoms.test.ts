@@ -350,11 +350,12 @@ test('EDGE-CLUSTER: a head showing a card of its own that does not mark it degra
       flaps: 0, routeChanges: 0, s2: 0, s2N: 0, rssiN: 0, rssiSum: 0, rssiMin: null, rssiMax: null, rttN: 0, rttSum: 0, rateMin: null });
   }
   const nodes = [node(1), node(10, { stats: st([]) }), node(6, { stats: st([10]) }), node(7, { stats: st([10]) }), node(8, { stats: st([10]) })];
-  const run = (head: (now: number) => EvidenceSample[], baselines?: BaselineStore) => settle((now: number) => input({
+  const run = (head: (now: number) => EvidenceSample[], baselines?: BaselineStore, bursts?: { at: number; n: number }[]) => settle((now: number) => input({
     nodes,
     recent: new Map([[10, head(now)], [6, window(now, 12, BAD)], [7, window(now, 12, BAD)], [8, window(now, 12, BAD)]]),
     coarse: { 10: headRing },
     ...(baselines ? { baselines } : {}),
+    ...(bursts ? { duplicateBursts: (id: number) => (id === 10 ? bursts : []) } : {}),
     now,
   }), new Map(), T, 8);
   const one = run((now) => window(now, 12, OK));
@@ -369,6 +370,10 @@ test('EDGE-CLUSTER: a head showing a card of its own that does not mark it degra
   const c2 = two.find((s) => s.kind === 'edge-cluster');
   assert.ok(c2, 'the head still passes the gate');
   assert.match(c2.narrative, /not marked degrading \(its own cards: missed-replies, rtt-degraded\) — /);
+  // A pair the detectors emit out of that order (repeated-frames is detected before missed-replies;
+  // the returned list is sorted, so only the narrative shows the order): still named sorted (review).
+  const rf = run((now) => window(now, 12, OK), undefined, [{ at: T - 3_600_000, n: 20 }]);
+  assert.match(rf.find((s) => s.kind === 'edge-cluster')?.narrative ?? '', /\(its own cards: missed-replies, repeated-frames\) — /);
 });
 
 test('EDGE-CLUSTER: a lone degrading dependent under a shared repeater is NOT a cluster (needs ≥2)', () => {

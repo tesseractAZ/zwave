@@ -52,7 +52,9 @@ test('missed-replies scan: a thin window is still read; null only with no send o
 });
 
 test('missed-replies window: it ends 24 h back, exclusive', () => {
-  const old: CoarseBucket = { ...bucket(0, { tx: 10 }), t0: T - MISSED_REPLY_WINDOW_MS };
+  // A day, as every label says ("in the last 24 hours", "(24h)"), not whatever the constant holds (review).
+  assert.equal(MISSED_REPLY_WINDOW_MS, DAY);
+  const old: CoarseBucket = { ...bucket(0, { tx: 10 }), t0: T - DAY };
   const shape = ring(old, bucket(1, { tx: 4 }), bucket(2, { tx: 4 }), bucket(3, { tx: 4 }));
   assert.equal(missedReplyWindow(shape, T)?.tx, 12, 'a bucket exactly 24 h old is out');
   assert.equal(missedReplyWindow(shape, T - 1)?.tx, 22, 'a ms younger it is in');
@@ -639,10 +641,10 @@ test('missed-replies: cannot judge — a raised one is held for 24 h after it wa
     detectSymptoms(input(now, {}), state);
     return state;
   };
-  const kept = at(L + MISSED_REPLY_WINDOW_MS, matured());
+  const kept = at(L + DAY, matured());
   assert.equal(kept.has(KEY), true, 'kept through 24 h');
   assert.deepEqual(heldSymptoms(kept).map((h) => h.key), [KEY]);
-  assert.equal(at(L + MISSED_REPLY_WINDOW_MS + 1, matured()).has(KEY), false, 'gone after');
+  assert.equal(at(L + DAY + 1, matured()).has(KEY), false, 'gone after');
   const arming = { since: T - 60_000, lastSeen: L, hits: 2 };
   const a = at(L + DWELL_MS, arming);
   assert.equal(a.has(KEY), true, 'arming kept through the dwell');

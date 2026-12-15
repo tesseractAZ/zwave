@@ -3027,7 +3027,7 @@ All `symptoms.ts` thresholds ship as documented compile-time constants (shareabi
 | `MESH_RELEASE_FRACTION` | 0.20 | Mesh gate RELEASE fraction (hysteresis) |
 | `MIN_WINDOW_TX` | 20 | Minimum sends for a timeout rate to be meaningful |
 | `MISSED_REPLY_CLEAR_AFTER_MS` | 6 h | How long after the half-hour of a raised `missed-replies`' newest miss the newest answered half-hour must have begun to clear it (v0.82.0) |
-| `MISSED_REPLY_CLEAR_IN_A_ROW` | 3 | Answered half-hours in a row that, the newest begun 6 h after the half-hour of the newest miss, clear a raised `missed-replies` (v0.82.0) |
+| `MISSED_REPLY_CLEAR_IN_A_ROW` | 3 | Judged half-hours in a row, all answered, that clear a raised `missed-replies` when the newest began 6 h or more after the half-hour of the newest miss began (half-hours with no verdict are skipped; v0.82.0) |
 | `MISSED_REPLY_HEAVY_SHARE` | 0.5 | Share of a closed judged half-hour's sends that must miss for it to count in the heavy pair, which raises `missed-replies` below the per-half-hour average when every miss of the day is in the newest run of misses (v0.82.0) |
 | `MISSED_REPLY_IN_A_ROW` | 2 | Newest judged half-hours that must all be misses to raise `missed-replies`; also the closed judged half-hours in the heavy pair (v0.82.0) |
 | `MISSED_REPLY_MIN_BUCKETS` | 3 | Half-hours with a miss needed to raise `missed-replies`; also the half-hours with a send or a miss its window needs to raise (v0.82.0) |
