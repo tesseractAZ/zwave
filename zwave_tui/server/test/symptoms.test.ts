@@ -320,6 +320,7 @@ test('EDGE-CLUSTER: ≥2 degrading nodes sharing a HEALTHY repeater ⇒ one clus
   assert.ok(cluster, 'edge-cluster fired');
   assert.equal(cluster!.nodeId, 10, 'the cluster is keyed to the shared repeater (the actionable node)');
   assert.deepEqual(cluster!.members, [6, 7, 8], 'the degrading downstream members');
+  assert.match(cluster!.narrative, /healthy, and that repeater itself is not flagged — /, 'a head with no card of its own');
   assert.equal(fired.filter((s) => s.kind === 'mesh-interference').length, 0, 'not mesh-wide');
   // Members collapse under the cluster (not N independent faults on the screen).
   const members = fired.filter((s) => s.kind === 'return-path-degraded' && [6, 7, 8].includes(s.nodeId as number));
@@ -334,6 +335,40 @@ test('EDGE-CLUSTER: ≥2 degrading nodes sharing a HEALTHY repeater ⇒ one clus
   assert.ok(ev, 'the downstream evidence row exists');
   assert.equal(ev.value, '3 node(s)', `count only, no id list: "${ev.value}"`);
   assert.doesNotMatch(ev.value, /#\d/, 'an id in a truncated string is an id that can clip');
+});
+
+test('EDGE-CLUSTER: a head showing a card of its own that does not mark it degrading is named, not "not flagged" (v0.82.0 review)', () => {
+  // A wedged mains repeater still acknowledges and relays, so its replies go
+  // missing (missed-replies, which never marks degrading) while its dependents
+  // degrade. The cluster still forms; its narrative names the head's card
+  // instead of saying the repeater is not flagged right beside it.
+  const HB = 1_800_000;
+  const b0 = Math.floor(T / HB) * HB;
+  const headRing: CoarseBucket[] = [];
+  for (let i = 17; i >= 0; i--) {
+    headRing.push({ t0: b0 - (1 + 2 * i) * HB, n: 180, freshN: 180, invalidW: 0, dTx: 4, dTimeout: i < 12 ? 3 : 2, dDropTx: 0, dRx: 1,
+      flaps: 0, routeChanges: 0, s2: 0, s2N: 0, rssiN: 0, rssiSum: 0, rssiMin: null, rssiMax: null, rttN: 0, rttSum: 0, rateMin: null });
+  }
+  const nodes = [node(1), node(10, { stats: st([]) }), node(6, { stats: st([10]) }), node(7, { stats: st([10]) }), node(8, { stats: st([10]) })];
+  const run = (head: (now: number) => EvidenceSample[], baselines?: BaselineStore) => settle((now: number) => input({
+    nodes,
+    recent: new Map([[10, head(now)], [6, window(now, 12, BAD)], [7, window(now, 12, BAD)], [8, window(now, 12, BAD)]]),
+    coarse: { 10: headRing },
+    ...(baselines ? { baselines } : {}),
+    now,
+  }), new Map(), T, 8);
+  const one = run((now) => window(now, 12, OK));
+  assert.ok(one.some((s) => s.kind === 'missed-replies' && s.nodeId === 10), 'fixture guard: the head shows its own card');
+  const c1 = one.find((s) => s.kind === 'edge-cluster');
+  assert.ok(c1, 'the head still passes the gate');
+  assert.match(c1.narrative, /healthy, and that repeater is not marked degrading \(its own card: missed-replies\) — the shared dependency/);
+  assert.doesNotMatch(c1.narrative, /not flagged/);
+  // Two such cards, named in a stable order.
+  const two = run((now) => risingRtt(now, 10, 400), baselineStub({ rtt: { median: 30, scale: 8, ready: true, days: 5 } }));
+  assert.deepEqual(two.filter((s) => s.nodeId === 10 && s.kind !== 'edge-cluster').map((s) => s.kind).sort(), ['missed-replies', 'rtt-degraded'], 'fixture guard: two cards');
+  const c2 = two.find((s) => s.kind === 'edge-cluster');
+  assert.ok(c2, 'the head still passes the gate');
+  assert.match(c2.narrative, /not marked degrading \(its own cards: missed-replies, rtt-degraded\) — /);
 });
 
 test('EDGE-CLUSTER: a lone degrading dependent under a shared repeater is NOT a cluster (needs ≥2)', () => {

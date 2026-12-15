@@ -111,8 +111,8 @@ measured evidence:**
    a minute, twice in 24 h or once with 15 or more, read from the same log stream;
    it holds while those bursts stay inside the 24 h lookback), **missed replies**
    (a listening device that acknowledges requests while the replies it owes keep
-   timing out, judged over 24 hours of 30-minute buckets: at least 4 timeouts,
-   at least 25 % of its acknowledged sends, in at least 3 half-hours), a **missed report**
+   timing out, judged over 24 hours of 30-minute buckets: among other conditions, at least 4 timeouts,
+   at least 25 % of its acknowledged sends, in at least 3 half-hours, the newest two missed and the newest miss recent), a **missed report**
    (a sleeping device silent past 1.5× — 2.5× for a warning — the Wake Up or
    heartbeat interval it declares; a device that declares none is not watched),
    and correlation across nodes: an **edge-cluster** (a small group sharing one
@@ -123,7 +123,7 @@ measured evidence:**
    rather than maturing into a "persistent" symptom. Missed replies is judged
    over a day by design: it clears once its misses fall under 15 % per judged
    half-hour, its newest half-hour included, or once three answered
-   half-hours in a row, the newest at least 6 h after the last miss, show the
+   half-hours in a row, the newest beginning at least 6 h after the last miss's half-hour, show the
    replies coming back.
    Rate fallback is the other exception: a slow reading within 30 s of the last counted one is the same
    exchange, so one retried exchange never fires it, but once two separate slow

@@ -15,15 +15,15 @@ instead.
   skip.
 - It raises on at least 4 reply timeouts and at least 25 % of acknowledged
   sends, in at least 3 half-hours, with the newest 2 judged half-hours missed,
-  the newest miss within the longer of 3 hours and the sweep cadence plus 1
-  hour, and either at least 15 % of a judged half-hour's sends missed on
-  average or, when every missed half-hour of the day is in the newest run of
-  misses, the newest 2 closed judged half-hours each missing at least half
-  their sends, with the hold rule true on the same window. A raise never rests
-  on one lightly missed half-hour, and the hold does not clear it on the
-  window it raised on. Once raised it is judged on any acknowledged send in
-  the 24 hours, so a node read only a few times a day does not drop out
-  between reads.
+  the half-hour of the newest miss begun within the longer of 3 hours and the
+  sweep cadence plus 1 hour, and either at least 15 % of a judged half-hour's
+  sends missed on average or, when every missed half-hour of the day is in the
+  newest run of misses, the newest 2 closed judged half-hours each missing at
+  least half their sends, with the hold rule true on the same window. A raise
+  never rests on one lightly missed half-hour, and the hold does not clear it
+  on the window it raised on. Once raised it is judged on any acknowledged
+  send in the 24 hours, so a node read only a few times a day does not drop
+  out between reads.
 - It holds while, per half-hour that gave a verdict, at least 15 % of the
   half-hour's sends missed on average, or its newest judged half-hour missed
   at least 15 % of its own. An answered half-hour counts once however many
@@ -32,15 +32,15 @@ instead.
   hold only by the half-hours it fills; old misses leaving the day do not
   clear a node whose newest half-hour still misses at 15 % or more. It clears
   once both fall under 15 %, or once the newest 3 judged half-hours are
-  answered and the newest of them began 6 hours or more after the newest miss.
-  Once raised, a device that loses its replies in pairs, with no answered
-  traffic between its reads, stays raised at any read cadence. One whose
-  replies come back clears by the evidence 6 to 6.5 hours after its last
-  missed reply where something reads it every 30 minutes, 1, 1.5 or 2 hours,
-  up to one read interval later at other cadences or when the last miss's
-  timeout was booked in the half-hour after its send, and after three sweeps
-  on a sweep slower than 2 hours; the share can clear it sooner, once the
-  misses that carried the average leave the day.
+  answered and the newest of them began 6 hours or more after the half-hour of
+  the newest miss began. Once raised, a device that loses its replies in
+  pairs, with no answered traffic between its reads, stays raised at any read
+  cadence. One whose replies come back clears by the evidence 6 to 6.5 hours
+  after its last missed reply where something reads it every 30 minutes, 1,
+  1.5 or 2 hours, up to one read interval later at other cadences or when the
+  last miss's timeout was booked in the half-hour after its send, and after
+  three sweeps on a sweep slower than 2 hours; the share can clear it sooner,
+  once the misses that carried the average leave the day.
 - Limits: the counters cannot tell a reply from a report, so a device that
   reports its state after each Set, or supervises its reports, and is switched
   between reads around the clock can keep it from raising; heavy traffic that
@@ -68,13 +68,21 @@ instead.
 
 - `detectors_unmeasured` and REMEDY's `unmeasured N` count a node only when no
   timeout detector rates it: under 20 sends in 10 minutes and no 24-hour
-  verdict from `missed-replies` either (too few sends, the node asleep or
-  Dead, its listening flag unknown, or the clock stepped back). On a quiet
-  mesh it had counted almost every node. It reads the verdicts of the engine
-  tick whose symptoms are shown, so a node shown with `missed-replies` is
-  never also counted.
+  verdict from `missed-replies` either (too few sends or half-hours with a
+  send, the node sleeping, FLiRS or Dead, its listening flag unknown, or the
+  clock stepped back). On a quiet mesh it had counted almost every node. It
+  reads the verdicts of the engine tick whose symptoms are shown, so a node
+  shown with `missed-replies` is never also counted.
 - REMEDY's unmeasured lines read "not rated — too quiet, asleep or Dead" where
   they read "too quiet in 10 min to rate".
+
+### Changed — edge-cluster
+
+- When the shared repeater of an edge cluster shows a card of its own of a
+  kind that does not mark a node degrading (`missed-replies` among them), the
+  cluster's narrative names that card instead of saying the repeater is not
+  flagged, and its plan says the repeater is not marked degrading rather than
+  that it looks fine.
 
 ### Changed — REMEDY
 

@@ -310,7 +310,7 @@ const MISSED_REPLY_MIN_BUCKETS = 3; // …in at least this many half-hours…
 const MISSED_REPLY_IN_A_ROW = 2; // …the newest this many judged half-hours all missed
 const MISSED_REPLY_HEAVY_SHARE = 0.5; // …and the misses at the hold line per half-hour, or the newest MISSED_REPLY_IN_A_ROW closed judged ones each this share missed with every miss of the day in the newest run
 const MISSED_REPLY_CLEAR_IN_A_ROW = 3; // a raised one clears after this many answered in a row…
-const MISSED_REPLY_CLEAR_AFTER_MS = 6 * 60 * 60_000; // …the newest begun at least this long after the newest miss
+const MISSED_REPLY_CLEAR_AFTER_MS = 6 * 60 * 60_000; // …the newest begun at least this long after the newest miss's half-hour began
 const MISSED_REPLY_RECENT_MS = 3 * 60 * 60_000; // to RAISE, the newest miss no older than this…
 const MISSED_REPLY_RECENT_MARGIN_MS = 60 * 60_000; // …or than the sweep cadence plus this
 const RTT_Z = 4; // z-score over route-stratified baseline
@@ -802,7 +802,8 @@ function missedReplyHeavyPair(w: MissedReplyWindow): boolean {
  *  over the half-hours that gave a verdict, stay at the absolute timeout line,
  *  or its newest judged half-hour missed at that share, until the newest three
  *  judged half-hours were
- *  answered AND the newest of them began 6 h or more after the newest miss.
+ *  answered AND the newest of them began 6 h or more after the half-hour of
+ *  the newest miss began.
  *  Both halves are EVIDENCE, not elapsed time: two answered half-hours let a
  *  node that loses replies in pairs clear and re-raise a dozen times a day,
  *  and "6 h since the miss" let a node read every 2 h clear on the clock just
@@ -1254,8 +1255,8 @@ export function detectSymptoms(input: DetectInput, state: SymptomState): Symptom
       const raised = me?.raised === true;
       const mw = missedReplyJudged(node, input.coarse(id), now, input.probeAnswerSpanMs ?? PROBE_ANSWER_SPAN_MS, raised);
       if (mw == null) {
-        // Cannot judge (asleep, Dead, listening flag unknown, clock behind; to
-        // raise, too few sends; raised, none). An arming entry goes after the
+        // Cannot judge (sleeping or FLiRS, Dead, listening flag unknown, clock
+        // behind; to raise, too few sends or half-hours with a send; raised, none). An arming entry goes after the
         // dwell; a raised one is HELD (not shown, still live) for a day after
         // it was last judged, then goes.
         if (me) {
@@ -1707,6 +1708,14 @@ export function detectSymptoms(input: DetectInput, state: SymptomState): Symptom
   // not N scattered cards. chatty-device is exempt (a flooding member is its own
   // story), as is the head repeater (nodeId), which is never a member.
   for (const { rep, repName, key: clusterKey, members, since } of edgeClusters) {
+    // The head passed the gate, so nothing marked it degrading, but it can still
+    // show a card of a kind that does not mark (missed-replies, quiet-node,
+    // node-down …). Every per-node card is in `out` by now: name it, rather
+    // than say the repeater is not flagged beside its own card (review).
+    const headKinds = [...new Set(out.filter((s) => s.nodeId === rep && s.kind !== 'edge-cluster').map((s) => s.kind))].sort();
+    const headClause = headKinds.length === 0
+      ? 'and that repeater itself is not flagged'
+      : `and that repeater is not marked degrading (its own card${headKinds.length === 1 ? '' : 's'}: ${headKinds.join(', ')})`;
     out.push({
       kind: 'edge-cluster', nodeId: rep, members, severity: 'warn', sinceMs: since, basis: 'measured',
       evidence: [
@@ -1718,7 +1727,7 @@ export function detectSymptoms(input: DetectInput, state: SymptomState): Symptom
         // REMEDY, shed as whole tokens; a count survives truncation intact.
         { label: 'degraded downstream', value: `${members.length} node(s)` },
       ],
-      narrative: `${members.length} nodes that all route through repeater #${rep} (${repName}) are degrading together while the rest of the mesh is healthy, and that repeater itself is not flagged — the shared dependency (its link, power, or placement) is the likely common cause, not each node individually. Check that repeater before touching the downstream devices.`,
+      narrative: `${members.length} nodes that all route through repeater #${rep} (${repName}) are degrading together while the rest of the mesh is healthy, ${headClause} — the shared dependency (its link, power, or placement) is the likely common cause, not each node individually. Check that repeater before touching the downstream devices.`,
     });
     for (const s of out) {
       if (s.nodeId != null && s.kind !== 'chatty-device' && s.kind !== 'edge-cluster' && members.includes(s.nodeId)) {

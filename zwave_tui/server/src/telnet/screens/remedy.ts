@@ -844,8 +844,9 @@ export function renderRemedy(ctx: ScreenCtx): string[] {
       const counts = (): string[] => [
         c.grey(`      timeouts ${eng.timeoutReady}/${eng.total}`),
         // v0.80.0: nodes no timeout detector can RATE (v0.82.0: under 20 sends
-        // in 10 min AND no 24 h missed-replies verdict — too few sends, asleep
-        // or Dead, listening flag unknown, or a clock stepped back) —
+        // in 10 min AND no 24 h missed-replies verdict — too few sends or
+        // half-hours with a send, sleeping, FLiRS or Dead, listening flag
+        // unknown, or a clock stepped back) —
         // `timeouts 33/39` alone read as 33 nodes judged. Its own field
         // beside the series it qualifies.
         ...(eng.timeoutWindowBlind > 0 ? [c.grey(`unmeasured ${eng.timeoutWindowBlind}`)] : []),

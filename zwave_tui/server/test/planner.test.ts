@@ -309,6 +309,16 @@ test('missed-replies: power-cycle first (physical), the path second, re-intervie
   }
 });
 
+test('edge-cluster: the plan says the shared repeater is not marked degrading, not that it looks fine (v0.82.0 review)', () => {
+  // The head can show a card of its own that does not mark it degrading
+  // (missed-replies among them), so "looks fine" would contradict that card.
+  const p = planFor(sym('edge-cluster', { nodeId: 10, members: [6, 7] }), node(10), ON);
+  const inspect = p.candidates.find((c) => /Inspect the shared upstream node/.test(c.title));
+  assert.ok(inspect, 'fixture guard: the inspect row');
+  assert.match(inspect.rationale, /— and that repeater itself is not marked degrading\./);
+  assert.doesNotMatch(inspect.rationale, /looks fine/);
+});
+
 test('missed-replies on a Long-Range node names no repeater in any title or rationale', () => {
   const p = planFor(sym('missed-replies', { nodeId: 300 }), node(300, { isLongRange: true }), ON);
   assert.match(p.candidates[1].title, /Long-Range is a direct link/);

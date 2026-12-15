@@ -2929,8 +2929,8 @@ class ZwaveDataImpl implements ZwaveData {
     // on a recent failed delivery instead. The two return-path detectors still
     // need a rate and still skip.) Since v0.82.0 a node counts only when no
     // timeout detector rates it: its 10-minute window too thin AND no 24 h
-    // missed-replies verdict (too few sends, asleep or Dead, listening flag
-    // unknown, or a clock stepped back). The verdict is the one the detector
+    // missed-replies verdict (too few sends or half-hours with a send,
+    // sleeping, FLiRS or Dead, listening flag unknown, or a clock stepped back). The verdict is the one the detector
     // reached on the tick whose symptoms are shown (missedReplyRated), not one
     // recomputed now against a roster polled since: a node it shows is never
     // also counted (review: a node read Dead between ticks was both).

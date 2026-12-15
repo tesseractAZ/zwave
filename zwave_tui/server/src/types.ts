@@ -241,7 +241,8 @@ export interface EngineStatus {
   timeoutReady: number;
   /** Nodes no timeout detector could rate this tick: the 10-minute window
    *  held fewer than the minimum transmissions AND missed-replies gives no
-   *  24 h verdict (too few sends, asleep or Dead, listening flag unknown, or
+   *  24 h verdict (too few sends or half-hours with a send, sleeping, FLiRS or Dead,
+   *  listening flag unknown, or
    *  a clock stepped back; v0.82.0). They are NOT clear — they are unmeasured. `weak-signal` falls back to a recent
    *  failed delivery (v0.67.0, v0.69.0). */
   timeoutWindowBlind: number;
