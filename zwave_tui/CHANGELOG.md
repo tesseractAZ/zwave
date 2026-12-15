@@ -81,8 +81,9 @@ instead.
 - When the shared repeater of an edge cluster shows a card of its own of a
   kind that does not mark a node degrading (`missed-replies` among them), the
   cluster's narrative names that card instead of saying the repeater is not
-  flagged, and its plan says the repeater is not marked degrading rather than
-  that it looks fine.
+  flagged.
+- Every edge-cluster plan says the repeater is not marked degrading rather
+  than that it looks fine.
 
 ### Changed — REMEDY
 

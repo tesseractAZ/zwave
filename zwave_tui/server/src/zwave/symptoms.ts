@@ -311,7 +311,7 @@ const MISSED_REPLY_IN_A_ROW = 2; // …the newest this many judged half-hours al
 const MISSED_REPLY_HEAVY_SHARE = 0.5; // …and the misses at the hold line per half-hour, or the newest MISSED_REPLY_IN_A_ROW closed judged ones each this share missed with every miss of the day in the newest run
 const MISSED_REPLY_CLEAR_IN_A_ROW = 3; // a raised one clears after this many answered in a row…
 const MISSED_REPLY_CLEAR_AFTER_MS = 6 * 60 * 60_000; // …the newest begun at least this long after the newest miss's half-hour began
-const MISSED_REPLY_RECENT_MS = 3 * 60 * 60_000; // to RAISE, the newest miss no older than this…
+const MISSED_REPLY_RECENT_MS = 3 * 60 * 60_000; // to RAISE, the newest miss's half-hour begun less than this ago…
 const MISSED_REPLY_RECENT_MARGIN_MS = 60 * 60_000; // …or than the sweep cadence plus this
 const RTT_Z = 4; // z-score over route-stratified baseline
 /**
@@ -751,8 +751,8 @@ function missedReplyEligible(node: NodeSnapshot): boolean {
 
 /** A fresh missed-replies breach (v0.82.0): enough misses, at a high enough
  *  share, spread over separate half-hours, the newest judged ones missed, the
- *  newest miss recent — within the larger of 3 h and the sweep cadence plus an
- *  hour — then either the hold's per-half-hour average at the line or the
+ *  half-hour of the newest miss begun recently — within the larger of 3 h and
+ *  the sweep cadence plus an hour — then either the hold's per-half-hour average at the line or the
  *  newest two closed judged half-hours each missing at least half their sends
  *  with every miss of the day in the newest run of misses
  *  (`missedReplyHeavyPair`), and the hold rule true on the same window. A raise never rests on one
