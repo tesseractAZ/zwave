@@ -749,6 +749,8 @@ test('ENGINE names missed-report, repeated-frames and missed-replies as not scor
       assert.match(row, /not scored/, `${cols}: ${kind} reason: "${row}"`);
       assert.match(row, /REMEDY/, `${cols}: ${kind} keeps its pointer: "${row}"`);
       assert.doesNotMatch(row, /outage|control arm/, `${cols}: ${kind} must not borrow node-down's reason: "${row}"`);
+      // 49-106 columns fit the middle form, not only the shortest (review: dropping it passed).
+      if (cols === 60 || cols === 80) assert.match(row, /see its REMEDY card/, `${cols}: ${kind}: "${row}"`);
     }
   }
   const wide = plain(renderEngine(ctx(200, 60)));
