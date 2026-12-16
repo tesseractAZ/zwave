@@ -36,12 +36,13 @@ instead.
   the newest miss began. Once raised, a device that loses its replies in
   pairs, with no answered traffic between its reads, stays raised at any read
   cadence. One whose replies come back clears by the evidence 6 to 6.5 hours
-  after its last missed reply, plus a settle span of 30 seconds (up to 4
-  minutes at a slow route_poll_interval), where something reads it every 30
-  minutes, 1, 1.5 or 2 hours, up to one read interval later at other cadences
-  or when the last miss's timeout was booked in the half-hour after its send,
-  and after three sweeps on a sweep slower than 2 hours; the share can clear
-  it sooner, once the misses that carried the average leave the day.
+  after its last missed reply, plus a settle span of 30 seconds and up to one
+  route_poll_interval for the engine's next tick (up to 6 minutes in all at
+  120 seconds), where something reads it every 30 minutes, 1, 1.5 or 2 hours,
+  up to one read interval later at other cadences or when the last miss's
+  timeout was booked in the half-hour after its send, and after three sweeps
+  on a sweep slower than 2 hours; the share can clear it sooner, once the
+  misses that carried the average leave the day.
 - Limits: the counters cannot tell a reply from a report, so a device that
   reports its state after each Set, or supervises its reports, and is switched
   between reads around the clock can keep it from raising; heavy traffic that
@@ -95,11 +96,12 @@ instead.
 
 ### Fixed — REMEDY overflow footer
 
-- The footer under a list too long for the screen no longer runs past 80
-  columns and gets cut mid-word once its counts reach three digits (it read
-  "…; ↑↓ to reach the"). It drops its guidance clause by clause, never
-  mid-word, and leaves out a count of zero, which read "▾0 more" with nothing
-  below. The fault dated from 0.25.0.
+- The footer under a list too long for the screen was cut mid-word, with no
+  ellipsis, whenever it did not fit: on terminals under 78 columns, and at 78
+  to 80 columns once its counts were long enough (at 80, once its two counts
+  together reached three digits, it read "…; ↑↓ to reach the"). It drops its
+  guidance clause by clause, never mid-word, and leaves out a count of zero,
+  which read "▾0 more" with nothing below. The fault dated from 0.25.0.
 
 ### Tests
 

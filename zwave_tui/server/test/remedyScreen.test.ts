@@ -156,9 +156,9 @@ test('M4: the overflow footer is a whole form at every width, and never counts z
   const FULL = ' — actionable first, then worst; ↑↓ to reach them';
   const SHORT = '; ↑↓ to reach them';
   const FORM = /^ {2}(?:▾ (\d+)|▴(\d+)|▴(\d+) ▾(\d+)) more symptoms? not shown(.*)$/;
-  for (const [n, cursor] of [[12, 11], [15, 3], [40, 20], [120, 110], [120, 0]] as const) {
+  for (const [n, cursor, rows] of [[12, 11, 24], [15, 3, 24], [40, 20, 24], [120, 110, 24], [120, 0, 24], [2, 1, 16], [12, 10, 24]] as const) {
     for (const cols of [40, 60, 80, 120]) {
-      const cx = ctx(cols, 24, many(n));
+      const cx = ctx(cols, rows, many(n));
       cx.view.remedyCursor = cursor;
       const lines = renderRemedy(cx).map((l) => l.replace(/\x1b\[[0-9;]*m/g, ''));
       const at = `${n} symptoms, cursor ${cursor}, ${cols} cols`;
@@ -176,6 +176,7 @@ test('M4: the overflow footer is a whole form at every width, and never counts z
       const below = Number(m[1] ?? m[4] ?? 0);
       const shown = lines.filter((l) => /^\s*(?:▶\s*)?WATCH\b/.test(l)).length;
       assert.equal(shown + above + below, n, `${at}: honest: ${shown} shown + ${above} above + ${below} below`);
+      assert.equal(/symptoms not/.test(footer), above + below !== 1, `${at}: singular only for one hidden: "${footer}"`);
     }
   }
 });
