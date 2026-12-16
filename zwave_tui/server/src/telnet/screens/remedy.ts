@@ -818,15 +818,20 @@ export function renderRemedy(ctx: ScreenCtx): string[] {
       // below is 0/0, which passes all three "fully graduated" comparisons —
       // so this used to render the green all-clear, asserting three graduated
       // series and a measurement band from zero observations. That is the state
-      // at boot, before the first roster poll returns.
+      // at boot, before the first roster poll returns. It said "the engine is
+      // running" and "normal for the first seconds" (v0.82.0 review): the
+      // engine has not ticked before a roster, and a roster poll that keeps
+      // failing holds this state for as long as it fails, so it names the
+      // last error instead, as OVERVIEW does.
       empty = 'no-nodes';
       body.push(c.cyan('    ◷ No nodes yet.'));
       body.push('');
       body.push(...para([
-        '    The engine is running but the roster is empty — nothing has been',
-        '    measured, so nothing can be diagnosed or cleared. This is normal',
-        '    for the first seconds after a restart.',
+        '    No roster has loaded yet, or it holds only the controller, so',
+        '    nothing has been measured, diagnosed or cleared.',
       ]).map((l) => c.grey(l)));
+      const err = data.lastError();
+      if (err) body.push(...wrapWords(`Last error: ${err}`, Math.max(8, W - 4)).map((l) => c.grey('    ' + l)));
     } else {
       // Which DETECTORS cannot judge every node in THIS band, and on how many.
       //

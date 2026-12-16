@@ -221,11 +221,14 @@ path, with reserved per-channel `bgRssi` fields (v0.13) — the interference
 watch (M6) and the controller-degraded detector read these.
 
 **Bounds, enforced not asserted** *(DR)*: on-disk format is genuinely columnar
-(parallel arrays per field per node); rtt rounded; all-quiet coarse buckets are
-omitted (a missing bucket = no fresh observations and no counter deltas, so
-the readings and delta sums the screens take from the tier are unchanged; only
-the sample and bucket counts behind DETAIL's Windows and History rows, and the
-spans measured from the first bucket, lose a quiet stretch after a restart). Honest
+(parallel arrays per field per node); rtt rounded; all-quiet coarse buckets
+older than a day are omitted (a missing bucket = no fresh observations and no
+counter deltas, so the readings and delta sums the screens take from the tier
+are unchanged; only the sample and bucket counts behind DETAIL's Windows and
+History rows, and the spans measured from the first bucket, lose a quiet
+stretch older than a day after a restart). Those of the last day are kept
+(v0.82.0, `SAMPLED_KEEP_MS`): missed-replies counts the half-hours of the day
+a node was sampled in, so an empty half-hour is a recorded one. Honest
 math (re-measured after the review caught the first estimate under-populating
 columns): worst case ≤ 80 KB/
 node serialized (fine 240×10 s + coarse 672×30 min, every column at maximal

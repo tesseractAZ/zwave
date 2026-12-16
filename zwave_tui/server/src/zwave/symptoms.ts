@@ -1308,6 +1308,9 @@ export function detectSymptoms(input: DetectInput, state: SymptomState): Symptom
           // misses than sends. Counted as sent, never "4 of 3" (review).
           const sends = Math.max(mw.tx, mw.timeouts);
           const pct = Math.min(100, Math.round((100 * mw.timeouts) / sends)); // multiply first: (23 / 40) * 100 is 57.49999…
+          // Never rounded into a claim (v0.74.1's honestPct rule, review): a
+          // share with a miss is never "0%", one with an answered send never "100%".
+          const pctText = pct === 0 && mw.timeouts > 0 ? '<1' : pct === 100 && mw.timeouts < sends ? '>99' : `${pct}`;
           const times = mw.timeouts === 1 ? 'once' : `${mw.timeouts} times`;
           const halves = mw.missedBuckets === 1 ? 'in one half-hour' : `in ${mw.missedBuckets} separate half-hours`;
           // The span the counts cover: a day only when every half-hour of it
@@ -1319,11 +1322,11 @@ export function detectSymptoms(input: DetectInput, state: SymptomState): Symptom
           out.push({
             kind: 'missed-replies', nodeId: id, severity: 'warn', sinceMs: since, basis: 'measured',
             evidence: [
-              { label: `missed replies (${span})`, value: `${mw.timeouts} of ${sends} acknowledged sends (${pct}%)` },
+              { label: `missed replies (${span})`, value: `${mw.timeouts} of ${sends} acknowledged sends (${pctText}%)` },
               { label: 'half-hours with a miss', value: `${mw.missedBuckets}; ${mw.answeredInARow > 1 ? `the newest ${mw.answeredInARow} answered` : mw.answeredInARow === 1 ? 'the newest was answered' : mw.missedInARow > 1 ? `newest ${mw.missedInARow} in a row` : 'the newest missed'}` },
               { label: `commands received (${span})`, value: `${mw.rx}` },
             ],
-            narrative: `${node.name} acknowledged ${sends} of the controller's transmissions ${spanText}, but ${times} the reply the driver waited for did not come in time (${pct}%), ${halves}. `
+            narrative: `${node.name} acknowledged ${sends} of the controller's transmissions ${spanText}, but ${times} the reply the driver waited for did not come in time (${pctText}%), ${halves}. `
               + 'Each of those requests was acknowledged, so it reached the device; what goes missing is the reply. '
               + 'The counters cannot tell whether a reply was never sent, was lost on the way back, or came too late. '
               + (mw.rx > 0
@@ -1724,18 +1727,29 @@ export function detectSymptoms(input: DetectInput, state: SymptomState): Symptom
   // Clear the dwell for any edge-cluster key that lost quorum, vanished, or was
   // superseded by a mesh event this tick — else a stale `since` would let a
   // re-formed cluster mature instantly (and the map would leak keys). A head
-  // OFF the roster is not judged (v0.82.0 review): its dwell is kept, as every
-  // per-node kind's is, so a roster blink of the head neither ends its cluster
-  // nor re-arms it on return; the data layer's eviction drops the key if the
-  // head never comes back. A mesh event still supersedes it.
+  // OFF the roster cannot be gated (v0.82.0 review), but its members are on
+  // the roster and judged: its dwell is kept while at least EDGE_MIN_MEMBERS
+  // degrading nodes still route through it, so a roster blink of the head
+  // neither ends a live cluster nor re-arms it on return, and a quorum lost
+  // meanwhile ends it as it would with the head present. The data layer's
+  // eviction drops the key if the head never comes back. A mesh event still
+  // supersedes it.
   {
     const onRoster = new Set(nodes.map((n) => n.nodeId));
+    const offRosterQuorum = (rep: number): boolean => {
+      let n = 0;
+      for (const node of nodes) {
+        if (node.isController || node.nodeId === rep || !degradingNow.get(node.nodeId)) continue;
+        if ([node.stats.lwr, node.stats.nlwr].some((rt) => rt != null && rt.repeaters.includes(rep))) n++;
+      }
+      return n >= EDGE_MIN_MEMBERS;
+    };
     const stale: string[] = [];
     for (const k of state.keys()) {
       if (!k.endsWith(EDGE_SUFFIX)) continue;
       const rep = Number(k.slice(0, -EDGE_SUFFIX.length));
       if (edgeReps.has(rep)) continue;
-      if (!meshEventId && !onRoster.has(rep)) continue; // the head is off the roster
+      if (!meshEventId && !onRoster.has(rep) && offRosterQuorum(rep)) continue; // head off the roster, members still a quorum through it
       stale.push(k);
     }
     for (const k of stale) state.delete(k);

@@ -581,6 +581,26 @@ test('an engine with an EMPTY roster does not render an all-clear (v0.43.1)', ()
   }
 });
 
+test('the empty-roster state claims no running engine and no normal timing, and names Home Assistant\'s last error when there is one (v0.82.0 review)', () => {
+  // It said "The engine is running but the roster is empty … This is normal for
+  // the first seconds after a restart." The engine has not ticked before a
+  // roster, the next frame said it had not run since start, and a roster poll
+  // failing with not_loaded held the paragraph for minutes.
+  const NONE = { enabled: true as const, ready: 0, total: 0, timeoutReady: 0, timeoutWindowBlind: 0, rttReady: 0, rttCeiling: 0, rssiReady: 0, band: 2, bands: 6, ran: false };
+  const at = (cols: number, err: string | null): string[] => {
+    const ctx = engCtx(cols, 30, NONE);
+    return renderRemedy({ ...ctx, data: { ...ctx.data, lastError: () => err } });
+  };
+  for (const cols of [60, 80, 120]) {
+    const quiet = plain(at(cols, null)).replace(/\s+/g, ' ');
+    assert.match(quiet, /◷ No nodes yet\. No roster has loaded yet, or it holds only the controller, so nothing has been measured, diagnosed or cleared\./, `${cols}`);
+    assert.doesNotMatch(quiet, /is running|first seconds|Last error/, `${cols}: no running engine, no timing, no error line without an error`);
+    const failing = at(cols, 'not_loaded');
+    assert.match(plain(failing).replace(/\s+/g, ' '), /cleared\. Last error: not_loaded/, `${cols}: the last error follows`);
+    for (const l of failing) assert.ok(plain([l]).length <= cols, `${cols}: fits`);
+  }
+});
+
 test('the self-heal rate carries its OWN n and node count (v0.44.0)', () => {
   // "vs 20% self-heal" shipped as a bare percentage beside an action arm that
   // carried n≈ and provenance. Four episodes on one flapping node and four on
@@ -1497,7 +1517,7 @@ test('every empty state, its ceiling note and the all-clear headline are whole a
     assert.match(clear.text, /\(rssi (is )?short on 2[:—]/, `${W}: the rssi note is a whole form: ${clear.text}`);
     for (const l of clear.lines) assert.doesNotMatch(l, /graduated timeout a$|rtt bas$|— th$/, `${W}: no line ends mid-word: "${l}"`);
     assert.match(words(W, OFF).text, /The symptom engine is not running on this install \(no baselines store configured\), so nothing is being diagnosed\./, `${W}: disabled`);
-    assert.match(words(W, NONE).text, /The engine is running but the roster is empty — nothing has been measured, so nothing can be diagnosed or cleared\. This is normal for the first seconds after a restart\./, `${W}: no nodes`);
+    assert.match(words(W, NONE).text, /No roster has loaded yet, or it holds only the controller, so nothing has been measured, diagnosed or cleared\./, `${W}: no nodes`);
     assert.match(words(W, LEARN).text, CEILING, `${W}: learning`);
     assert.match(words(W, PARTIAL).text, CEILING, `${W}: partial`);
   }

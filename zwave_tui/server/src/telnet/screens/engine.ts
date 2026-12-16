@@ -467,6 +467,15 @@ export function renderEngine(ctx: ScreenCtx): string[] {
   const open = data.openEpisodes() ?? null;
   if (open == null) {
     push('  ' + c.grey('◷ no outcome ledger — the learning loop is off.'));
+  } else if (open.length === 0 && data.engineStatus().ran === false) {
+    // Before the engine's first tick since start nothing has been judged, so
+    // an empty ledger is not yet the healthy steady state (v0.82.0 review).
+    push('  ' + c.grey(pick(view.cols - 2, [
+      '○ no open episodes — the engine has not ticked since start, so nothing is judged yet.',
+      '○ no open episodes — the engine has not ticked since start.',
+      '○ no open episodes — no engine tick since start.',
+      '○ no open episodes.',
+    ])));
   } else if (open.length === 0) {
     // Two forms (v0.52.0). At the modal 80 columns the long one came back as
     // `...(this is the healthy steady stat` — `push` blind-truncates, and a

@@ -1925,10 +1925,17 @@ class ZwaveDataImpl implements ZwaveData {
     // A node off the roster is not judged at all, so its logged symptoms are
     // kept, not cleared: none ended (v0.82.0 review: an excluded node, a
     // roster blink and a replace_failed_node gap each logged "cleared"). Its
-    // eviction drops them silently, as a device swap does.
+    // eviction drops them silently, as a device swap does. An edge cluster is
+    // judged on its members, which are on the roster: the detector keeps an
+    // off-roster head's dwell only while they still make a quorum through it,
+    // so the Log follows the detector and logs the end when it drops the key.
     const unjudged = new Set(held.map((h) => h.key));
     const onRoster = new Set(this.lastNodes.map((n) => n.nodeId));
-    for (const [k, was] of this.loggedSymptomKeys) if (was.nodeId != null && !onRoster.has(was.nodeId)) unjudged.add(k);
+    for (const [k, was] of this.loggedSymptomKeys) {
+      if (was.nodeId == null || onRoster.has(was.nodeId)) continue;
+      if (was.kind === 'edge-cluster' && !this.symptomState.has(k)) continue;
+      unjudged.add(k);
+    }
     const { next, events } = diffSymptomLog(this.loggedSymptomKeys, symptoms, unjudged, expired);
     this.loggedSymptomKeys = next;
     for (const e of events) this.pushEvent('net', e.severity, 'symptom', e.nodeId, e.text);

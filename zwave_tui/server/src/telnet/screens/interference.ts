@@ -430,6 +430,10 @@ export function renderInterference(ctx: ScreenCtx): string[] {
     // reading "1 node degraded, but not correlated into a mesh event."
     // Not correlated is not the same as nothing wrong.
     push('  ' + c.grey('· ') + c.grey(iv.correlated.narrative));
+  } else if (data.engineStatus().ran === false) {
+    // Nothing is judged before the engine's first tick since start, so the
+    // empty symptom list is no all-clear (v0.82.0 review, as on REMEDY).
+    push('  ' + c.cyan('◷ ') + c.grey('Not judged yet — no engine tick since start.'));
   } else {
     push('  ' + c.green('✓ ') + c.grey(iv.correlated.narrative));
   }

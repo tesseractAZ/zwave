@@ -20,6 +20,7 @@ function data(iv: InterferenceView): DataProvider {
   return {
     interference: () => iv, controller: () => ctrl,
     lastError: () => null, lastUpdated: () => now - 1000, ready: () => true,
+    engineStatus: () => ({ ran: true }),
   } as unknown as DataProvider;
 }
 const mkView = (cols: number, rows: number): ViewState =>

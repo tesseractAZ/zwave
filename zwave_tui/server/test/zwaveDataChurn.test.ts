@@ -26,6 +26,8 @@ import { createEvidenceStore, COARSE_BUCKET_MS, type CoarseBucket, type Evidence
 import { renderRemedy } from '../src/telnet/screens/remedy';
 import { renderDetail } from '../src/telnet/screens/detail';
 import { renderEngine } from '../src/telnet/screens/engine';
+import { renderController } from '../src/telnet/screens/controller';
+import { renderInterference } from '../src/telnet/screens/interference';
 import { mockData, mkView, mkNode } from './_logHelpers';
 import type { DataProvider, Symptom } from '../src/types';
 import type { AutoPingSnapshot } from '../src/zwave/autoPing';
@@ -5574,14 +5576,14 @@ test('a not-ready node on the roster is judged: its missed-replies end is logged
   } finally { r.done(); }
 });
 
-test('an eviction drops only the evicted node\'s logged keys, every kind of them: node 70 is untouched by node 7\'s, and a device on 7\'s freed id inherits no edge cluster (v0.82.0 review)', async () => {
+test('an eviction drops only the evicted node\'s logged keys, every kind of them: node 70 is untouched by node 7\'s, and a device on 7\'s freed id inherits none of them (v0.82.0 review)', async () => {
   const r = await offRosterRig();
   try {
     r.priv.lastNodes = r.listening();
     r.priv.runEngine(r.T0);
     r.priv.runEngine(r.T0 + 6 * 60_000);
     assert.deepEqual(r.lines(70), ['onset missed-replies'], 'fixture guard: 70 raised and logged');
-    r.priv.loggedSymptomKeys.set('7:edge-cluster', { severity: 'warn', nodeId: 7, kind: 'edge-cluster' });
+    r.priv.loggedSymptomKeys.set('7:s2-desync', { severity: 'warn', nodeId: 7, kind: 's2-desync' });
     rosterNodes = [r.NODE70];
     await r.poll();
     r.priv.runEngine(r.T0 + 7 * 60_000);
@@ -5600,6 +5602,92 @@ test('an eviction drops only the evicted node\'s logged keys, every kind of them
     await r.poll();
     r.priv.lastNodes = r.listening();
     r.priv.runEngine(r.T0 + 9 * 60_000);
-    assert.deepEqual(r.lines(7), ['onset missed-replies'], 'no edge-cluster cleared for the new device');
+    assert.deepEqual(r.lines(7), ['onset missed-replies'], 'no s2-desync cleared for the new device');
   } finally { r.done(); }
+});
+
+test('an edge cluster whose head is off the roster is judged on its members: no line while they still degrade through it, and its end is logged on the tick they recover, not at the head\'s return (v0.82.0 review)', async () => {
+  // The Log kept every off-roster node's keys unjudged, an edge cluster's too,
+  // though its members are on the roster and judged: once the detector let a
+  // head's dwell go with its members recovered, the Log still held the key
+  // and wrote "edge-cluster cleared" only when the head came back.
+  const r = await offRosterRig();
+  try {
+    r.shapes.set(7, []);
+    r.shapes.set(70, []);
+    let per: Partial<EvidenceSample> = { dTx: 100, dTimeout: 40 };
+    let at = r.T0;
+    const sample = (t: number): EvidenceSample => ({
+      t, dTx: 100, dTimeout: 0, dDropTx: 0, dRx: 5, dFlaps: 0, dRouteChanges: 0, dS2Resync: 0, fresh: true,
+      rtt: 30, rssi: -60, rateKbps: 100, routeKey: 'r20', status: NodeStatus.Alive,
+      lastSeen: null, isListening: true, isFrequentListening: null, ...per,
+    });
+    (r.priv.evidenceStore as unknown as { forNode: (id: number) => EvidenceSample[] }).forNode = (id) =>
+      (id === 7 || id === 70 ? Array.from({ length: 13 }, (_, i) => sample(at - (12 - i) * 60_000)) : []);
+    const via20 = { repeaters: [20], protocolDataRate: 3, rssi: -60, repeaterRSSI: [], routeFailedBetween: null };
+    const members = () => r.listening().map((n) => (n.nodeId === 7 || n.nodeId === 70 ? { ...n, stats: { ...n.stats, lwr: via20, nlwr: null } } : n));
+    const state = (r.zd as unknown as { symptomState: Map<string, { since: number; lastSeen: number; hits: number }> }).symptomState;
+    // A cluster at head #20, shown and logged before #20 left the roster.
+    state.set('20:edge-cluster', { since: r.T0 - 10 * 60_000, lastSeen: r.T0 - 60_000, hits: 10 });
+    r.priv.loggedSymptomKeys.set('20:edge-cluster', { severity: 'warn', nodeId: 20, kind: 'edge-cluster' });
+    r.priv.lastNodes = members();
+    assert.equal(r.priv.lastNodes.some((n) => n.nodeId === 20), false, 'fixture guard: the head is off the roster');
+    r.priv.runEngine(at);
+    assert.equal(state.get('20:edge-cluster')?.since, r.T0 - 10 * 60_000, 'both members still degrade through #20: the dwell is kept');
+    assert.deepEqual(r.lines(20), [], 'nothing ended: no line');
+    assert.deepEqual(r.keysOf(20), ['20:edge-cluster'], 'still logged');
+    per = { dTx: 100, dTimeout: 0 };
+    at = r.T0 + 60_000;
+    r.priv.runEngine(at);
+    assert.equal(state.has('20:edge-cluster'), false, 'fixture guard: the members recovered, the detector let it go');
+    assert.deepEqual(r.lines(20), ['edge-cluster cleared'], 'its end is logged on the tick the members recover');
+    assert.deepEqual(r.keysOf(20), []);
+  } finally { r.done(); }
+});
+
+test('before the engine\'s first tick since start no screen draws an all-clear mark: CONTROLLER, INTERFERENCE and ENGINE say nothing is judged yet, as REMEDY does, through the real provider (v0.82.0 review)', async () => {
+  // Each keyed its all-clear on an empty symptom list, which before the first
+  // tick is empty because nothing was judged: "✓ no mesh-scoped symptoms open"
+  // and "✓ No correlated mesh degradation." beside REMEDY's "Not judged yet".
+  const ha = fakeHa();
+  const dir = mkdtempSync(join(tmpdir(), 'zwtui-pretick-'));
+  const zd = await bootedZwaveData(ha, {
+    refreshMs: 60_000, routePollMs: 60_000, evidenceSampleMs: 60_000,
+    evidencePath: join(dir, 'evidence.json'), baselinesPath: join(dir, 'baselines.json'),
+    outcomesPath: join(dir, 'outcomes.json'), driverWsUrl: null,
+  });
+  const tdp = createTuiDataProvider({ zwaveData: buildZwaveDataSource(zd as never), refreshMs: 60_000, log: () => {} } as never);
+  try {
+    await waitFor(() => zd.snapshot().some((n: NodeSnapshot) => n.nodeId === 7), 4000);
+    const nodes = zd.snapshot();
+    const render = (fn: (ctx: never) => string[], screen: string, cols: number, rows: number): string =>
+      fn({ view: mkView({ screen, cols, rows }), data: tdp.provider, visibleNodes: nodes, filtering: false, actionsEnabled: true } as never)
+        .map((l) => l.replace(/\x1b\[[0-9;]*m/g, '')).join('\n');
+    const screens = () => ({
+      controller: render(renderController as never, 'controller', 200, 60),
+      interference: render(renderInterference as never, 'interference', 120, 40),
+      engine: render(renderEngine as never, 'engine', 80, 40),
+      remedy: render(renderRemedy as never, 'remedy', 80, 30),
+    });
+    assert.equal(tdp.provider.engineStatus().ran, false, 'fixture guard: the roster is in and no tick has run');
+    const pre = screens();
+    assert.match(pre.remedy, /◷ Not judged yet/, 'fixture guard: REMEDY says so');
+    assert.match(pre.controller, /◷ not judged yet — no engine tick since start/);
+    assert.doesNotMatch(pre.controller, /✓ no mesh-scoped symptoms open/);
+    assert.match(pre.interference, /◷ Not judged yet — no engine tick since start\./);
+    assert.doesNotMatch(pre.interference, /✓ No correlated mesh degradation/);
+    assert.match(pre.engine, /○ no open episodes — the engine has not ticked since start\./);
+    assert.doesNotMatch(pre.engine, /healthy steady state/);
+    // One tick with nothing on the mesh: the all-clear marks are earned.
+    (zd as unknown as { runEngine: (now: number) => void }).runEngine(Date.now());
+    assert.equal(tdp.provider.engineStatus().ran, true, 'fixture guard: ticked');
+    const post = screens();
+    assert.match(post.controller, /✓ no mesh-scoped symptoms open/);
+    assert.match(post.interference, /✓ No correlated mesh degradation\./);
+    assert.match(post.engine, /healthy steady state/);
+  } finally {
+    tdp.stop();
+    zd.stop();
+    rmSync(dir, { recursive: true, force: true });
+  }
 });

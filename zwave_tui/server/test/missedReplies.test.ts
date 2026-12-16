@@ -631,6 +631,23 @@ test('missed-replies: the evidence percentage rounds a half up (review: 23 of 40
   assert.match(s.narrative ?? '', /\(58%\)/);
 });
 
+test('missed-replies: the evidence percentage never rounds into a claim — a share with a miss is never "0%", one with an answered send never "100%" (review)', () => {
+  // Plain rounding printed "1 of 286 acknowledged sends (0%)" on a held card
+  // and "199 of 200 … (100%)" beside "1 command from it reached the controller".
+  const held = mr(detectSymptoms(input(T, { 16: ring(bucket(0, { tx: 4, rx: 4 }), bucket(1, { tx: 6, to: 1, rx: 5 }),
+    ...Array.from({ length: 46 }, (_, i) => bucket(i + 2, { tx: 6, rx: 6 }))) }), new Map([[KEY, matured()]])));
+  assert.equal(held?.evidence[0].value, '1 of 286 acknowledged sends (<1%)', 'held on its newest half-hour\'s own share');
+  assert.match(held?.narrative ?? '', /did not come in time \(<1%\)/);
+  const fresh = raises(ring(...Array.from({ length: 33 }, (_, i) => bucket(i + 1, { tx: 6, to: 6 })), bucket(34, { tx: 2, to: 1, rx: 1 })));
+  assert.equal(fresh?.evidence[0].value, '199 of 200 acknowledged sends (>99%)');
+  assert.match(fresh?.narrative ?? '', /did not come in time \(>99%\)/);
+  // Every one missed is still "100%", and a share that rounds inside the ends is a number.
+  const all = raises(ring(...Array.from({ length: 4 }, (_, i) => bucket(i + 1, { tx: 50, to: 50 }))));
+  assert.equal(all?.evidence[0].value, '200 of 200 acknowledged sends (100%)');
+  const near = raises(ring(...Array.from({ length: 4 }, (_, i) => bucket(i + 1, { tx: 50, to: 50 })), bucket(5, { tx: 1, rx: 1 }), bucket(6, { tx: 1, rx: 1 })));
+  assert.equal(near?.evidence[0].value, '200 of 202 acknowledged sends (99%)', 'rounds to 99: a number, not ">99"');
+});
+
 test('missed-replies window: the gate counts half-hours with a send or a miss, so a timeout booked after its send does not blind it (review)', () => {
   // A burst of four reads, three timed out at once, the fourth's timeout
   // booked in the next half-hour; one earlier read missed.

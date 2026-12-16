@@ -480,6 +480,79 @@ test('EDGE-CLUSTER: a head off the roster is not judged — its dwell is kept an
   assert.equal(meshState.has('10:edge-cluster'), false, 'superseded by the mesh event though its head is off the roster');
 });
 
+test('EDGE-CLUSTER: an off-roster head keeps its dwell only while its members still make a quorum through it — members that recover while it is away end the cluster, so one re-formed before it is back re-arms from a fresh since (v0.82.0 review)', () => {
+  // The off-roster exemption kept the key whatever the members did, so a
+  // cluster that ended and re-formed while its head was away matured on the
+  // head's return tick from the first episode's since, with no Log line.
+  const head = node(10, { stats: st([]) });
+  const run = (ids: number[]) => {
+    const members = ids.map((i) => node(i, { stats: st([10]) }));
+    const inp = (now: number, withHead: boolean, per: (id: number) => Partial<EvidenceSample>) => input({
+      nodes: [node(1), ...(withHead ? [head] : []), ...members],
+      recent: new Map<number, EvidenceSample[]>([[10, window(now, 12, OK)], ...ids.map((i) => [i, window(now, 12, per(i))] as [number, EvidenceSample[]])]),
+      now,
+    });
+    const state: SymptomState = new Map();
+    const first = settle((n) => inp(n, true, () => BAD), state, T, 8).find((s) => s.kind === 'edge-cluster');
+    assert.ok(first, `${ids}: fixture guard, matured`);
+    return { inp, state, since: first.sinceMs };
+  };
+  // Three members recover while the head is away: the key goes on that tick.
+  {
+    const { inp, state, since } = run([6, 7, 8]);
+    detectSymptoms(inp(T + 9 * MIN, false, () => BAD), state);
+    assert.equal(state.get('10:edge-cluster')?.since, since, 'fixture guard: kept while all three still degrade through it');
+    detectSymptoms(inp(T + 10 * MIN, false, () => OK), state);
+    assert.equal(state.has('10:edge-cluster'), false, 'members recovered with the head away: the cluster ended');
+    detectSymptoms(inp(T + 11 * MIN, false, () => BAD), state);
+    assert.equal(state.has('10:edge-cluster'), false, 'nothing re-arms a cluster whose head is off the roster');
+    const back = detectSymptoms(inp(T + 12 * MIN, true, () => BAD), state);
+    assert.equal(back.filter((s) => s.kind === 'edge-cluster').length, 0, 'the head back: a fresh dwell, not shown at once');
+    assert.equal(state.get('10:edge-cluster')?.since, T + 12 * MIN, 're-armed from the return tick');
+    const shown = settle((n) => inp(n, true, () => BAD), state, T + 13 * MIN, 5).find((s) => s.kind === 'edge-cluster');
+    assert.equal(shown?.sinceMs, T + 12 * MIN, 'shown after its own dwell, from its fresh since');
+  }
+  // Two members, one recovering for a single tick, is below the quorum of two.
+  {
+    const { inp, state, since } = run([6, 7]);
+    detectSymptoms(inp(T + 9 * MIN, false, () => BAD), state);
+    assert.equal(state.get('10:edge-cluster')?.since, since, 'fixture guard: two still degrading make the quorum');
+    detectSymptoms(inp(T + 10 * MIN, false, (id) => (id === 7 ? OK : BAD)), state);
+    assert.equal(state.has('10:edge-cluster'), false, 'one of two recovered: below the quorum, the key goes');
+  }
+  // Two of three still degrading keep it: the quorum, not every member.
+  {
+    const { inp, state, since } = run([6, 7, 8]);
+    detectSymptoms(inp(T + 9 * MIN, false, (id) => (id === 8 ? OK : BAD)), state);
+    assert.equal(state.get('10:edge-cluster')?.since, since, 'two of three through the head still make a quorum');
+    const back = detectSymptoms(inp(T + 10 * MIN, true, (id) => (id === 8 ? OK : BAD)), state).find((s) => s.kind === 'edge-cluster');
+    assert.equal(back?.sinceMs, since, 'the head back: the cluster goes on from its first since');
+  }
+  // Only nodes routed through THIS head count: a degrading node behind another
+  // repeater does not make up the quorum of one that lost a member.
+  {
+    const { inp, state, since } = run([6, 7]);
+    const other = node(9, { stats: st([11]) });
+    const withOther = (now: number, per: (id: number) => Partial<EvidenceSample>) => {
+      const base = inp(now, false, per);
+      return { ...base, nodes: [...base.nodes, other], recent: (id: number) => (id === 9 ? window(now, 12, BAD) : base.recent(id)),
+        latest: (id: number) => (id === 9 ? window(now, 12, BAD).at(-1) : base.latest(id)) };
+    };
+    detectSymptoms(withOther(T + 9 * MIN, () => BAD), state);
+    assert.equal(state.get('10:edge-cluster')?.since, since, 'fixture guard: kept with both members degrading');
+    detectSymptoms(withOther(T + 10 * MIN, (id) => (id === 7 ? OK : BAD)), state);
+    assert.equal(state.has('10:edge-cluster'), false, 'node 9 routes through #11, not #10: below the quorum, the key goes');
+  }
+  // The quorum keeps only an OFF-roster head's key: a head on the roster that
+  // starts degrading itself fails the gate and loses it, members or not.
+  {
+    const { inp, state } = run([6, 7, 8]);
+    const sick = (now: number) => { const b = inp(now, true, () => BAD); return { ...b, recent: (id: number) => (id === 10 ? window(now, 12, BAD) : b.recent(id)), latest: (id: number) => (id === 10 ? window(now, 12, BAD).at(-1) : b.latest(id)) }; };
+    assert.equal(detectSymptoms(sick(T + 9 * MIN), state).filter((s) => s.kind === 'edge-cluster').length, 0, 'fixture guard: a degrading head heads no cluster');
+    assert.equal(state.has('10:edge-cluster'), false, 'on the roster: the key goes though three members still degrade through it');
+  }
+});
+
 test('EDGE-CLUSTER: a mesh-wide event SUPPRESSES the cluster (mesh owns the story)', () => {
   // 8 degrading dependents through #10 → broad enough to trip the mesh gate; the
   // cluster yields and the members subsume under the mesh event, not the cluster.
