@@ -60,6 +60,10 @@ instead.
   episode on the node can still owe some). It does not count toward a mesh
   event, though a mesh event or an edge cluster folds it under itself, as it
   does a return-path symptom, and it raises no summons.
+- Its counts state the span they cover: "in the last 24 hours" and "(24h)"
+  only when every half-hour of the day was recorded; on a younger store (a
+  fresh install, a reset, add-on downtime) they read "in the N recorded
+  half-hours of the last 24 hours" and "(N recorded half-hours)".
 - REMEDY shows three steps: a power-cycle, then the path, then a re-interview,
   blocked while replies go missing. The power-cycle step's first line is a
   value refresh from the Actions menu, which shows at once whether replies
@@ -77,8 +81,16 @@ instead.
   clock stepped back). On a quiet mesh it had counted almost every node. It
   reads the verdicts of the engine tick whose symptoms are shown, so a node
   shown with `missed-replies` is never also counted.
-- REMEDY's unmeasured lines read "not rated — too quiet, asleep or Dead" where
-  they read "too quiet in 10 min to rate".
+- REMEDY's unmeasured lines name the causes, "too quiet, asleep or Dead"
+  ("not rated — too quiet, asleep or Dead" where the width allows; the
+  all-clear's count reads "not rated on timeouts — too quiet, asleep or
+  Dead"), where they read "too quiet in 10 min" or "too little traffic in 10
+  min".
+- Before the engine's first tick after a start, REMEDY counts no node as
+  unmeasured and reads `timeout: none rated yet — waiting for the first roster
+  and engine tick`. The count reads that tick's verdicts, so before it the
+  count held every quiet listening node, then fell at the tick with nothing
+  changed. Home Assistant already waited for the tick.
 
 ### Changed — edge-cluster
 
@@ -118,6 +130,11 @@ instead.
   `missed-replies` a day without a verdict, an `s2-desync` a whole window
   through a dark lane) is logged `withdrawn unjudged — its hold ran out with
   no verdict`, not `cleared`: nothing saw it end.
+- A node off the roster (excluded, removed, a roster blink, the gap of a
+  `replace_failed_node`) is not judged, so its logged symptoms are kept, not
+  logged `cleared`; its eviction drops them without a line, as a device swap
+  does, beside `node N left the network`. Through 0.81.0 each was logged
+  `<kind> cleared`.
 
 ### Fixed — REMEDY overflow footer
 
@@ -131,7 +148,7 @@ instead.
 
 ### Tests
 
-- __TESTS__ tests. __MUTANTS__ mutation-harness entries (19 labelled equivalent).
+- __TESTS__ tests. __MUTANTS__ mutation-harness entries (21 labelled equivalent).
 
 ## 0.81.0
 

@@ -681,6 +681,11 @@ export interface MissedReplyWindow {
   newestMissAt: number | null;
   /** Start of the newest answered bucket. */
   newestAnsweredAt: number | null;
+  /** Half-hours in the window the add-on recorded (a bucket exists when the
+   *  node was sampled in it); 48 is the whole day. The served text says "the
+   *  last 24 hours" only then (v0.82.0 review: on a younger store it stated a
+   *  day's total for the hours it held). */
+  recordedBuckets: number;
 }
 export function missedReplyScan(buckets: readonly CoarseBucket[], now: number, settleMs = PROBE_ANSWER_SPAN_MS): MissedReplyWindow | null {
   let tx = 0;
@@ -698,10 +703,12 @@ export function missedReplyScan(buckets: readonly CoarseBucket[], now: number, s
   let newestShare: number | null = null;
   let heavyInARow = 0;
   let heavyRun = true;
+  let recordedBuckets = 0;
   for (let i = buckets.length - 1; i >= 0; i--) {
     const b = buckets[i];
     if (b.t0 > now) return null; // the clock stepped back
     if (now - b.t0 >= MISSED_REPLY_WINDOW_MS) break;
+    recordedBuckets += 1;
     tx += b.dTx;
     timeouts += b.dTimeout;
     rx += b.dRx;
@@ -728,7 +735,7 @@ export function missedReplyScan(buckets: readonly CoarseBucket[], now: number, s
     else streak = 'done';
   }
   if (tx === 0) return null;
-  return { tx, timeouts, rx, missedBuckets, activeBuckets, missedInARow, answeredInARow, judgedBuckets, missShareSum, newestShare: newestShare ?? 0, heavyInARow, newestMissAt, newestAnsweredAt };
+  return { tx, timeouts, rx, missedBuckets, activeBuckets, missedInARow, answeredInARow, judgedBuckets, missShareSum, newestShare: newestShare ?? 0, heavyInARow, newestMissAt, newestAnsweredAt, recordedBuckets };
 }
 export function missedReplyWindow(buckets: readonly CoarseBucket[], now: number, settleMs = PROBE_ANSWER_SPAN_MS): MissedReplyWindow | null {
   const w = missedReplyScan(buckets, now, settleMs);
@@ -1296,14 +1303,20 @@ export function detectSymptoms(input: DetectInput, state: SymptomState): Symptom
           const pct = Math.min(100, Math.round((100 * mw.timeouts) / sends)); // multiply first: (23 / 40) * 100 is 57.49999…
           const times = mw.timeouts === 1 ? 'once' : `${mw.timeouts} times`;
           const halves = mw.missedBuckets === 1 ? 'in one half-hour' : `in ${mw.missedBuckets} separate half-hours`;
+          // The span the counts cover: a day only when every half-hour of it
+          // was recorded (a fresh install, a reset store, add-on downtime).
+          const whole = mw.recordedBuckets >= MISSED_REPLY_WINDOW_MS / COARSE_BUCKET_MS;
+          const rec = mw.recordedBuckets === 1 ? 'one recorded half-hour' : `${mw.recordedBuckets} recorded half-hours`;
+          const span = whole ? '24h' : rec;
+          const spanText = whole ? 'in the last 24 hours' : `in the ${rec} of the last 24 hours`;
           out.push({
             kind: 'missed-replies', nodeId: id, severity: 'warn', sinceMs: since, basis: 'measured',
             evidence: [
-              { label: 'missed replies (24h)', value: `${mw.timeouts} of ${sends} acknowledged sends (${pct}%)` },
+              { label: `missed replies (${span})`, value: `${mw.timeouts} of ${sends} acknowledged sends (${pct}%)` },
               { label: 'half-hours with a miss', value: `${mw.missedBuckets}; ${mw.answeredInARow > 1 ? `the newest ${mw.answeredInARow} answered` : mw.answeredInARow === 1 ? 'the newest was answered' : mw.missedInARow > 1 ? `newest ${mw.missedInARow} in a row` : 'the newest missed'}` },
-              { label: 'commands received (24h)', value: `${mw.rx}` },
+              { label: `commands received (${span})`, value: `${mw.rx}` },
             ],
-            narrative: `${node.name} acknowledged ${sends} of the controller's transmissions in the last 24 hours, but ${times} the reply the driver waited for did not come in time (${pct}%), ${halves}. `
+            narrative: `${node.name} acknowledged ${sends} of the controller's transmissions ${spanText}, but ${times} the reply the driver waited for did not come in time (${pct}%), ${halves}. `
               + 'Each of those requests was acknowledged, so it reached the device; what goes missing is the reply. '
               + 'The counters cannot tell whether a reply was never sent, was lost on the way back, or came too late. '
               + (mw.rx > 0

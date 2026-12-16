@@ -362,6 +362,28 @@ test('registry loads (v0.79.5): a replace by another product while everything ru
   });
 });
 
+test('registry loads (v0.82.0 review): an engine tick while a replaced node is off the roster (its security bootstrap) logs nothing cleared for the failed device either', async () => {
+  // The node was not judged at all in the gap: diffSymptomLog keeps an
+  // off-roster node's logged symptoms. Through the review the tick in the gap
+  // logged "node-down cleared", against the swap's "none ended".
+  const s = baseSim();
+  await withSim(s, async (r) => {
+    raise(r, 60);
+    s.zw.removeNode(60, 'replaced');
+    await r.poll();
+    assert.ok(!r.zd.snapshot().some((x) => x.nodeId === 60), 'fixture guard: off the roster');
+    assert.equal(r.tick(60), false, 'fixture guard: nothing shown for it in the gap');
+    assert.equal(r.cleared(60), false, 'the gap tick logs nothing cleared');
+    s.zw.addPending(60);
+    await r.poll();
+    s.zw.interview(60, P3, 4);
+    await r.poll();
+    assert.equal(r.swaps(60), 1, 'fixture guard: the swap is acted on');
+    assert.equal(r.tick(60), false, 'the failed device\'s node-down is not carried onto the replacement');
+    assert.equal(r.cleared(60), false, 'nor logged as cleared after the swap');
+  });
+});
+
 test('registry loads (v0.79.5): every node reading ready again in one poll (a driver restart) is one load; a node whose ready flaps costs one load a minute at most — a change inside the spacing waits for the first poll past it', async () => {
   const s = baseSim();
   await withSim(s, async (r) => {

@@ -81,6 +81,31 @@ test('missed-replies raises on the node-16 shape: 72 sent, 48 missed, 18 of 18 h
   assert.doesNotMatch(s.narrative, /no frame/i, 'the acknowledgements did arrive');
 });
 
+test('missed-replies: its counts say "the last 24 hours" only when every half-hour of the day was recorded (v0.82.0 review)', () => {
+  // A store younger than a day (a fresh install, a reset, add-on downtime) holds
+  // fewer half-hours: the card stated a day's total for the hours it held.
+  const sparse = new Set(node16().map((b) => b.t0));
+  const filler = (skip: number[]) => Array.from({ length: 48 }, (_, k) => k).filter((k) => !skip.includes(k)).map((k) => bucket(k)).filter((b) => !sparse.has(b.t0));
+  const whole = raises(ring(...node16(), ...filler([])));
+  assert.ok(whole, 'fixture guard: raised');
+  assert.deepEqual(whole.evidence.map((e) => e.label), ['missed replies (24h)', 'half-hours with a miss', 'commands received (24h)']);
+  assert.match(whole.narrative, /acknowledged 72 of the controller's transmissions in the last 24 hours, but 48 times/);
+  // One half-hour unrecorded, and one a day old (outside the window): 47.
+  const short = raises(ring(bucket(48), ...node16(), ...filler([46])));
+  assert.ok(short, 'fixture guard: raised');
+  assert.deepEqual(short.evidence.map((e) => e.label), ['missed replies (47 recorded half-hours)', 'half-hours with a miss', 'commands received (47 recorded half-hours)']);
+  assert.match(short.narrative, /acknowledged 72 of the controller's transmissions in the 47 recorded half-hours of the last 24 hours, but 48 times/);
+  assert.doesNotMatch(short.narrative, /in the last 24 hours/);
+  // The live shape as the fixture holds it: only its 18 half-hours.
+  assert.equal(raises(node16())?.evidence[0].label, 'missed replies (18 recorded half-hours)');
+  // A raised one judged on one recorded half-hour.
+  const state: SymptomState = new Map([[KEY, matured()]]);
+  const one = mr(detectSymptoms(input(T, { 16: ring(bucket(1, { tx: 2, to: 2 })) }), state));
+  assert.ok(one, 'fixture guard: held up on one half-hour');
+  assert.equal(one.evidence[0].label, 'missed replies (one recorded half-hour)');
+  assert.match(one.narrative, /transmissions in the one recorded half-hour of the last 24 hours, but/);
+});
+
 test('missed-replies does not raise before the dwell', () => {
   assert.equal(mr(detectSymptoms(input(T, { 16: node16() }), new Map())), undefined);
 });
@@ -658,6 +683,13 @@ test('missed-replies: after the clock steps back, a raised one is held, then sho
   assert.equal(armingNodes(state, back + 10_000).has(16), true, 'judged now: in the quarantine');
   detectSymptoms(input(back + 20_000, {}), state);
   assert.deepEqual(heldSymptoms(state).map((h) => h.key), [KEY], 'unjudged again: still a raised one, held');
+  // A day unjudged: it goes, reported withdrawn, though its clocks read under
+  // the dwell — maturity is the raised flag (v0.82.0 review).
+  assert.ok(state.get(KEY)!.lastSeen - since < DWELL_MS, 'fixture guard: its clocks read under the dwell');
+  const told: string[] = [];
+  detectSymptoms({ ...input(back + 10_000 + DAY + 1, {}), heldExpired: (k) => { told.push(k); } }, state);
+  assert.equal(state.has(KEY), false, 'fixture guard: gone');
+  assert.deepEqual(told, [KEY], 'withdrawn, not cleared');
 });
 
 test('missed-replies: cannot judge — a raised one is held for 24 h after it was last judged; an arming one goes after the dwell', () => {

@@ -605,6 +605,15 @@ test('heldSymptoms names what a dark lane holds; the episode lifecycle keeps it 
     [{ severity: 'info', nodeId: 16, text: 'missed-replies withdrawn unjudged — its hold ran out with no verdict' }]);
   // Only a key the Log has said something about is withdrawn.
   assert.deepEqual(diffSymptomLog(new Map(), [], new Set(), new Set(['17:s2-desync'])).events, []);
+  // Per key: another node's of the same kind, and another kind, judged clear on
+  // the same call are cleared (v0.82.0 review).
+  const three = new Map([
+    ['17:s2-desync', { severity: 'watch' as const, nodeId: 17, kind: 's2-desync' as const }],
+    ['19:s2-desync', { severity: 'watch' as const, nodeId: 19, kind: 's2-desync' as const }],
+    ['5:route-churn', { severity: 'watch' as const, nodeId: 5, kind: 'route-churn' as const }],
+  ]);
+  assert.deepEqual(diffSymptomLog(three, [], new Set(), new Set(['17:s2-desync'])).events.map((e) => `${e.nodeId}: ${e.text}`).sort(),
+    ['17: s2-desync withdrawn unjudged — its hold ran out with no verdict', '19: s2-desync cleared', '5: route-churn cleared']);
 });
 
 test('s2-desync: a single burst that STOPPED never matures (recency conjunct)', () => {

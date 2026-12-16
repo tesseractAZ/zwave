@@ -1702,3 +1702,32 @@ test('the owed line at 60 columns: the middle form, singular and plural (review)
   assert.match(plain(renderRemedy(ctxWith(60, 40, [sym()], over(1)))), /\n {4}○ 1 verification probe still owed — score pending\n/);
   assert.match(plain(renderRemedy(ctxWith(60, 40, [sym()], over(3)))), /\n {4}○ 3 verification probes still owed — score pending\n/);
 });
+
+test('before the engine\'s first tick since start, REMEDY counts no node as unmeasured: none is rated yet (v0.82.0 review)', () => {
+  // The count reads the missed-replies verdicts of the tick whose symptoms are
+  // shown; before the first there are none, so it counted every quiet
+  // listening node and fell at that tick. Home Assistant waits for the tick.
+  const LEARN = { ...ENG, total: 39, ready: 0, timeoutReady: 0, rttReady: 0, rttCeiling: 0, rssiReady: 0 };
+  const states: Array<[string, ReturnType<DataProvider['engineStatus']>, RegExp]> = [
+    ['all-clear', { ...ENG, timeoutWindowBlind: 2 }, /✓ All clear/],
+    ['partial', { ...PARTIAL, timeoutWindowBlind: 38 }, /partial detector coverage/],
+    ['learning', { ...LEARN, timeoutWindowBlind: 38 }, /◷ Learning/],
+  ];
+  for (const [label, eng, guard] of states) {
+    const pre = plain(renderRemedy(engCtx(80, 30, { ...eng, ran: false })));
+    assert.match(pre, guard, `${label}: fixture guard`);
+    assert.doesNotMatch(pre, /unmeasured|too quiet|not rated on|\d+ not rated/, `${label}: no count before the tick: ${pre}`);
+    assert.match(pre, /timeout: none rated yet — waiting for the first roster and engine tick\./, `${label}: ${pre}`);
+    assert.match(plain(renderRemedy(engCtx(60, 30, { ...eng, ran: false }))), /timeout: none rated yet — no engine tick since start\./, `${label} at 60`);
+    assert.match(plain(renderRemedy(engCtx(40, 30, { ...eng, ran: false }))), /timeout: none rated yet\./, `${label} at 40`);
+    // After it, and when the field is absent (it reads as true), the count is back.
+    for (const after of [{ ...eng, ran: true }, eng]) {
+      const t = plain(renderRemedy(engCtx(80, 30, after)));
+      assert.doesNotMatch(t, /none rated yet/, `${label}: ran ${String(after.ran)}`);
+      assert.match(t, /too quiet, asleep or Dead/, `${label}: ran ${String(after.ran)}: the count is back`);
+    }
+  }
+  // The all-clear's form sits in its parentheses.
+  assert.match(plain(renderRemedy(engCtx(80, 30, { ...ENG, timeoutWindowBlind: 2, ran: false }))),
+    /\n {4}\(timeout: none rated yet — waiting for the first roster and engine tick\.\)\n/);
+});

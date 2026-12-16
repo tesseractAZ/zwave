@@ -311,6 +311,14 @@ interface Ledger {
  * making sure the sentence an operator cannot afford to miss is the one that
  * survives.
  */
+/** The unmeasured line before the engine's first tick since start (v0.82.0
+ *  review), longest first: no timeout detector has rated a node yet. */
+const PRE_TICK_FORMS = [
+  '    timeout: none rated yet — waiting for the first roster and engine tick.',
+  '    timeout: none rated yet — no engine tick since start.',
+  '    timeout: none rated yet.',
+];
+
 const CAVEAT = /deletes|discards|priority route|half-interviewed|comes back|re-churn/i;
 const PRIORITY = /priority route/i;
 
@@ -856,6 +864,12 @@ export function renderRemedy(ctx: ScreenCtx): string[] {
       // The longest whole form that fits, clipWords as the floor (v0.80.0).
       const fitForm = (forms: string[]): string =>
         '    ' + clipWords((forms.find((f) => visLen(f) <= W) ?? forms[forms.length - 1]).slice(4), W - 4);
+      // BEFORE THE FIRST ENGINE TICK (v0.82.0 review). The unmeasured count
+      // reads the missed-replies verdicts of the tick whose symptoms are shown;
+      // before the first one there are none, so it counted every quiet
+      // listening node and fell at that tick with nothing changed. Home
+      // Assistant and /api/health wait for the tick; this screen says so.
+      const preTick = eng.ran === false;
       const counts = (): string[] => [
         c.grey(`      timeouts ${eng.timeoutReady}/${eng.total}`),
         // v0.80.0: nodes no timeout detector can RATE (v0.82.0: under 20 sends
@@ -864,7 +878,7 @@ export function renderRemedy(ctx: ScreenCtx): string[] {
         // unknown, or a clock stepped back) —
         // `timeouts 33/39` alone read as 33 nodes judged. Its own field
         // beside the series it qualifies.
-        ...(eng.timeoutWindowBlind > 0 ? [c.grey(`unmeasured ${eng.timeoutWindowBlind}`)] : []),
+        ...(eng.timeoutWindowBlind > 0 && !preTick ? [c.grey(`unmeasured ${eng.timeoutWindowBlind}`)] : []),
         c.grey(`rtt ${eng.rttReady}/${eng.total}`),
         // v0.79.0: rtt nodes with no learned band whom the fixed ceiling still
         // judges. Its own field, so the rtt count keeps meaning "learned".
@@ -904,7 +918,9 @@ export function renderRemedy(ctx: ScreenCtx): string[] {
       // one a routed mesh sits in, and its counts said nothing about them.
       // v0.82.0: no timeout detector rates them — missed-replies judges a
       // quiet listening node over 24 h, so only the truly unrated are counted.
-      const unmeasuredNote = (): string[] => (eng.timeoutWindowBlind > 0
+      const unmeasuredNote = (): string[] => (preTick
+        ? [c.grey(fitForm(PRE_TICK_FORMS))]
+        : eng.timeoutWindowBlind > 0
         ? [c.grey(fitForm([
           `    timeout: ${eng.timeoutWindowBlind} not rated — too quiet, asleep or Dead; no timeout detector judges them.`,
           `    timeout: ${eng.timeoutWindowBlind} not rated — too quiet, asleep or Dead; timeout detectors skip them.`,
@@ -1027,7 +1043,9 @@ export function renderRemedy(ctx: ScreenCtx): string[] {
         body.push(c.grey(visLen(bandLine) <= W ? bandLine
           : `    for ${bandLabel(eng, true)}, no symptom firing.`));
         // Those thin windows, as a count with no verdict word beside the ✓.
-        if (eng.timeoutWindowBlind > 0) {
+        if (preTick) {
+          body.push(c.grey(fitForm(PRE_TICK_FORMS.map((f) => `    (${f.slice(4, -1)}.)`))));
+        } else if (eng.timeoutWindowBlind > 0) {
           const b = eng.timeoutWindowBlind;
           const forms = [
             `    (${b} of ${eng.total}: not rated on timeouts — too quiet, asleep or Dead.)`,

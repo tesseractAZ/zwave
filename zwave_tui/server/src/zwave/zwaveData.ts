@@ -1922,7 +1922,14 @@ class ZwaveDataImpl implements ZwaveData {
     // Held through a dark lane (v0.76.0): live for the log and the episodes.
     const held = heldSymptoms(this.symptomState);
     // Log NEW symptoms once (source 'net', kind 'symptom'); prune resolved keys.
-    const { next, events } = diffSymptomLog(this.loggedSymptomKeys, symptoms, new Set(held.map((h) => h.key)), expired);
+    // A node off the roster is not judged at all, so its logged symptoms are
+    // kept, not cleared: none ended (v0.82.0 review: an excluded node, a
+    // roster blink and a replace_failed_node gap each logged "cleared"). Its
+    // eviction drops them silently, as a device swap does.
+    const unjudged = new Set(held.map((h) => h.key));
+    const onRoster = new Set(this.lastNodes.map((n) => n.nodeId));
+    for (const [k, was] of this.loggedSymptomKeys) if (was.nodeId != null && !onRoster.has(was.nodeId)) unjudged.add(k);
+    const { next, events } = diffSymptomLog(this.loggedSymptomKeys, symptoms, unjudged, expired);
     this.loggedSymptomKeys = next;
     for (const e of events) this.pushEvent('net', e.severity, 'symptom', e.nodeId, e.text);
     // M5: advance the outcome ledger's episode lifecycle off the same signal.
@@ -3445,6 +3452,9 @@ class ZwaveDataImpl implements ZwaveData {
           // Unknown reading now, so a device that reuses the id would re-raise
           // it while it is interviewed — and it would be carried.
           for (const k of [...this.symptomState.keys()]) if (k.startsWith(`${id}:`)) this.symptomState.delete(k);
+          // Its logged symptoms go without a line (v0.82.0 review): none ended,
+          // and the departure is logged on its own.
+          for (const k of [...this.loggedSymptomKeys.keys()]) if (k.startsWith(`${id}:`)) this.loggedSymptomKeys.delete(k);
           // Baselines too (v0.35 review): the onNodeRemoved hook only covers a
           // removal issued from THIS TUI. A node excluded or removed from HA's
           // own UI arrives here with its learned normals still keyed to the id

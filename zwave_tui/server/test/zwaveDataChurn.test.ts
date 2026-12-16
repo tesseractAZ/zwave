@@ -5334,3 +5334,172 @@ test('an engine closure line gives its before-window\'s age from the readings th
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+/* ── withdrawn vs cleared through the engine (v0.82.0 review, round 32) ───── */
+
+/** A 32-minute ring for one node, every sample seen except its S2 reading,
+ *  which `rate` gives per sample time (null: the lane dark). */
+function s2RateRing(now: number, rate: (t: number) => number | null): EvidenceSample[] {
+  const out: EvidenceSample[] = [];
+  for (let m = 31; m >= 0; m--) {
+    const t = now - m * 60_000;
+    out.push({ t, dTx: 100, dTimeout: 0, dDropTx: 0, dRx: 5, dFlaps: 0, dRouteChanges: 0, dS2Resync: rate(t), fresh: true,
+      rtt: 30, rssi: -60, rateKbps: 100, routeKey: 'direct', status: NodeStatus.Alive, lastSeen: null, isListening: null, isFrequentListening: null } as EvidenceSample);
+  }
+  return out;
+}
+
+/** Nodes 7 and 9 listening; `tick(m, rates)` runs the engine at T0 + m min on
+ *  rings built from `rates`. `lines()` is the Log's s2-desync endings, sorted. */
+async function s2EndRig() {
+  const ha = fakeHa();
+  const dir = mkdtempSync(join(tmpdir(), 'zwtui-s2end-'));
+  const zd = await bootedZwaveData(ha, {
+    refreshMs: 60_000, routePollMs: 60_000, evidenceSampleMs: 60_000,
+    evidencePath: join(dir, 'evidence.json'), baselinesPath: join(dir, 'baselines.json'),
+    outcomesPath: join(dir, 'outcomes.json'), driverWsUrl: null,
+  });
+  const done = () => { zd.stop(); rmSync(dir, { recursive: true, force: true }); };
+  try {
+    await waitFor(() => zd.snapshot().some((n: NodeSnapshot) => n.nodeId === 7), 4000);
+  } catch (err) { done(); throw err; }
+  const priv = zd as unknown as { runEngine: (now: number) => void; lastNodes: NodeSnapshot[];
+    evidenceStore: { forNode: (id: number) => EvidenceSample[] }; symptomState: Map<string, { held?: true; since: number; lastSeen: number }>;
+    lastSymptoms: { kind: string; nodeId: number | null }[] };
+  const n7 = zd.snapshot().find((n: NodeSnapshot) => n.nodeId === 7)!;
+  priv.lastNodes = [{ ...n7, isListening: true, status: NodeStatus.Alive }, { ...n7, nodeId: 9, name: 'Node 9', isListening: true, status: NodeStatus.Alive }];
+  const T0 = Math.floor(Date.now() / 60_000) * 60_000;
+  const rings = new Map<number, EvidenceSample[]>();
+  priv.evidenceStore.forNode = (id) => rings.get(id) ?? [];
+  const tick = (m: number, rates: Record<number, (t: number) => number | null>) => {
+    const now = T0 + m * 60_000;
+    rings.clear();
+    for (const [id, f] of Object.entries(rates)) rings.set(Number(id), s2RateRing(now, f));
+    priv.runEngine(now);
+  };
+  const shown = (id: number) => priv.lastSymptoms.some((s) => s.kind === 's2-desync' && s.nodeId === id);
+  const lines = () => zd.events().filter((e) => /^s2-desync (cleared|withdrawn)/.test(e.text)).map((e) => `${e.nodeId}: ${e.text}`).sort();
+  return { priv, T0, tick, shown, lines, done };
+}
+const S2_STORM = () => 0.5;
+const S2_DARK = () => null;
+const S2_QUIET = () => 0;
+const S2_WITHDRAWN = 's2-desync withdrawn unjudged — its hold ran out with no verdict';
+
+test('an s2-desync SHOWN on its last tick, then no engine tick for a whole window and its lane dark, is withdrawn, not cleared (v0.82.0 review)', async () => {
+  // Withdrawal reads maturity from the clocks, not the held flag: a host
+  // suspend or a stalled loop can leave a shown one unjudged past its window.
+  const r = await s2EndRig();
+  try {
+    for (let m = 0; m <= 6; m++) r.tick(m, { 7: S2_STORM });
+    assert.ok(r.shown(7), 'fixture guard: shown');
+    assert.notEqual(r.priv.symptomState.get('7:s2-desync')?.held, true, 'fixture guard: not flagged held');
+    r.tick(40, { 7: S2_DARK });
+    assert.equal(r.priv.symptomState.has('7:s2-desync'), false, 'fixture guard: dropped');
+    assert.deepEqual(r.lines(), [`7: ${S2_WITHDRAWN}`]);
+  } finally { r.done(); }
+});
+
+test('an s2-desync matured at exactly the dwell, then held dark to its deadline, is withdrawn (v0.82.0 review)', async () => {
+  // dwell() shows an entry at now − since >= DWELL_MS; one shown at exactly the
+  // dwell was announced, so its unjudged end is a withdrawal.
+  const r = await s2EndRig();
+  try {
+    const burst = (t: number) => (t >= r.T0 + 6 * 60_000 ? null : t === r.T0 ? 12 : 0);
+    for (let m = 0; m <= 5; m++) r.tick(m, { 7: burst });
+    const e = r.priv.symptomState.get('7:s2-desync')!;
+    assert.ok(r.shown(7) && e.lastSeen - e.since === 5 * 60_000, 'fixture guard: shown, matured at exactly the dwell');
+    for (let m = 6; m <= 36; m++) r.tick(m, { 7: burst });
+    assert.equal(r.priv.symptomState.has('7:s2-desync'), false, 'fixture guard: dropped');
+    assert.deepEqual(r.lines(), [`7: ${S2_WITHDRAWN}`]);
+  } finally { r.done(); }
+});
+
+test('after a withdrawal, the same key raised again and judged clear is logged cleared: the withdrawn set is one tick\'s (v0.82.0 review)', async () => {
+  const r = await s2EndRig();
+  try {
+    for (let m = 0; m <= 6; m++) r.tick(m, { 7: S2_STORM });
+    r.tick(40, { 7: S2_DARK });
+    for (let m = 41; m <= 47; m++) r.tick(m, { 7: S2_STORM });
+    assert.ok(r.shown(7), 'fixture guard: raised again');
+    r.tick(48, { 7: S2_QUIET });
+    assert.equal(r.priv.symptomState.has('7:s2-desync'), false, 'fixture guard: judged clear');
+    assert.deepEqual(r.lines(), ['7: s2-desync cleared', `7: ${S2_WITHDRAWN}`]);
+  } finally { r.done(); }
+});
+
+test('one node\'s s2-desync withdrawn and another\'s judged clear on the same tick are logged apart (v0.82.0 review)', async () => {
+  const r = await s2EndRig();
+  try {
+    for (let m = 0; m <= 6; m++) r.tick(m, { 7: S2_STORM, 9: S2_STORM });
+    assert.ok(r.shown(7) && r.shown(9), 'fixture guard: both shown');
+    r.tick(40, { 7: S2_DARK, 9: S2_QUIET });
+    assert.deepEqual(r.lines(), [`7: ${S2_WITHDRAWN}`, '9: s2-desync cleared']);
+  } finally { r.done(); }
+});
+
+test('a node off the roster keeps its logged symptoms: none is logged cleared while it is gone or at its eviction, and a device on the freed id is announced afresh (v0.82.0 review)', async () => {
+  // The detector judges only roster nodes. Through the review a roster blink
+  // logged "missed-replies cleared" and then a fresh onset with the old since,
+  // and an exclusion logged it cleared beside "node 7 left the network".
+  const ha = fakeHa();
+  const dir = mkdtempSync(join(tmpdir(), 'zwtui-offroster-'));
+  const zd = await bootedZwaveData(ha, {
+    refreshMs: 60_000, routePollMs: 60_000, evidenceSampleMs: 60_000,
+    evidencePath: join(dir, 'evidence.json'), baselinesPath: join(dir, 'baselines.json'),
+    outcomesPath: join(dir, 'outcomes.json'), driverWsUrl: null, evictAfterMs: 50,
+  });
+  const node8 = { node_id: 8, status: 4, ready: true, is_routing: true, is_secure: false };
+  try {
+    await waitFor(() => zd.snapshot().some((n: NodeSnapshot) => n.nodeId === 7), 4000);
+    const priv = zd as unknown as { runEngine: (now: number) => void; tick: () => Promise<void>; pollTimer: ReturnType<typeof setTimeout> | null;
+      lastNodes: NodeSnapshot[]; evidenceStore: { coarseForNode: (id: number) => CoarseBucket[] } };
+    const poll = async () => { if (priv.pollTimer) clearTimeout(priv.pollTimer); await priv.tick(); };
+    const listening = (): NodeSnapshot[] => zd.snapshot().map((n) => (n.nodeId === 7 ? { ...n, isListening: true, status: NodeStatus.Alive } : n));
+    const T0 = Date.now();
+    const shape = missedReplyRing(T0);
+    priv.evidenceStore.coarseForNode = (id) => (id === 7 ? shape : []);
+    const lines = () => zd.events().filter((e) => e.kind === 'symptom' && e.nodeId === 7 && /^missed-replies/.test(e.text))
+      .reverse().map((e) => (e.text.startsWith('missed-replies:') ? 'onset' : e.text));
+    const on7 = () => priv.lastNodes.some((n) => n.nodeId === 7);
+    priv.lastNodes = listening();
+    priv.runEngine(T0);
+    priv.runEngine(T0 + 6 * 60_000);
+    assert.deepEqual(lines(), ['onset'], 'fixture guard: raised and logged');
+    // A blink: off the roster for one engine tick, back inside the eviction dwell.
+    rosterNodes = [node8];
+    await poll();
+    assert.equal(on7(), false, 'fixture guard: off the roster');
+    priv.runEngine(T0 + 7 * 60_000);
+    assert.deepEqual(lines(), ['onset'], 'not judged, so not cleared');
+    rosterNodes = [NODE7, node8];
+    await poll();
+    priv.lastNodes = listening();
+    priv.runEngine(T0 + 8 * 60_000);
+    assert.deepEqual(lines(), ['onset'], 'back with it still shown: no second onset');
+    // An exclusion: off the roster, then evicted.
+    rosterNodes = [node8];
+    await poll();
+    priv.runEngine(T0 + 9 * 60_000);
+    await sleep(80);
+    await poll();
+    assert.ok(zd.events().some((e) => /node 7 left the network/.test(e.text)), 'fixture guard: evicted');
+    priv.runEngine(T0 + 10 * 60_000);
+    assert.deepEqual(lines(), ['onset'], 'nothing cleared at the eviction either');
+    // Another device included on the freed id raises it again: a new onset.
+    rosterNodes = [NODE7, node8];
+    await poll();
+    priv.lastNodes = listening();
+    priv.runEngine(T0 + 11 * 60_000);
+    priv.runEngine(T0 + 17 * 60_000);
+    assert.deepEqual(lines(), ['onset', 'onset'], 'the eviction dropped the old key, so the new device\'s symptom is logged');
+    // A mesh-level symptom has no node to be off the roster: its end is a clearance.
+    (zd as unknown as { loggedSymptomKeys: Map<string, unknown> }).loggedSymptomKeys.set('mesh:controller-degraded', { severity: 'crit', nodeId: null, kind: 'controller-degraded' });
+    priv.runEngine(T0 + 18 * 60_000);
+    assert.ok(zd.events().some((e) => e.text === 'controller-degraded cleared' && e.nodeId == null), 'a mesh-level end is logged cleared');
+  } finally {
+    rosterNodes = [NODE7];
+    zd.stop();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
