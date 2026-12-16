@@ -707,6 +707,10 @@ export function renderDetail(ctx: ScreenCtx): string[] {
       if (hold) {
         body.push(note(hold === 'symptomatic'
           ? 'Learning is PAUSED — a symptom is live, so the baseline is not folding (it must not chase the fault)'
+          // v0.82.0 review: a matured symptom not shown this tick (held) was
+          // read as arming, beside a REMEDY with no card for the node.
+          : hold === 'held'
+            ? 'Learning is PAUSED — a held symptom (live, not shown) keeps the baseline from folding'
           : hold === 'arming'
             ? 'Learning is PAUSED — this node is arming a symptom, so the baseline is held until it settles'
             // v0.78.0: one slow round trip lifts the average but starts nothing.

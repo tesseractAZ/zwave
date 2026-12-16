@@ -1680,7 +1680,9 @@ test('a kind with no recovery metric files its unscored episodes by cause, not a
     assert.match(at(80), /\n {4}○ 3 past episodes closed unscored — this kind has no recovery metric\n/, `${kind} at 80`);
     assert.match(at(60), /\n {4}○ 3 past episodes closed unscored — no recovery metric\n/, `${kind} at 60`);
     for (const cols of [200, 80, 60]) assert.doesNotMatch(at(cols), /too few readings|could not be scored/, `${kind} at ${cols}`);
-    assert.doesNotMatch(at(200, 0), /closed unscored|unscoreable/, `${kind}: silent at zero`);
+    // Any tally row at zero, either arm's wording (review: a thin-evidence row
+    // drawn at zero on these cards passed the narrower check).
+    assert.doesNotMatch(at(200, 0), /○ 0 |closed unscored|could not be scored|unscoreable/, `${kind}: silent at zero`);
   }
   // Control: a kind with a recovery metric keeps the fixable reading.
   assert.match(plain(renderRemedy(ctxWith(200, 40, [sym()], counted('return-path-degraded', 3)))),

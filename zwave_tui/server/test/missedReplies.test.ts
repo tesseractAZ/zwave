@@ -4,7 +4,7 @@
 // the mutation harness can tell the rules apart.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { detectSymptoms, heldSymptoms, missedReplyWindow, missedReplyScan, armingNodes, DWELL_MS, PROBE_ANSWER_SPAN_MS, MISSED_REPLY_WINDOW_MS, type SymptomState } from '../src/zwave/symptoms';
+import { detectSymptoms, heldSymptoms, missedReplyWindow, missedReplyScan, armingNodes, heldOnlyNodes, DWELL_MS, PROBE_ANSWER_SPAN_MS, MISSED_REPLY_WINDOW_MS, type SymptomState } from '../src/zwave/symptoms';
 import { NodeStatus, type NodeSnapshot } from '../src/types';
 import type { CoarseBucket, EvidenceSample } from '../src/zwave/evidenceStore';
 import { T, H, B0, MIN, DAY, node, bucket, ring, node16, input, mr, raises, KEY, matured } from './_missedReplies';
@@ -1057,4 +1057,25 @@ test('missed-replies narrative: the request reached the device, the REPLY goes m
   assert.ok(s, 'fixture guard: node 16 raises');
   assert.match(s.narrative, /Each of those requests was acknowledged, so it reached the device; what goes missing is the reply\. /);
   assert.doesNotMatch(s.narrative, /does not answer|is the answer\b/);
+});
+
+test('heldOnlyNodes: a node quarantined only for a held symptom is named apart from one arming (v0.82.0 review)', () => {
+  const e = (over: Record<string, unknown> = {}) => ({ since: T - 3_600_000, lastSeen: T - 60_000, hits: 9, ...over });
+  const at = (entries: Array<[string, ReturnType<typeof e>]>) => {
+    const st: SymptomState = new Map(entries);
+    return { arming: [...armingNodes(st, T)].sort(), held: [...heldOnlyNodes(st, T)].sort() };
+  };
+  // Held only: in the quarantine, and named held.
+  assert.deepEqual(at([['16:missed-replies', e({ raised: true, held: true })]]), { arming: [16], held: [16] });
+  assert.deepEqual(at([['9:s2-desync', e({ held: true })]]), { arming: [9], held: [9] }, 's2-desync through a dark lane too');
+  // Any other counted entry on the node makes it arming.
+  assert.deepEqual(at([['16:missed-replies', e({ raised: true, held: true })], ['16:return-path-degraded', e()]]), { arming: [16], held: [] });
+  assert.deepEqual(at([['16:return-path-degraded', e()]]), { arming: [16], held: [] });
+  // A raised one being shown (not held) is arming here; detectSymptoms' list makes it symptomatic.
+  assert.deepEqual(at([['16:missed-replies', e({ raised: true })]]), { arming: [16], held: [] });
+  // Unjudged past the dwell, it leaves both: the skip rules are armingNodes' own.
+  assert.deepEqual(at([['16:missed-replies', e({ raised: true, held: true, lastSeen: T - DWELL_MS - 1 })]]), { arming: [], held: [] });
+  assert.deepEqual(at([['16:missed-replies', e({ raised: true, held: true, lastSeen: T - DWELL_MS })]]), { arming: [16], held: [16] }, 'at exactly the dwell, still counted');
+  // A held entry beside a SKIPPED unheld one on the same node is still held only.
+  assert.deepEqual(at([['16:missed-replies', e({ raised: true, held: true })], ['16:chronic-return-path', e({ lastSeen: T - DWELL_MS - 1 })]]), { arming: [16], held: [16] });
 });

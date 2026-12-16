@@ -1866,3 +1866,16 @@ export function armingNodes(state: SymptomState, now: number): Set<number> {
   }
   return s;
 }
+
+/**
+ * The nodes armingNodes counts only for HELD entries (v0.82.0 review): a
+ * matured symptom not shown this tick (s2-desync through a dark lane,
+ * missed-replies while its window cannot be judged). Their baseline is held as
+ * an arming node's is, and the quarantine is the same set, but nothing on them
+ * is arming, so DETAIL names this hold apart. A node with any other counted
+ * entry is arming. Built from armingNodes, so the two share its skip rules.
+ */
+export function heldOnlyNodes(state: SymptomState, now: number): Set<number> {
+  const notHeld = armingNodes(new Map([...state].filter(([, e]) => e.held !== true)), now);
+  return new Set([...armingNodes(state, now)].filter((id) => !notHeld.has(id)));
+}

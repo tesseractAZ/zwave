@@ -2831,6 +2831,59 @@ test('a metric-none episode closes unscored, and its card names that cause throu
   }
 });
 
+test('a raised missed-replies held while its node reads not listening pauses learning as HELD, not arming, beside a REMEDY with no card (v0.82.0 review)', async () => {
+  const ha = fakeHa();
+  const dir = mkdtempSync(join(tmpdir(), 'zwtui-mrh-'));
+  const zd = await bootedZwaveData(ha, {
+    refreshMs: 60_000, routePollMs: 60_000, evidenceSampleMs: 60_000,
+    evidencePath: join(dir, 'evidence.json'), baselinesPath: join(dir, 'baselines.json'),
+    outcomesPath: join(dir, 'outcomes.json'), driverWsUrl: null,
+  });
+  const tdp = createTuiDataProvider({ zwaveData: buildZwaveDataSource(zd as never), refreshMs: 60_000, log: () => {} } as never);
+  const M = 60_000;
+  try {
+    await waitFor(() => zd.snapshot().some((n: NodeSnapshot) => n.nodeId === 7), 4000);
+    const priv = zd as unknown as { runEngine: (now: number) => void; lastNodes: NodeSnapshot[];
+      evidenceStore: { coarseForNode: (id: number) => CoarseBucket[] }; symptomState: Map<string, { raised?: true; held?: true; lastSeen: number }> };
+    const listening = zd.snapshot().map((n) => (n.nodeId === 7 ? { ...n, isListening: true, status: NodeStatus.Alive } : n));
+    const deaf = listening.map((n) => (n.nodeId === 7 ? { ...n, isListening: false } : n));
+    const t0 = Date.now();
+    const shape = missedReplyRing(t0);
+    priv.evidenceStore.coarseForNode = (id) => (id === 7 ? shape : []);
+    // DETAIL draws the hold inside its EVIDENCE block, which needs coverage.
+    const cov = { firstSeenAt: t0 - 3_600_000, samples: 500, freshSamples: 480, statusFeedLive: true, statsFeedLive: true,
+      probesAsked: 0, probesAnswered: 0, probesSelfProven: 0, probesEchoOnly: 0, probesAttribUnknown: 0, probesUnheard: 0,
+      probesReadAsked: 0, probesReadAnswered: 0, laneEpoch: 1_000, creditEpoch: 1_000 };
+    const strip = (ls: string[]): string => ls.map((l) => l.replace(/\x1b\[[0-9;]*m/g, '')).join('\n');
+    const paused = (nodes: NodeSnapshot[]): string[] => strip(renderDetail({ view: mkView({ screen: 'detail', cols: 140, rows: 300, selected: nodes.findIndex((n) => n.nodeId === 7) }),
+      data: { ...tdp.provider, evidenceCoverage: () => cov as never } as DataProvider, visibleNodes: nodes, filtering: false, actionsEnabled: true }))
+      .split('\n').filter((l) => /Learning is PAUSED/.test(l)).map((l) => l.trim());
+    const card = (nodes: NodeSnapshot[]): boolean => /missed-replies/.test(strip(renderRemedy({ view: mkView({ screen: 'remedy', cols: 160, rows: 60 }), data: tdp.provider,
+      visibleNodes: nodes, filtering: false, actionsEnabled: true })));
+    priv.lastNodes = listening;
+    priv.runEngine(t0);
+    assert.equal(zd.baselineHold(7), 'arming', 'fixture guard: the dwell runs');
+    priv.runEngine(t0 + 6 * M);
+    assert.equal(zd.baselineHold(7), 'symptomatic', 'fixture guard: raised and shown');
+    assert.ok(card(listening), 'fixture guard: REMEDY shows the card');
+    priv.lastNodes = deaf;
+    priv.runEngine(t0 + 7 * M);
+    const e = priv.symptomState.get('7:missed-replies');
+    assert.ok(e?.raised === true && e.held === true, 'fixture guard: raised and held');
+    assert.equal(zd.baselineHold(7), 'held');
+    assert.deepEqual(paused(deaf), ['Learning is PAUSED — a held symptom (live, not shown) keeps the baseline from folding']);
+    assert.equal(card(deaf), false, 'and REMEDY shows no card on the same tick');
+    // Unjudged for longer than the dwell, it leaves the quarantine while still held.
+    priv.runEngine(e!.lastSeen + 5 * M + 1);
+    assert.ok(priv.symptomState.get('7:missed-replies')?.held === true, 'fixture guard: still held');
+    assert.equal(zd.baselineHold(7), null);
+  } finally {
+    tdp.stop();
+    zd.stop();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test('a routed read targets the node\'s own switch value, and nothing that merely LOOKS like one (v0.70.0)', async () => {
   const ent = (entity_id: string, unique_id: string, over: Record<string, unknown> = {}) =>
     ({ entity_id, unique_id, device_id: DEV_ID, disabled_by: null, platform: 'zwave_js', original_name: entity_id, ...over });

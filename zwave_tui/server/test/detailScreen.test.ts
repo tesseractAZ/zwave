@@ -649,12 +649,15 @@ test('a node whose learning is PAUSED says so — "3d so far" is not advancing',
   for (const [hold, want] of [
     ['symptomatic', /a symptom is live, so the baseline is not folding/],
     ['arming', /arming a symptom, so the baseline is held/],
+    // v0.82.0 review: a matured symptom not shown this tick is held, not arming.
+    ['held', /a held symptom \(live, not shown\) keeps the baseline from folding/],
     // v0.78.0: one slow round trip lifts the RTT average but arms nothing.
     ['rtt-over-line', /RTT average is over its line with no breach started/],
   ] as const) {
     const out = yardLines(withYard({ baselineHold: () => hold })).join('\n');
     assert.match(out, /Learning is PAUSED/, `${hold}: the hold must render`);
     assert.match(out, want, `${hold}: and say WHICH hold`);
+    if (hold === 'held') assert.doesNotMatch(out, /arming/, 'held: nothing is arming');
   }
   assert.doesNotMatch(yardLines(withYard({ baselineHold: () => null })).join('\n'),
     /Learning is PAUSED/, 'a node that is learning says nothing');

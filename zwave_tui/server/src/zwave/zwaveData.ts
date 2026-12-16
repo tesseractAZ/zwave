@@ -71,7 +71,7 @@ import { createBaselineStore, bandOf, N_BANDS, RTT_MAD_FLOOR, type BaselineStore
 import { refusalScope } from './planner';
 import { noteDrop, burstsOf, type Burst } from './repeatedFrames';
 import { sleeperWatch, latchWatch, type Declared, type SleeperWatch, type WatchLatch } from './missedReport';
-import { detectSymptoms, symptomaticNodes, armingNodes, heldSymptoms, nodeDownCarry, seedNodeDown, type DriverStart, windowTimeoutRate, rttFoldResidue, rttYardstick, type RttYardstick, WINDOW_MS as SYMPTOM_WINDOW_MS, DWELL_MS as SYMPTOM_DWELL_MS, WEAK_EVENT_LOOKBACK_MS, CHRONIC_DAYS_MS, type Symptom, type SymptomKind, type SymptomState, type Severity } from './symptoms';
+import { detectSymptoms, symptomaticNodes, armingNodes, heldOnlyNodes, heldSymptoms, nodeDownCarry, seedNodeDown, type DriverStart, windowTimeoutRate, rttFoldResidue, rttYardstick, type RttYardstick, WINDOW_MS as SYMPTOM_WINDOW_MS, DWELL_MS as SYMPTOM_DWELL_MS, WEAK_EVENT_LOOKBACK_MS, CHRONIC_DAYS_MS, type Symptom, type SymptomKind, type SymptomState, type Severity } from './symptoms';
 import { createOutcomeStore, windowMetrics, degradedSpan, confirmBurstDue, planEpisodeLifecycle, type OutcomeStore, type Efficacy, rttSeedBefore } from './outcomes';
 import { isPingCandidate, ANSWER_GRACE_MS, type AutoPingSnapshot } from './autoPing';
 import { createNodeDownHold } from './nodeDownHold';
@@ -651,7 +651,7 @@ export interface ZwaveData {
   /** The learned reply-timeout yardstick for this node's current band (v0.48.0). */
   timeoutNormal(nodeId: number): { rate: number; trials: number; ready: boolean; days: number } | null;
   /** Is this node's baseline learning currently PAUSED, and why (v0.48.0)? */
-  baselineHold(nodeId: number): 'symptomatic' | 'arming' | 'rtt-over-line' | null;
+  baselineHold(nodeId: number): 'symptomatic' | 'held' | 'arming' | 'rtt-over-line' | null;
   /** Transmissions since the driver restarted, when that restart held this
    *  node's newest RTT reading out of the baseline in this lifetime (v0.77.1). */
   rttSeedHold(nodeId: number): number | null;
@@ -1941,6 +1941,8 @@ class ZwaveDataImpl implements ZwaveData {
     // built exactly as before, so folding is bit-identical.
     const qSym = symptomaticNodes(symptoms);
     const qArm = new Set(armingNodes(this.symptomState, now));
+    // Of those, the nodes counted only for a held symptom: the same hold, named apart (v0.82.0 review).
+    const qHeld = heldOnlyNodes(this.symptomState, now);
     // An RTT average over the line is held out whether or not its breach has
     // started (v0.78.0). Until then the average alone armed the dwell, which is
     // what kept it out; one slow round trip no longer arms it, and the tail it
@@ -1949,6 +1951,7 @@ class ZwaveDataImpl implements ZwaveData {
     const qRtt = new Set([...rttOver].filter((id) => !qArm.has(id)));
     this.lastQuarantineSym = qSym;
     this.lastQuarantineArm = qArm;
+    this.lastQuarantineHeld = qHeld;
     this.lastQuarantineRtt = qRtt;
     const quarantine = new Set(qSym);
     for (const id of qArm) quarantine.add(id);
@@ -2726,6 +2729,7 @@ class ZwaveDataImpl implements ZwaveData {
    *  per-node signal verdict is measured against, and until now unreadable. */
   private lastQuarantineSym = new Set<number>();
   private lastQuarantineArm = new Set<number>();
+  private lastQuarantineHeld = new Set<number>();
   private lastQuarantineRtt = new Set<number>();
   /** Nodes whose RTT reading the last engine tick held out of the baseline
    *  because a driver restart can still move it, with their commandsTX (v0.77.1). */
@@ -2742,9 +2746,12 @@ class ZwaveDataImpl implements ZwaveData {
    * Null when the engine is off, so DETAIL renders nothing at all — matching how
    * it treats an absent `rssiNormal` rather than claiming learning is running.
    */
-  baselineHold(nodeId: number): 'symptomatic' | 'arming' | 'rtt-over-line' | null {
+  baselineHold(nodeId: number): 'symptomatic' | 'held' | 'arming' | 'rtt-over-line' | null {
     if (!this.baselines) return null;
     if (this.lastQuarantineSym.has(nodeId)) return 'symptomatic';
+    // A matured symptom not shown this tick holds the baseline as arming does,
+    // but nothing is arming (v0.82.0 review).
+    if (this.lastQuarantineHeld.has(nodeId)) return 'held';
     if (this.lastQuarantineArm.has(nodeId)) return 'arming';
     // The RTT average is over the line with no breach started (v0.78.0).
     if (this.lastQuarantineRtt.has(nodeId)) return 'rtt-over-line';

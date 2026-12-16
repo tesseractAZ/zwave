@@ -103,6 +103,14 @@ instead.
   readings scores a kind whose recovery metric is `none`, so the row reads
   `closed unscored — the kind has no recovery metric; by design, not a gap`.
 
+### Changed — DETAIL
+
+- A node whose learning is paused only for a HELD symptom (a matured
+  `missed-replies` while its window cannot be judged, or an `s2-desync`
+  through a dark lane: live, but not shown) no longer reads "this node is
+  arming a symptom". It reads `Learning is PAUSED — a held symptom (live, not
+  shown) keeps the baseline from folding`. The quarantine itself is unchanged.
+
 ### Fixed — REMEDY overflow footer
 
 - The footer under a list too long for the screen was cut off with no
