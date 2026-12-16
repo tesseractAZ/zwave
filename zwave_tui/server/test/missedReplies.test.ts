@@ -800,3 +800,204 @@ test('missed-replies: an entry last judged 1 ms after now is out of the quaranti
   assert.equal(at(T + 1), false, '1 ms behind');
   assert.equal(at(T), true, 'judged now');
 });
+
+// ── review round 27: one fixture per rule an added condition would bend ─────
+// Each sits where a plausible extra condition on a rule (an `&& X` or `|| X`)
+// changes the verdict while every older fixture still passes.
+
+const answeredRun = (from: number, to: number, c = { tx: 1, rx: 1 }) => Array.from({ length: to - from + 1 }, (_, i) => bucket(from + i, c));
+const shownRaised = (coarse: CoarseBucket[], over: Partial<NodeSnapshot> = {}, now = T) => {
+  const state: SymptomState = new Map([[KEY, { ...matured(), lastSeen: now - 10_000 }]]);
+  return { s: mr(detectSymptoms(input(now, { 16: coarse }, { nodes: [node(1), node(16, over)] }), state)), state };
+};
+
+test('missed-replies: a bucket dated after now stops the read though it holds no send (review)', () => {
+  // A quiet node's open bucket usually holds nothing when the clock steps back.
+  const future = { ...bucket(0, {}), t0: B0 + H };
+  assert.equal(missedReplyScan(ring(...node16(), future), T), null);
+  const { s, state } = shownRaised(ring(...node16(), future));
+  assert.equal(s, undefined, 'held, not shown');
+  assert.deepEqual(heldSymptoms(state).map((h) => h.key), [KEY]);
+});
+
+test('missed-replies window: a bucket exactly 24 h old is out, a timeout in it included (review)', () => {
+  const base = [bucket(3, { tx: 4 }), bucket(2, { tx: 4 }), bucket(1, { tx: 4 })];
+  assert.equal(missedReplyWindow(ring({ ...bucket(0, { to: 1 }), t0: T - DAY }, ...base), T)?.timeouts, 0, 'a timeout-only bucket at the edge');
+  assert.equal(missedReplyWindow(ring({ ...bucket(0, { tx: 1, to: 1 }), t0: T - DAY }, ...base), T)?.timeouts, 0, 'a missed bucket at the edge');
+});
+
+test('missed-replies window: dropped sends change no half-hour\'s verdict (review)', () => {
+  const drop = (b: CoarseBucket, n: number): CoarseBucket => ({ ...b, dDropTx: n });
+  const w = missedReplyWindow(ring(drop(bucket(5, { tx: 2, to: 1 }), 1), bucket(4, { tx: 1, to: 1 }), bucket(3, { tx: 1, to: 1 }),
+    drop(bucket(2, {}), 3), drop(bucket(1, { tx: 1, rx: 1 }), 1)), T);
+  assert.ok(w);
+  assert.deepEqual([w.activeBuckets, w.missedBuckets, w.answeredInARow], [4, 3, 1], 'active, missed, answered in a row');
+});
+
+test('missed-replies window: the newest miss is the half-hour that booked the timeout, one with no send included (review)', () => {
+  const shape = ring(bucket(9, { tx: 1, to: 1 }), bucket(8, { tx: 1, to: 1 }), bucket(7, { tx: 1, to: 1 }), bucket(1, { tx: 1 }), bucket(0, { to: 1 }));
+  assert.equal(missedReplyWindow(shape, T)?.newestMissAt, B0);
+  assert.ok(raises(shape), 'recent by the half-hour that booked it');
+});
+
+test('missed-replies: the evidence clear dates from the newest ANSWERED half-hour (review)', () => {
+  const misses = [bucket(14, { tx: 4, to: 2 }), bucket(13, { tx: 4, to: 2 }), bucket(12, { tx: 4, to: 2 })];
+  const NOW = B0 + H + PROBE_ANSWER_SPAN_MS;
+  const at = (t0: number, c: { tx?: number; rx?: number }): CoarseBucket => ({ ...bucket(0, c), t0 });
+  const judge = (rest: CoarseBucket[]) => {
+    const state: SymptomState = new Map([[KEY, { ...matured(), lastSeen: NOW - 10_000 }]]);
+    return mr(detectSymptoms(input(NOW, { 16: ring(...misses, ...rest) }), state));
+  };
+  assert.ok(judge([at(B0 - 4 * H, { tx: 1, rx: 1 }), at(B0 - 3 * H, { tx: 1, rx: 1 }), at(B0 - 2 * H, { tx: 1, rx: 1 }), at(B0, { tx: 2 })]),
+    'three answered within 5 h, then a Set-only half-hour 6 h on: kept');
+  assert.equal(judge([at(B0 - 2 * H, { tx: 1, rx: 1 }), at(B0 - H, { tx: 1, rx: 1 }), at(B0, { tx: 2, rx: 1 })]), undefined,
+    'three answered, the newest (2 sends, 1 received) begun 6 h on: cleared');
+});
+
+test('missed-replies: a half-hour that books only a carried timeout is a missed verdict (review)', () => {
+  const shape = ring(bucket(6, { tx: 1, to: 1 }), bucket(5, { tx: 1, to: 1 }), bucket(2, { tx: 1, rx: 1 }), bucket(1, { tx: 2, to: 1 }), bucket(0, { to: 1 }));
+  assert.equal(missedReplyWindow(shape, T)?.missedInARow, 2);
+  assert.ok(raises(shape));
+});
+
+test('missed-replies: a closed half-hour holding only a carried timeout counts in the heavy pair (review)', () => {
+  const shape = ring(...answeredRun(4, 21), bucket(3, { tx: 4, to: 1, rx: 3 }), bucket(2, { tx: 6, to: 6 }), bucket(1, { to: 1 }), bucket(0, { tx: 1, to: 1 }));
+  const w = missedReplyWindow(shape, T);
+  assert.ok(w && w.heavyInARow === 2 && w.missShareSum < 0.15 * w.judgedBuckets && w.timeouts >= 0.25 * w.tx, 'fixture guard');
+  assert.ok(raises(shape));
+});
+
+test('missed-replies: the evidence row counts every answered half-hour of the newest run, past 3 (review)', () => {
+  const { s } = shownRaised(ring(bucket(8, { tx: 4, to: 4 }), bucket(7, { tx: 4, to: 4 }), bucket(6, { tx: 4, to: 4 }), ...answeredRun(2, 5)));
+  assert.equal(s?.evidence[1].value, '3; the newest 4 answered');
+});
+
+test('missed-replies rated: exactly the nodes whose window can hold a raise (review)', () => {
+  const rated = (coarse: CoarseBucket[], over: Partial<NodeSnapshot> = {}) => {
+    const ids: number[] = [];
+    detectSymptoms({ ...input(T, { 16: coarse }, { nodes: [node(1), node(16, over)] }), missedReplyRated: (id) => { ids.push(id); } }, new Map());
+    return ids;
+  };
+  assert.deepEqual(rated(ring(bucket(3, { tx: 2 }), bucket(2, { tx: 2 }), bucket(1, { tx: 2 }))), [16], 'Set-only sends, 6 in 3 half-hours: rated');
+  const thin = ring(bucket(3, { tx: 1, to: 1 }), bucket(2, { tx: 1, to: 1, rx: 2 }), bucket(1, { tx: 1, to: 1 }));
+  assert.deepEqual(rated(thin), [], 'thin, with received commands: not rated');
+  assert.deepEqual(rated(thin, { isLongRange: true }), [], 'thin, Long-Range: not rated');
+  const state: SymptomState = new Map([[KEY, matured()]]);
+  detectSymptoms(input(T, { 16: ring(bucket(5, { tx: 3 }), bucket(3, { tx: 3 })) }), state);
+  assert.equal(state.has(KEY), false, 'raised, Set-only sends, no miss: cleared, not held');
+});
+
+test('missed-replies eligibility: Unknown status and a failed interview blind neither the raise nor a raised one (review)', () => {
+  assert.ok(raises(node16(), { nodes: [node(1), node(16, { status: NodeStatus.Unknown })] }), 'Unknown: raised');
+  const thin = ring(bucket(3, { tx: 1, to: 1 }), bucket(2, { tx: 1, to: 1 }), bucket(1, { tx: 1, to: 1 }));
+  assert.ok(shownRaised(thin, { status: NodeStatus.Unknown }).s, 'raised, Unknown, thin: shown');
+  assert.ok(shownRaised(thin, { ready: false }).s, 'raised, interview failed, thin: shown');
+});
+
+test('missed-replies eligibility: listening decides, not routing; a sleeper never does, Long-Range or Awake (review)', () => {
+  const withNode = (over: Partial<NodeSnapshot>) => raises(node16(), { nodes: [node(1), node(16, over)] });
+  assert.ok(withNode({ isLongRange: true, isRouting: false }), 'Long-Range, not routing: raised');
+  assert.equal(withNode({ isLongRange: true, isListening: false }), undefined, 'Long-Range sleeper');
+  assert.equal(withNode({ isListening: false, status: NodeStatus.Awake }), undefined, 'sleeper read Awake');
+});
+
+test('missed-replies: the recency allowance at a 1 h and a 6 h sweep (review)', () => {
+  const NOW = B0 + 20 * H + 5 * MIN;
+  const shape = (newest: number) => ring(...[3, 2, 1, 0].map((k) => ({ ...bucket(0, { tx: 4, to: 2 }), t0: newest - k * H })));
+  const at = (gap: number, sweepMs: number) => mr(detectSymptoms(input(NOW, { 16: shape(NOW - gap) }, { sweepMs }), seededArming(NOW)));
+  assert.ok(at(3 * 3_600_000 - 1, 3_600_000), '1 h sweep: the 3 h floor, not the sweep plus an hour');
+  assert.ok(at(7 * 3_600_000 - 1, 6 * 3_600_000), '6 h sweep: 7 h, past the 6 h of the evidence clear');
+});
+
+test('missed-replies: a heavy pair still needs the fourth timeout (review)', () => {
+  const shape = ring(...answeredRun(4, 9), bucket(2, { tx: 1, to: 1 }), bucket(1, { tx: 1, to: 1 }), bucket(0, { tx: 1, to: 1 }));
+  assert.equal(missedReplyWindow(shape, T)?.heavyInARow, 2, 'fixture guard');
+  assert.equal(raises(shape), undefined);
+});
+
+test('missed-replies: the misses must span 3 half-hours however many there are (review)', () => {
+  assert.equal(raises(ring(bucket(3, { tx: 4, rx: 1 }), bucket(2, { tx: 4, to: 4 }), bucket(1, { tx: 4, to: 4 }))), undefined, '8 timeouts in 2 half-hours');
+});
+
+test('missed-replies: the newest two judged half-hours must miss, however heavily the day missed (review)', () => {
+  assert.equal(raises(ring(bucket(5, { tx: 4, to: 4 }), bucket(4, { tx: 4, to: 4 }), bucket(3, { tx: 4, to: 4 }), bucket(2, { tx: 1, rx: 1 }))), undefined, 'the newest answered');
+  assert.equal(raises(ring(bucket(5, { tx: 4, to: 2 }), bucket(4, { tx: 4, to: 2 }), bucket(3, { tx: 4, to: 2 }), bucket(2, { tx: 4, rx: 1 }), bucket(1, { tx: 1, to: 1 }))), undefined,
+    'a lone newest miss, fully missed');
+});
+
+test('missed-replies: three heavy half-hours after a stray miss wait for the average (review)', () => {
+  const shape = ring(bucket(40, { tx: 1, to: 1 }), ...answeredRun(13, 36), bucket(12, { tx: 6, to: 6 }), bucket(6, { tx: 6, to: 6 }), bucket(1, { tx: 6, to: 6 }));
+  const w = missedReplyWindow(shape, T);
+  assert.ok(w && w.heavyInARow === 3 && w.missedInARow === 3 && w.missedBuckets === 4 && w.missShareSum < 0.15 * w.judgedBuckets, 'fixture guard');
+  assert.equal(raises(shape), undefined);
+});
+
+test('missed-replies: a heavy pair raises with two light misses older in the same run (review)', () => {
+  const shape = ring(...answeredRun(14, 33), bucket(12, { tx: 6, to: 2, rx: 4 }), bucket(9, { tx: 6, to: 2, rx: 4 }), bucket(6, { tx: 6, to: 6 }), bucket(3, { tx: 6, to: 6 }));
+  const w = missedReplyWindow(shape, T);
+  assert.ok(w && w.heavyInARow === 2 && w.missedInARow === 4 && w.missedBuckets === 4 && w.missShareSum < 0.15 * w.judgedBuckets, 'fixture guard');
+  assert.ok(raises(shape));
+});
+
+test('missed-replies: a heavy pair needs no answered half-hour and no received command (review)', () => {
+  const light = Array.from({ length: 18 }, (_, i) => bucket(3 + i, { tx: 20, to: 1 }));
+  const shape = ring(...light, bucket(2, { tx: 50, to: 50 }), bucket(1, { tx: 50, to: 50 }));
+  const w = missedReplyWindow(shape, T);
+  assert.ok(w && w.rx === 0 && w.newestAnsweredAt == null && w.heavyInARow === 2 && w.missShareSum < 0.15 * w.judgedBuckets && w.timeouts >= 0.25 * w.tx, 'fixture guard');
+  assert.ok(raises(shape));
+});
+
+test('missed-replies: the evidence clear: six answered within 6 h keep it; an answered half-hour before the misses does not (review)', () => {
+  const misses = [bucket(14, { tx: 4, to: 4 }), bucket(13, { tx: 4, to: 4 }), bucket(12, { tx: 4, to: 4 })];
+  assert.ok(shownRaised(ring(...misses, ...answeredRun(6, 11))).s, 'six answered, the newest 3 h after the miss: kept');
+  const late = ring(bucket(40, { tx: 1, rx: 1 }), bucket(30, { tx: 4, to: 4 }), bucket(29, { tx: 4, to: 4 }), bucket(28, { tx: 4, to: 4 }), ...answeredRun(14, 16));
+  assert.equal(shownRaised(late).s, undefined, 'three answered, 7 h on, an answered half-hour before the misses: cleared');
+});
+
+test('missed-replies: the newest judged half-hour\'s own share holds it, an answered half-hour just before (review)', () => {
+  const { s } = shownRaised(ring(...answeredRun(4, 15), bucket(2, { tx: 1, to: 1 }), bucket(1, { tx: 1, rx: 1 }), bucket(0, { tx: 1, to: 1 })));
+  assert.ok(s, '2 of 15 judged, the newest missed: kept');
+});
+
+test('missed-replies: a held raised one stays held on every unjudged tick for 24 h after it was last judged, then goes (review)', () => {
+  const state: SymptomState = new Map([[KEY, matured()]]);
+  const L = T - 10_000;
+  for (const at of [T, T + 60_000, L + DAY]) {
+    detectSymptoms(input(at, {}), state);
+    assert.deepEqual(heldSymptoms(state).map((h) => h.key), [KEY], `held at +${at - L} ms`);
+  }
+  detectSymptoms(input(L + DAY + 1, {}), state);
+  assert.equal(state.has(KEY), false, 'gone 1 ms after');
+});
+
+test('missed-replies: a raised one back from a hold, or behind its dwell after the clock stepped back, is judged by the hold rule (review)', () => {
+  const stale = ring(bucket(12, { tx: 4, to: 2 }), bucket(11, { tx: 4, to: 2 }), bucket(10, { tx: 4, to: 2 }), bucket(9, { tx: 4, to: 2 }), bucket(8, { tx: 4, to: 2 }));
+  const held: SymptomState = new Map([[KEY, { since: T - 7_200_000, lastSeen: T - 3_600_000, hits: 300, held: true as const, raised: true as const }]]);
+  assert.equal(mr(detectSymptoms(input(T, { 16: stale }), held))?.sinceMs, T - 7_200_000, 'back from a hold on a stale window: shown');
+  const since = T - 6 * MIN;
+  const back = B0 + 30_000;
+  const stepped: SymptomState = new Map([[KEY, { since, lastSeen: T - 10_000, hits: 40, raised: true as const }]]);
+  assert.equal(mr(detectSymptoms(input(back, { 16: stale }), stepped))?.sinceMs, since, 'clock behind since + the dwell, stale window: shown');
+});
+
+test('missed-replies narrative: it counts timeouts and missed half-hours, not sends or the run (review)', () => {
+  const a = shownRaised(ring(bucket(8, { tx: 4, to: 2 }), bucket(7, { tx: 4, to: 2 }), bucket(6, { tx: 4, to: 2 }), bucket(5, { tx: 1, rx: 1 }), bucket(4, { tx: 1, to: 1 }))).s;
+  assert.match(a?.narrative ?? '', /, in 4 separate half-hours\./);
+  const b = shownRaised(ring(bucket(47, { to: 1 }), bucket(2, { tx: 1, to: 1 }))).s;
+  assert.match(b?.narrative ?? '', /but 2 times the reply/);
+});
+
+test('missed-replies: every judged entry is in the quarantine, arming, first-tick or day-old (review)', () => {
+  const arm = (e: { since: number; lastSeen: number; hits: number; raised?: true }) => armingNodes(new Map([[KEY, e]]), T).has(16);
+  assert.equal(arm({ since: T, lastSeen: T, hits: 1 }), true, 'first tick');
+  assert.equal(arm({ since: T - 60_000, lastSeen: T - 10_000, hits: 2 }), true, 'arming');
+  assert.equal(arm({ since: T - 2 * DAY, lastSeen: T - 10_000, hits: 9999, raised: true }), true, 'raised two days ago');
+  assert.equal(arm({ since: T - 60_000, lastSeen: T + 1, hits: 2 }), false, 'arming, last judged after now');
+});
+
+test('missed-replies: fewer sends than timeouts raise once the timeouts are 4 (review)', () => {
+  const shape = ring(bucket(47, { to: 2 }), bucket(3, { tx: 2, to: 1 }), bucket(2, { to: 1 }));
+  const w = missedReplyWindow(shape, T);
+  assert.ok(w && w.tx === 2 && w.timeouts === 4, 'fixture guard');
+  assert.ok(raises(shape));
+});
