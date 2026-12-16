@@ -36,13 +36,14 @@ instead.
   the newest miss began. Once raised, a device that loses its replies in
   pairs, with no answered traffic between its reads, stays raised at any read
   cadence. One whose replies come back clears by the evidence 6 to 6.5 hours
-  after its last missed reply, plus a settle span of 30 seconds and up to one
-  route_poll_interval for the engine's next tick (up to 6 minutes in all at
-  120 seconds), where something reads it every 30 minutes, 1, 1.5 or 2 hours,
-  up to one read interval later at other cadences or when the last miss's
-  timeout was booked in the half-hour after its send, and after three sweeps
-  on a sweep slower than 2 hours; the share can clear it sooner, once the
-  misses that carried the average leave the day.
+  after its last missed reply, plus a settle span (30 seconds, or twice
+  route_poll_interval when that is longer) and up to one route_poll_interval
+  for the engine's next tick (up to 6 minutes in all at 120 seconds), where
+  something reads it every 30 minutes, 1, 1.5 or 2 hours, up to one read
+  interval later at other cadences or when the last miss's timeout was booked
+  in the half-hour after its send, and after three sweeps on a sweep slower
+  than 2 hours; the share can clear it sooner, once the misses that carried
+  the average leave the day.
 - Limits: the counters cannot tell a reply from a report, so a device that
   reports its state after each Set, or supervises its reports, and is switched
   between reads around the clock can keep it from raising; heavy traffic that
@@ -54,9 +55,10 @@ instead.
   half-hour, which can take most of a day (in simulation, up to 19 to 22 hours
   after the first miss with reads every 1 to 4 hours); and a node that only a
   sweep of 8 hours or slower reads is never raised.
-- Severity warn. It opens no ledger episode, so no verification reads go to a
-  node that does not answer them. It does not count toward a mesh event,
-  though a mesh event or an edge cluster folds it under itself, as it does a
+- Severity warn. It opens no ledger episode of its own, so it queues no
+  verification reads to a node that does not answer them (another episode on
+  the node can still owe some). It does not count toward a mesh event, though
+  a mesh event or an edge cluster folds it under itself, as it does a
   return-path symptom, and it raises no summons.
 - REMEDY shows three steps: a power-cycle, then the path, then a re-interview,
   blocked while replies go missing. The power-cycle step's first line is a

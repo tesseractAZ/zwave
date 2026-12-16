@@ -150,8 +150,9 @@ test('M4: the overflow footer survives even when one oversized block fills a tin
 });
 
 test('M4: the overflow footer is a whole form at every width, and never counts zero above or below (v0.82.0)', () => {
-  // Three digits of counts pushed the full footer to 81 columns, and the cut
-  // left "…; ↑↓ to reach the"; with nothing below it read "▾0 more" (review).
+  // The full footer was cut mid-word wherever it did not fit (under 78 columns,
+  // and at 80 with two counts of three digits together, to "…; ↑↓ to reach the");
+  // with nothing below it read "▾0 more" (review).
   const many = (n: number): Symptom[] => Array.from({ length: n }, (_, i) => sym({ kind: 'weak-signal', severity: 'watch', nodeId: 100 + i }));
   const FULL = ' — actionable first, then worst; ↑↓ to reach them';
   const SHORT = '; ↑↓ to reach them';
