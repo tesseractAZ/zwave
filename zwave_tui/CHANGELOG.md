@@ -93,6 +93,14 @@ instead.
   verification probes leave a score pending. Those probes belong to another
   episode on the same node.
 
+### Fixed — REMEDY overflow footer
+
+- The footer under a list too long for the screen no longer runs past 80
+  columns and gets cut mid-word once its counts reach three digits (it read
+  "…; ↑↓ to reach the"). It drops its guidance clause by clause, never
+  mid-word, and leaves out a count of zero, which read "▾0 more" with nothing
+  below. The fault dated from 0.25.0.
+
 ### Tests
 
 - __TESTS__ tests. __MUTANTS__ mutation-harness entries (19 labelled equivalent).

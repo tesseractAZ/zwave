@@ -1108,9 +1108,15 @@ export function renderRemedy(ctx: ScreenCtx): string[] {
       const above = start;
       const below = hidden - above;
       // Keep the familiar one-sided form when nothing is scrolled off the TOP;
-      // only show the two-sided count once the cursor has moved down the list.
-      const where = above > 0 ? `▴${above} ▾${below}` : `▾ ${below}`;
-      body.push(truncate(c.yellow(`  ${where} more symptom${hidden === 1 ? '' : 's'} not shown`) + c.grey(' — actionable first, then worst; ↑↓ to reach them'), W));
+      // only show the two-sided count once the cursor has moved down the list,
+      // and never a zero half: `▾0 more` counted nothing below (v0.82.0).
+      const where = above === 0 ? `▾ ${below}` : below === 0 ? `▴${above}` : `▴${above} ▾${below}`;
+      // Whole forms, richest first; the guidance is dropped clause by clause and
+      // never cut (v0.82.0: three digits of counts made the full form 81 columns,
+      // and the cut read "…; ↑↓ to reach the"). clipWords is the floor.
+      const head = c.yellow(`  ${where} more symptom${hidden === 1 ? '' : 's'} not shown`);
+      const forms = [head + c.grey(' — actionable first, then worst; ↑↓ to reach them'), head + c.grey('; ↑↓ to reach them'), head];
+      body.push(clipWords(forms.find((f) => visLen(f) <= W) ?? head, W));
     }
   }
 

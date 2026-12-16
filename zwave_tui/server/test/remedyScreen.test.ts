@@ -149,6 +149,37 @@ test('M4: the overflow footer survives even when one oversized block fills a tin
   assert.ok(plain.some((l) => /▾ \d+ more symptom/.test(l)), 'footer present despite an oversized first block');
 });
 
+test('M4: the overflow footer is a whole form at every width, and never counts zero above or below (v0.82.0)', () => {
+  // Three digits of counts pushed the full footer to 81 columns, and the cut
+  // left "…; ↑↓ to reach the"; with nothing below it read "▾0 more" (review).
+  const many = (n: number): Symptom[] => Array.from({ length: n }, (_, i) => sym({ kind: 'weak-signal', severity: 'watch', nodeId: 100 + i }));
+  const FULL = ' — actionable first, then worst; ↑↓ to reach them';
+  const SHORT = '; ↑↓ to reach them';
+  const FORM = /^ {2}(?:▾ (\d+)|▴(\d+)|▴(\d+) ▾(\d+)) more symptoms? not shown(.*)$/;
+  for (const [n, cursor] of [[12, 11], [15, 3], [40, 20], [120, 110], [120, 0]] as const) {
+    for (const cols of [40, 60, 80, 120]) {
+      const cx = ctx(cols, 24, many(n));
+      cx.view.remedyCursor = cursor;
+      const lines = renderRemedy(cx).map((l) => l.replace(/\x1b\[[0-9;]*m/g, ''));
+      const at = `${n} symptoms, cursor ${cursor}, ${cols} cols`;
+      const footer = lines.find((l) => /more symptoms? not shown/.test(l))?.trimEnd();
+      assert.ok(footer, `${at}: footer present`);
+      assert.ok(visLen(footer) <= cols, `${at}: fits: "${footer}"`);
+      const m = footer.match(FORM);
+      assert.ok(m, `${at}: a whole form: "${footer}"`);
+      assert.ok([FULL, SHORT, ''].includes(m[5]), `${at}: the guidance is whole or gone: "${m[5]}"`);
+      const full = `${footer.slice(0, footer.length - m[5].length)}${FULL}`;
+      if (visLen(full) <= cols) assert.equal(m[5], FULL, `${at}: the richest form that fits`);
+      else if (visLen(footer) - m[5].length + SHORT.length <= cols) assert.equal(m[5], SHORT, `${at}: the next whole form`);
+      assert.doesNotMatch(footer, /[▴▾] ?0\b/, `${at}: no zero count`);
+      const above = Number(m[2] ?? m[3] ?? 0);
+      const below = Number(m[1] ?? m[4] ?? 0);
+      const shown = lines.filter((l) => /^\s*(?:▶\s*)?WATCH\b/.test(l)).length;
+      assert.equal(shown + above + below, n, `${at}: honest: ${shown} shown + ${above} above + ${below} below`);
+    }
+  }
+});
+
 test('M5: a learned "beat self-healing" efficacy renders a green note on the executable candidate', () => {
   const eff: Eff = { expectedEfficacy: 0.83, n: 6, baseRate: 0.2, nodes: 3, ready: true, lowerBound: null, bar: null, minN: 4, baseN: 0, baseNodes: 0, harmed: 0, baseHarmed: 0 };
   const joined = renderRemedy(ctx(120, 40, [sym()], () => eff)).map((l) => l.replace(/\x1b\[[0-9;]*m/g, '')).join('\n');
