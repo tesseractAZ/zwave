@@ -435,6 +435,51 @@ test('EDGE-CLUSTER: if the shared repeater is ITSELF degrading, no cluster fires
   assert.ok(fired.some((s) => s.kind === 'return-path-degraded' && s.nodeId === 10), 'the repeater surfaces its own per-node fault instead');
 });
 
+test('EDGE-CLUSTER: a head off the roster is not judged — its dwell is kept and the cluster goes on from its first since when the head is back; a head back without its cluster, or a mesh event, clears it (v0.82.0 review)', () => {
+  // The stale prune dropped the dwell of a head missing from the roster, so a
+  // roster blink of the head, or the gap of its replace_failed_node, logged
+  // "edge-cluster cleared" on its return and a fresh onset five minutes later.
+  const head = node(10, { stats: st([]) });
+  const members = [6, 7, 8].map((i) => node(i, { stats: st([10]) }));
+  const recent = (now: number, per: Partial<EvidenceSample> = BAD) => new Map<number, EvidenceSample[]>([
+    [10, window(now, 12, OK)],
+    ...[6, 7, 8].map((i) => [i, window(now, 12, per)] as [number, EvidenceSample[]]),
+  ]);
+  const inp = (now: number, withHead = true, per: Partial<EvidenceSample> = BAD) =>
+    input({ nodes: [node(1), ...(withHead ? [head] : []), ...members], recent: recent(now, per), now });
+  const state: SymptomState = new Map();
+  const first = settle((n) => inp(n), state, T, 8).find((s) => s.kind === 'edge-cluster');
+  assert.ok(first, 'fixture guard: matured');
+  const since = first.sinceMs;
+  for (const m of [9, 10]) {
+    const out = detectSymptoms(inp(T + m * MIN, false), state);
+    assert.equal(out.filter((s) => s.kind === 'edge-cluster').length, 0, `T+${m}: no head on the roster, no cluster shown`);
+    assert.equal(state.get('10:edge-cluster')?.since, since, `T+${m}: the dwell is kept`);
+  }
+  const back = detectSymptoms(inp(T + 11 * MIN), state).find((s) => s.kind === 'edge-cluster');
+  assert.equal(back?.sinceMs, since, 'shown on the return tick, from its first since, not re-armed');
+  // Back on the roster with its members recovered: judged, and the key goes.
+  assert.equal(detectSymptoms(inp(T + 12 * MIN, true, OK), state).filter((s) => s.kind === 'edge-cluster').length, 0);
+  assert.equal(state.has('10:edge-cluster'), false, 'a head on the roster heading no cluster loses its dwell');
+  // A mesh event owns the story, the head off the roster or not.
+  const others = [11, 12, 13, 14, 15].map((i) => node(i, { stats: st([]) }));
+  const now = T + 20 * MIN;
+  const meshState: SymptomState = new Map([
+    ['10:edge-cluster', { since: T, lastSeen: now - MIN, hits: 20 }],
+    ['mesh:mesh-interference', { since: T, lastSeen: now - MIN, hits: 20 }],
+  ]);
+  const meshOut = detectSymptoms(input({
+    nodes: [node(1), ...members, ...others],
+    recent: new Map<number, EvidenceSample[]>([
+      ...[6, 7, 8].map((i) => [i, window(now, 12, BAD)] as [number, EvidenceSample[]]),
+      ...[11, 12, 13, 14, 15].map((i) => [i, window(now, 12, OK)] as [number, EvidenceSample[]]),
+    ]),
+    now,
+  }), meshState);
+  assert.ok(meshOut.some((s) => s.kind === 'mesh-interference'), 'fixture guard: a mesh event');
+  assert.equal(meshState.has('10:edge-cluster'), false, 'superseded by the mesh event though its head is off the roster');
+});
+
 test('EDGE-CLUSTER: a mesh-wide event SUPPRESSES the cluster (mesh owns the story)', () => {
   // 8 degrading dependents through #10 → broad enough to trip the mesh gate; the
   // cluster yields and the members subsume under the mesh event, not the cluster.

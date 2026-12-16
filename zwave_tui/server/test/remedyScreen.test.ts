@@ -1703,31 +1703,57 @@ test('the owed line at 60 columns: the middle form, singular and plural (review)
   assert.match(plain(renderRemedy(ctxWith(60, 40, [sym()], over(3)))), /\n {4}○ 3 verification probes still owed — score pending\n/);
 });
 
-test('before the engine\'s first tick since start, REMEDY counts no node as unmeasured: none is rated yet (v0.82.0 review)', () => {
-  // The count reads the missed-replies verdicts of the tick whose symptoms are
-  // shown; before the first there are none, so it counted every quiet
-  // listening node and fell at that tick. Home Assistant waits for the tick.
+test('before the engine\'s first tick since start, REMEDY reads "not judged yet" in place of every coverage state, at every width (v0.82.0 review)', () => {
+  // The symptom list is empty then only because the engine has not run: the
+  // all-clear and partial states said no symptom was firing while a node-down
+  // raised before the restart came back a tick later, and the unmeasured count
+  // read the missed-replies verdicts of a tick that had not happened.
   const LEARN = { ...ENG, total: 39, ready: 0, timeoutReady: 0, rttReady: 0, rttCeiling: 0, rssiReady: 0 };
   const states: Array<[string, ReturnType<DataProvider['engineStatus']>, RegExp]> = [
-    ['all-clear', { ...ENG, timeoutWindowBlind: 2 }, /✓ All clear/],
-    ['partial', { ...PARTIAL, timeoutWindowBlind: 38 }, /partial detector coverage/],
+    ['all-clear', ENG, /✓ All clear/],
+    ['all-clear, unmeasured', { ...ENG, timeoutWindowBlind: 2 }, /✓ All clear/],
+    ['partial', PARTIAL, /◑ No symptoms — partial detector coverage/],
+    ['partial, unmeasured', { ...PARTIAL, timeoutWindowBlind: 38 }, /◑ No symptoms — partial detector coverage/],
     ['learning', { ...LEARN, timeoutWindowBlind: 38 }, /◷ Learning/],
   ];
+  const heads: Record<number, string> = {
+    200: '    ◷ Not judged yet — the symptom engine has not run since start.',
+    80: '    ◷ Not judged yet — the symptom engine has not run since start.',
+    60: '    ◷ Not judged yet — no engine tick since start.',
+    40: '    ◷ Not judged yet.',
+  };
   for (const [label, eng, guard] of states) {
-    const pre = plain(renderRemedy(engCtx(80, 30, { ...eng, ran: false })));
-    assert.match(pre, guard, `${label}: fixture guard`);
-    assert.doesNotMatch(pre, /unmeasured|too quiet|not rated on|\d+ not rated/, `${label}: no count before the tick: ${pre}`);
-    assert.match(pre, /timeout: none rated yet — waiting for the first roster and engine tick\./, `${label}: ${pre}`);
-    assert.match(plain(renderRemedy(engCtx(60, 30, { ...eng, ran: false }))), /timeout: none rated yet — no engine tick since start\./, `${label} at 60`);
-    assert.match(plain(renderRemedy(engCtx(40, 30, { ...eng, ran: false }))), /timeout: none rated yet\./, `${label} at 40`);
-    // After it, and when the field is absent (it reads as true), the count is back.
-    for (const after of [{ ...eng, ran: true }, eng]) {
-      const t = plain(renderRemedy(engCtx(80, 30, after)));
-      assert.doesNotMatch(t, /none rated yet/, `${label}: ran ${String(after.ran)}`);
-      assert.match(t, /too quiet, asleep or Dead/, `${label}: ran ${String(after.ran)}: the count is back`);
+    // After the tick, and with the field absent (it reads as true): the state itself.
+    for (const after of [{ ...eng, ran: true }, eng]) assert.match(plain(renderRemedy(engCtx(80, 30, after))), guard, `${label}: ran ${String(after.ran)}`);
+    const para = [
+      `The roster holds ${eng.total} nodes, but the engine has not judged them since`,
+      'the add-on started, so nothing here is diagnosed or cleared — not',
+      'even a node-down raised before the restart.',
+    ];
+    for (const cols of [200, 80, 60, 40]) {
+      const lines = plain(renderRemedy(engCtx(cols, 30, { ...eng, ran: false }))).split('\n');
+      const all = lines.join('\n');
+      const rule = lines.find((l) => l.includes('REMEDY')) ?? '';
+      assert.ok(rule.trimEnd().endsWith('not judged yet'), `${label} at ${cols}: title token: ${rule}`);
+      assert.ok(lines.includes(heads[cols]), `${label} at ${cols}: ${all}`);
+      assert.doesNotMatch(all, /All clear|No symptoms|no symptom|Learning|partial|unmeasured|too quiet|not rated|none rated/, `${label} at ${cols}: no verdict, no count: ${all}`);
+      for (const l of lines) assert.ok(visLen(l) <= cols, `${label} at ${cols}: ${l}`);
+      // The paragraph whole: line for line where it fits, re-flowed to whole words where not.
+      const body = lines.slice(lines.indexOf(heads[cols]) + 2).filter((l) => l.startsWith('    ') && l.trim() !== '');
+      if (cols >= 80) assert.deepEqual(body.slice(0, 3), para.map((l) => '    ' + l), `${label} at ${cols}`);
+      else assert.equal(body.map((l) => l.trim()).join(' ').slice(0, para.join(' ').length), para.join(' '), `${label} at ${cols}: ${all}`);
     }
   }
-  // The all-clear's form sits in its parentheses.
-  assert.match(plain(renderRemedy(engCtx(80, 30, { ...ENG, timeoutWindowBlind: 2, ran: false }))),
-    /\n {4}\(timeout: none rated yet — waiting for the first roster and engine tick\.\)\n/);
+  // One node: "it".
+  assert.match(plain(renderRemedy(engCtx(80, 30, { ...ENG, total: 1, ran: false }))), /\n {4}The roster holds 1 node, but the engine has not judged it since\n/);
+  // The ledger's open episodes belong to this state too.
+  const cx = engCtx(80, 30, { ...ENG, ran: false });
+  (cx.data as { openEpisodes?: () => unknown[] }).openEpisodes = () => ([
+    { key: '7:rtt-degraded', nodeId: 7, kind: 'rtt-degraded', onsetMs: now - 300_000, actionKind: null, confounded: false, beforeFreshN: 4, confirming: true },
+    { key: '9:rate-fallback', nodeId: 9, kind: 'rate-fallback', onsetMs: now - 60_000, actionKind: null, confounded: false, beforeFreshN: 2, confirming: false },
+  ]);
+  assert.match(plain(renderRemedy(cx)), /\n {4}◷ The ledger is still scoring 2 episodes \(1 confirming\) — see ENGINE\.\n/);
+  // An engine that is off, or has no roster, is still said so first.
+  assert.match(plain(renderRemedy(engCtx(80, 30, { ...ENG, enabled: false, ran: false } as never))), /● Engine disabled\./);
+  assert.match(plain(renderRemedy(engCtx(80, 30, { ...ENG, total: 0, ran: false }))), /◷ No nodes yet\./);
 });

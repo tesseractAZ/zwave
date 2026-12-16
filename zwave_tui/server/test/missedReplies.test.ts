@@ -6,7 +6,10 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { detectSymptoms, heldSymptoms, missedReplyWindow, missedReplyScan, armingNodes, heldOnlyNodes, DWELL_MS, PROBE_ANSWER_SPAN_MS, MISSED_REPLY_WINDOW_MS, type SymptomState } from '../src/zwave/symptoms';
 import { NodeStatus, type NodeSnapshot } from '../src/types';
-import type { CoarseBucket, EvidenceSample } from '../src/zwave/evidenceStore';
+import { createEvidenceStore, SAMPLED_KEEP_MS, type CoarseBucket, type EvidenceSample } from '../src/zwave/evidenceStore';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { T, H, B0, MIN, DAY, node, bucket, ring, node16, input, mr, raises, KEY, matured } from './_missedReplies';
 
 
@@ -104,7 +107,71 @@ test('missed-replies: its counts say "the last 24 hours" only when every half-ho
   assert.ok(one, 'fixture guard: held up on one half-hour');
   assert.equal(one.evidence[0].label, 'missed replies (one recorded half-hour)');
   assert.match(one.narrative, /transmissions in the one recorded half-hour of the last 24 hours, but/);
+  // Held up by one read among five recorded half-hours: the count is of the
+  // recorded half-hours, not of those with a send (v0.82.0 review).
+  const five = mr(detectSymptoms(input(T, { 16: ring(bucket(1, { tx: 2, to: 2 }), bucket(2), bucket(3), bucket(4), bucket(5)) }), new Map([[KEY, matured()]])));
+  assert.ok(five, 'fixture guard: held up');
+  assert.equal(five.evidence[0].label, 'missed replies (5 recorded half-hours)');
+  assert.match(five.narrative, /transmissions in the 5 recorded half-hours of the last 24 hours, but 2 times/);
 });
+
+test('missed-replies span through the real store: a quiet node sampled all day reads "(24h)", live and after a restart (v0.82.0 review)', () => {
+  // The store makes a bucket for each half-hour it samples a node in, the
+  // quiet ones included, but save() kept only the half-hours with traffic: after
+  // any restart a day sampled throughout read "16 recorded half-hours". Every
+  // fixture bucket elsewhere has freshN 180, so a sampled, empty half-hour was
+  // never modelled.
+  assert.ok(SAMPLED_KEEP_MS >= MISSED_REPLY_WINDOW_MS, 'the store keeps what the window reads');
+  const dir = mkdtempSync(join(tmpdir(), 'zwtui-mrspan-'));
+  try {
+    const path = join(dir, 'evidence.json');
+    let clock = 0;
+    const mk = () => createEvidenceStore({ path, cadenceMs: MIN, now: () => clock, uptimeMs: () => 3_600_000 });
+    const live = mk();
+    const c = { tx: 0, to: 0, rx: 0 };
+    const stats = () => ({
+      rtt: 30, rssi: -60, lwr: { repeaters: [], protocolDataRate: 3, rssi: -60, repeaterRSSI: [], routeFailedBetween: null },
+      nlwr: null, commandsTX: c.tx, commandsRX: c.rx, commandsDroppedTX: 0, commandsDroppedRX: 0, timeoutResponse: c.to, lastSeen: null,
+    });
+    // Sampled every minute for 24 h 20 min; in every third half-hour one read
+    // of 4 sends loses 3 replies, and the rest of the day is silent.
+    for (let t = T - DAY - 20 * MIN; t <= T; t += MIN) {
+      clock = t;
+      const k = (B0 - Math.floor(t / H) * H) / H; // half-hours before T's
+      const inBucket = t - Math.floor(t / H) * H;
+      const moved = k % 3 === 1 && inBucket >= 10 * MIN && inBucket < 11 * MIN;
+      if (moved) { c.tx += 4; c.to += 3; c.rx += 1; }
+      live.record(16, stats() as never, NodeStatus.Alive, { fresh: moved }, t);
+    }
+    const shown = (buckets: CoarseBucket[], now: number) =>
+      mr(detectSymptoms(input(now, { 16: buckets }), new Map([[KEY, { ...matured(), lastSeen: now - 10_000 }]])));
+    const before = shown(live.coarseForNode(16), T);
+    assert.equal(missedReplyScan(live.coarseForNode(16), T)?.recordedBuckets, 48, 'live: every half-hour of the day');
+    assert.equal(missedReplyScan(live.coarseForNode(16), T)?.activeBuckets, 16, 'fixture guard: 16 with a send');
+    assert.ok(before, 'fixture guard: held up');
+    assert.deepEqual(before.evidence.map((e) => e.label), ['missed replies (24h)', 'half-hours with a miss', 'commands received (24h)']);
+    assert.match(before.narrative, /acknowledged 64 of the controller's transmissions in the last 24 hours, but 48 times/);
+    // A restart: saved, a minute down, loaded into a new store.
+    live.save();
+    clock = T + MIN;
+    const back = mk();
+    back.load();
+    assert.equal(missedReplyScan(back.coarseForNode(16), T + MIN)?.recordedBuckets, 48, 'after the restart: still the whole day');
+    const after = shown(back.coarseForNode(16), T + MIN);
+    assert.ok(after, 'fixture guard: held up');
+    assert.deepEqual(after.evidence.map((e) => e.label), ['missed replies (24h)', 'half-hours with a miss', 'commands received (24h)']);
+    assert.match(after.narrative, /acknowledged 64 of the controller's transmissions in the last 24 hours, but 48 times/);
+    // Only the day is kept empty: the empty half-hour a day old is not saved.
+    const dayOld = (bs: CoarseBucket[]) => bs.find((b) => b.t0 === B0 - 48 * H);
+    assert.equal(dayOld(live.coarseForNode(16))?.n, 30, 'fixture guard: sampled, empty, a day old');
+    assert.equal(dayOld(live.coarseForNode(16))?.invalidW, 0, 'fixture guard: nothing else keeps it');
+    assert.equal(dayOld(back.coarseForNode(16)), undefined);
+    for (let k = 0; k < 48; k++) assert.ok(back.coarseForNode(16).some((b) => b.t0 === B0 - k * H), `half-hour ${k} kept`);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 
 test('missed-replies does not raise before the dwell', () => {
   assert.equal(mr(detectSymptoms(input(T, { 16: node16() }), new Map())), undefined);
@@ -1119,4 +1186,21 @@ test('heldOnlyNodes: a node quarantined only for a held symptom is named apart f
   assert.deepEqual(at([['16:missed-replies', e({ raised: true, held: true })], ['16:chronic-return-path', e({ lastSeen: T - DWELL_MS - 1 })]]), { arming: [16], held: [16] });
   // The unheld one at exactly the dwell still counts: the node is arming (review).
   assert.deepEqual(at([['16:missed-replies', e({ raised: true, held: true })], ['16:chronic-return-path', e({ lastSeen: T - DWELL_MS })]]), { arming: [16], held: [] });
+});
+
+test('missed-replies: a sum of shares exactly on the 15 % line holds and raises, as the inclusive rule says; just under it does not (v0.82.0 review)', () => {
+  // Shares such as 3/10 are inexact in binary: ten of them and ten answered
+  // half-hours sum to 2.9999999999999996, under the 3 of 0.15 × 20.
+  const missed = (from: number, to: number, c: { tx: number; to: number; rx: number }) => Array.from({ length: to - from + 1 }, (_, i) => bucket(from + i, c));
+  // A raised one at exactly 15 %, its newest three answered but only 5 h after the miss: held.
+  const a = ring(...missed(11, 20, { tx: 10, to: 3, rx: 7 }), ...answeredRun(1, 10, { tx: 10, rx: 10 }));
+  assert.equal(missedReplyScan(a, T)?.missShareSum !== 3, true, 'fixture guard: the float sum is off the line');
+  assert.ok(shownRaised(a).s, 'ten shares of 3/10 and ten answered: held');
+  assert.ok(shownRaised(ring(...missed(3, 20, { tx: 6, to: 1, rx: 5 }), ...answeredRun(1, 2, { tx: 6, rx: 6 }))).s, 'eighteen shares of 1/6 and two answered: held');
+  // Just under: one of the misses a thousandth short.
+  const under = ring(...missed(12, 20, { tx: 1000, to: 300, rx: 700 }), bucket(11, { tx: 1000, to: 299, rx: 701 }), ...answeredRun(1, 10, { tx: 10, rx: 10 }));
+  assert.equal(shownRaised(under).s, undefined, 'a thousandth of a share under the line clears');
+  // A fresh one at exactly 15 %: 21 of 62 sends, seven misses in a row, no heavy pair.
+  const fresh = ring(...answeredRun(8, 20, { tx: 1, rx: 1 }), ...missed(1, 7, { tx: 7, to: 3, rx: 4 }));
+  assert.ok(raises(fresh, { sweepMs: 2 * 3_600_000 }), 'raised on the line');
 });

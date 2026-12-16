@@ -311,14 +311,6 @@ interface Ledger {
  * making sure the sentence an operator cannot afford to miss is the one that
  * survives.
  */
-/** The unmeasured line before the engine's first tick since start (v0.82.0
- *  review), longest first: no timeout detector has rated a node yet. */
-const PRE_TICK_FORMS = [
-  '    timeout: none rated yet — waiting for the first roster and engine tick.',
-  '    timeout: none rated yet — no engine tick since start.',
-  '    timeout: none rated yet.',
-];
-
 const CAVEAT = /deletes|discards|priority route|half-interviewed|comes back|re-churn/i;
 const PRIORITY = /priority route/i;
 
@@ -736,8 +728,9 @@ function bandLabel(eng: { band: number; bands: number }, compact = false): strin
   return compact ? `${from}–${from + width}h` : `the ${hh(from)}–${hh(from + width)} band`;
 }
 
-/** Which of REMEDY's five no-symptom states the body rendered (v0.52.0). */
-type EmptyState = 'disabled' | 'no-nodes' | 'learning' | 'partial' | 'clear';
+/** Which of REMEDY's six no-symptom states the body rendered (v0.52.0;
+ *  not-judged v0.82.0). */
+type EmptyState = 'disabled' | 'no-nodes' | 'not-judged' | 'learning' | 'partial' | 'clear';
 
 /** Total by construction: a new EmptyState fails the typecheck until it is
  *  given a token, rather than quietly inheriting "all clear". */
@@ -745,6 +738,7 @@ const EMPTY_TOKEN: Record<EmptyState, string> = {
   clear: 'all clear',
   disabled: 'engine off',
   'no-nodes': 'no roster',
+  'not-judged': 'not judged yet',
   learning: 'learning',
   partial: 'no symptoms · partial coverage',
 };
@@ -805,7 +799,7 @@ export function renderRemedy(ctx: ScreenCtx): string[] {
     // than the terminal (v0.80.0): kept line for line where every line fits,
     // so the familiar text is unchanged, and word-wrapped otherwise — at 40
     // columns the all-clear's first line was cut blind, and at 60 the
-    // disabled and no-nodes paragraphs were. Each of the five empty states'
+    // disabled and no-nodes paragraphs were. Each of the six empty states'
     // paragraphs goes through it, and the two-line ceiling note; the one-line
     // notes pick from ladders of their own.
     const para = (lines: string[]): string[] => (lines.every((l) => visLen(l) <= W)
@@ -864,12 +858,6 @@ export function renderRemedy(ctx: ScreenCtx): string[] {
       // The longest whole form that fits, clipWords as the floor (v0.80.0).
       const fitForm = (forms: string[]): string =>
         '    ' + clipWords((forms.find((f) => visLen(f) <= W) ?? forms[forms.length - 1]).slice(4), W - 4);
-      // BEFORE THE FIRST ENGINE TICK (v0.82.0 review). The unmeasured count
-      // reads the missed-replies verdicts of the tick whose symptoms are shown;
-      // before the first one there are none, so it counted every quiet
-      // listening node and fell at that tick with nothing changed. Home
-      // Assistant and /api/health wait for the tick; this screen says so.
-      const preTick = eng.ran === false;
       const counts = (): string[] => [
         c.grey(`      timeouts ${eng.timeoutReady}/${eng.total}`),
         // v0.80.0: nodes no timeout detector can RATE (v0.82.0: under 20 sends
@@ -878,7 +866,7 @@ export function renderRemedy(ctx: ScreenCtx): string[] {
         // unknown, or a clock stepped back) —
         // `timeouts 33/39` alone read as 33 nodes judged. Its own field
         // beside the series it qualifies.
-        ...(eng.timeoutWindowBlind > 0 && !preTick ? [c.grey(`unmeasured ${eng.timeoutWindowBlind}`)] : []),
+        ...(eng.timeoutWindowBlind > 0 ? [c.grey(`unmeasured ${eng.timeoutWindowBlind}`)] : []),
         c.grey(`rtt ${eng.rttReady}/${eng.total}`),
         // v0.79.0: rtt nodes with no learned band whom the fixed ceiling still
         // judges. Its own field, so the rtt count keeps meaning "learned".
@@ -918,9 +906,7 @@ export function renderRemedy(ctx: ScreenCtx): string[] {
       // one a routed mesh sits in, and its counts said nothing about them.
       // v0.82.0: no timeout detector rates them — missed-replies judges a
       // quiet listening node over 24 h, so only the truly unrated are counted.
-      const unmeasuredNote = (): string[] => (preTick
-        ? [c.grey(fitForm(PRE_TICK_FORMS))]
-        : eng.timeoutWindowBlind > 0
+      const unmeasuredNote = (): string[] => (eng.timeoutWindowBlind > 0
         ? [c.grey(fitForm([
           `    timeout: ${eng.timeoutWindowBlind} not rated — too quiet, asleep or Dead; no timeout detector judges them.`,
           `    timeout: ${eng.timeoutWindowBlind} not rated — too quiet, asleep or Dead; timeout detectors skip them.`,
@@ -954,7 +940,30 @@ export function renderRemedy(ctx: ScreenCtx): string[] {
         return [c.grey(clipWords(forms.find((f) => f.length <= W) ?? forms[forms.length - 1], W))];
       };
 
-      if (eng.timeoutReady === 0 && eng.rttReady === 0) {
+      if (eng.ran === false) {
+        empty = 'not-judged';
+        // BEFORE THE ENGINE'S FIRST TICK (v0.82.0 review). The roster is in,
+        // but the symptom list is empty only because the engine has not run
+        // since start: a node-down raised before the restart is restored at
+        // that tick. "No symptoms" and the coverage verdicts below would judge
+        // a mesh nothing has judged, and the unmeasured count reads the
+        // missed-replies verdicts of a tick that has not happened (it counted
+        // every quiet listening node). Home Assistant and /api/health wait for
+        // the same tick.
+        body.push(c.cyan(pickHead([
+          '    ◷ Not judged yet — the symptom engine has not run since start.',
+          '    ◷ Not judged yet — no engine tick since start.',
+          '    ◷ Not judged yet.',
+        ])));
+        body.push('');
+        const roster = eng.total === 1 ? '1 node' : `${eng.total} nodes`;
+        body.push(...para([
+          `    The roster holds ${roster}, but the engine has not judged ${eng.total === 1 ? 'it' : 'them'} since`,
+          '    the add-on started, so nothing here is diagnosed or cleared — not',
+          '    even a node-down raised before the restart.',
+        ]).map((l) => c.grey(l)));
+        body.push(...episodeLine());
+      } else if (eng.timeoutReady === 0 && eng.rttReady === 0) {
         empty = 'learning';
         // NOTHING has graduated. Deliberately silent about symptoms: with no
         // learned detector able to fire, "no symptoms" would describe the
@@ -1043,9 +1052,7 @@ export function renderRemedy(ctx: ScreenCtx): string[] {
         body.push(c.grey(visLen(bandLine) <= W ? bandLine
           : `    for ${bandLabel(eng, true)}, no symptom firing.`));
         // Those thin windows, as a count with no verdict word beside the ✓.
-        if (preTick) {
-          body.push(c.grey(fitForm(PRE_TICK_FORMS.map((f) => `    (${f.slice(4, -1)}.)`))));
-        } else if (eng.timeoutWindowBlind > 0) {
+        if (eng.timeoutWindowBlind > 0) {
           const b = eng.timeoutWindowBlind;
           const forms = [
             `    (${b} of ${eng.total}: not rated on timeouts — too quiet, asleep or Dead.)`,

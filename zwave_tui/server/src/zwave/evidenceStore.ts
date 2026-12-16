@@ -706,6 +706,12 @@ const MAX_DETECTOR_WINDOW_MS = 30 * 60_000;
 const DEFAULT_CADENCE_MS = 10_000;
 const DEFAULT_MAX_AGE_MS = 60 * 60 * 1000; // fine tier only
 export const COARSE_BUCKET_MS = 30 * 60 * 1000;
+/** Every half-hour sampled this recently is persisted, empty or not (v0.82.0
+ *  review). The missed-replies card counts the half-hours the add-on sampled
+ *  a node in over the last day (symptoms.ts MISSED_REPLY_WINDOW_MS, which this
+ *  must cover): save() dropped the quiet ones, so after any restart a day the
+ *  add-on had sampled throughout read as one it had held for a few hours. */
+export const SAMPLED_KEEP_MS = 24 * 60 * 60_000;
 const DEFAULT_COARSE_HORIZON_MS = 14 * 24 * 60 * 60 * 1000;
 const DEFAULT_BOOT_GRACE_MS = 180 * 1000;
 /** Z-Wave's shared bandwidth is ~10–20 msg/s mesh-wide; 40/s per node is safely impossible. */
@@ -1623,7 +1629,7 @@ export function createEvidenceStore(opts: EvidenceStoreOptions): EvidenceStore {
         const saveCutoff = now() - coarseHorizonMs;
         for (const [id, ring] of coarse) {
           if (!Number.isInteger(id) || id <= 0) continue;
-          const keep = ring.filter((b) => bucketWorthPersisting(b) && b.t0 >= saveCutoff);
+          const keep = ring.filter((b) => (bucketWorthPersisting(b) || now() - b.t0 < SAMPLED_KEEP_MS) && b.t0 >= saveCutoff);
           if (keep.length === 0) continue;
           const cols: CoarseCols = { t0: [], n: [], fN: [], iW: [], dTx: [], dTo: [], dDr: [], dRx: [], fl: [], rc: [], s2: [], s2N: [], rN: [], rS: [], rMin: [], rMax: [], ttN: [], ttS: [], rate: [] };
           for (const b of keep) {

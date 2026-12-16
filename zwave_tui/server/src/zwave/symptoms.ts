@@ -301,6 +301,13 @@ const QUIET_SWEEPS = 3;
 export const WINDOW_MS = 10 * 60_000; // windowed-rate lookback
 const MIN_WINDOW_TX = 20; // minimum successful sends for a rate to be meaningful
 const TIMEOUT_RATE_ABS = 0.15; // chronic absolute threshold (health-check rubric)
+/** The tolerance a SUM of per-half-hour shares is held to the absolute line
+ *  with (v0.82.0 review). The rule is inclusive, and shares such as 3/10 are
+ *  inexact in binary: twenty half-hours of 3/20 sum to 2.9999999999999996,
+ *  under the 3 of 0.15 × 20, so a node exactly on the line was cleared or
+ *  never raised. 1e-9 is orders above the rounding of 48 summed shares and
+ *  far below any difference the 15 % line is meant to draw. */
+const SHARE_SUM_TOLERANCE = 1e-9;
 const TIMEOUT_RATE_MULT = 3; // relative: window rate ≫ this × baseline
 export const CHRONIC_DAYS_MS = 2 * 24 * 60_000 * 60; // 2 days sustained → chronic
 // missed-replies (v0.82.0): requests acknowledged, replies missing, over a day.
@@ -792,7 +799,7 @@ function missedReplyRaises(w: MissedReplyWindow, now: number, sweepMs: number | 
     && w.missedInARow >= MISSED_REPLY_IN_A_ROW
     && w.newestMissAt != null
     && now - w.newestMissAt < Math.max(MISSED_REPLY_RECENT_MS, (sweepMs ?? 0) + MISSED_REPLY_RECENT_MARGIN_MS)
-    && (w.missShareSum >= TIMEOUT_RATE_ABS * w.judgedBuckets || missedReplyHeavyPair(w))
+    && (w.missShareSum >= TIMEOUT_RATE_ABS * w.judgedBuckets - SHARE_SUM_TOLERANCE || missedReplyHeavyPair(w))
     && missedReplyHolds(w);
 }
 
@@ -837,7 +844,7 @@ function missedReplyHolds(w: MissedReplyWindow): boolean {
   // after old misses leave the day (review: a raise resting on a burst at the
   // 24 h edge cleared the next tick).
   return w.timeouts > 0 && !recovered
-    && (w.missShareSum >= TIMEOUT_RATE_ABS * w.judgedBuckets || w.newestShare >= TIMEOUT_RATE_ABS);
+    && (w.missShareSum >= TIMEOUT_RATE_ABS * w.judgedBuckets - SHARE_SUM_TOLERANCE || w.newestShare >= TIMEOUT_RATE_ABS);
 }
 
 /** Count Alive↔Dead flap transitions in the window (event-driven dFlaps). */
@@ -1716,11 +1723,20 @@ export function detectSymptoms(input: DetectInput, state: SymptomState): Symptom
   }
   // Clear the dwell for any edge-cluster key that lost quorum, vanished, or was
   // superseded by a mesh event this tick — else a stale `since` would let a
-  // re-formed cluster mature instantly (and the map would leak keys).
+  // re-formed cluster mature instantly (and the map would leak keys). A head
+  // OFF the roster is not judged (v0.82.0 review): its dwell is kept, as every
+  // per-node kind's is, so a roster blink of the head neither ends its cluster
+  // nor re-arms it on return; the data layer's eviction drops the key if the
+  // head never comes back. A mesh event still supersedes it.
   {
+    const onRoster = new Set(nodes.map((n) => n.nodeId));
     const stale: string[] = [];
     for (const k of state.keys()) {
-      if (k.endsWith(EDGE_SUFFIX) && !edgeReps.has(Number(k.slice(0, -EDGE_SUFFIX.length)))) stale.push(k);
+      if (!k.endsWith(EDGE_SUFFIX)) continue;
+      const rep = Number(k.slice(0, -EDGE_SUFFIX.length));
+      if (edgeReps.has(rep)) continue;
+      if (!meshEventId && !onRoster.has(rep)) continue; // the head is off the roster
+      stale.push(k);
     }
     for (const k of stale) state.delete(k);
   }

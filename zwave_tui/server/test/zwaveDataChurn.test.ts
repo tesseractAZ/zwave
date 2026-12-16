@@ -5503,3 +5503,103 @@ test('a node off the roster keeps its logged symptoms: none is logged cleared wh
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+/** Nodes 7 and 70 on the roster, both listening, each raising missed-replies
+ *  on the coarse shape `shapes` holds for it (v0.82.0 review). */
+async function offRosterRig() {
+  const ha = fakeHa();
+  const dir = mkdtempSync(join(tmpdir(), 'zwtui-offroster-'));
+  const NODE70 = { node_id: 70, status: 4, ready: true, is_routing: true, is_secure: false };
+  rosterNodes = [NODE7, NODE70];
+  const zd = await bootedZwaveData(ha, {
+    refreshMs: 60_000, routePollMs: 60_000, evidenceSampleMs: 60_000,
+    evidencePath: join(dir, 'evidence.json'), baselinesPath: join(dir, 'baselines.json'),
+    outcomesPath: join(dir, 'outcomes.json'), driverWsUrl: null, evictAfterMs: 50,
+  });
+  await waitFor(() => [7, 70].every((id) => zd.snapshot().some((n: NodeSnapshot) => n.nodeId === id)), 4000);
+  const priv = zd as unknown as { runEngine: (now: number) => void; tick: () => Promise<void>; pollTimer: ReturnType<typeof setTimeout> | null;
+    lastNodes: NodeSnapshot[]; evidenceStore: { coarseForNode: (id: number) => CoarseBucket[] };
+    loggedSymptomKeys: Map<string, { severity: string; nodeId: number | null; kind: string }> };
+  const poll = async () => { if (priv.pollTimer) clearTimeout(priv.pollTimer); await priv.tick(); };
+  const T0 = Date.now();
+  const shapes = new Map<number, CoarseBucket[]>([[7, missedReplyRing(T0)], [70, missedReplyRing(T0)]]);
+  priv.evidenceStore.coarseForNode = (id) => shapes.get(id) ?? [];
+  const listening = (over: Partial<NodeSnapshot> = {}): NodeSnapshot[] => zd.snapshot()
+    .map((n) => (n.nodeId === 7 || n.nodeId === 70 ? { ...n, isListening: true, status: NodeStatus.Alive, ...(n.nodeId === 7 ? over : {}) } : n));
+  const lines = (id: number) => zd.events().filter((e) => e.kind === 'symptom' && e.nodeId === id).reverse()
+    .map((e) => (/^[a-z0-9-]+: /.test(e.text) ? `onset ${e.text.slice(0, e.text.indexOf(':'))}` : e.text));
+  const keysOf = (id: number) => [...priv.loggedSymptomKeys.keys()].filter((k) => k.startsWith(`${id}:`));
+  const done = () => { rosterNodes = [NODE7]; zd.stop(); rmSync(dir, { recursive: true, force: true }); };
+  return { zd, priv, poll, T0, shapes, listening, lines, keysOf, done, NODE70 };
+}
+const cleanRing = (bs: CoarseBucket[]) => bs.map((b) => ({ ...b, dTimeout: 0 }));
+
+test('a node back on the roster after a blink is judged again: its symptom\'s end is logged (v0.82.0 review)', async () => {
+  // The round-32 hold kept an off-roster node's keys; nothing pinned that it
+  // lets go once the node is back, so a latch that kept such a node unjudged
+  // passed the suite and its recovery was never logged.
+  const r = await offRosterRig();
+  try {
+    r.priv.lastNodes = r.listening();
+    r.priv.runEngine(r.T0);
+    r.priv.runEngine(r.T0 + 6 * 60_000);
+    assert.deepEqual(r.lines(7), ['onset missed-replies'], 'fixture guard: raised and logged');
+    rosterNodes = [r.NODE70];
+    await r.poll();
+    r.priv.runEngine(r.T0 + 7 * 60_000);
+    rosterNodes = [NODE7, r.NODE70];
+    await r.poll();
+    r.priv.lastNodes = r.listening();
+    r.priv.runEngine(r.T0 + 8 * 60_000);
+    assert.deepEqual(r.lines(7), ['onset missed-replies'], 'fixture guard: the blink logged nothing');
+    r.shapes.set(7, cleanRing(r.shapes.get(7)!));
+    r.priv.runEngine(r.T0 + 9 * 60_000);
+    assert.deepEqual(r.lines(7), ['onset missed-replies', 'missed-replies cleared'], 'judged clear once back');
+    assert.deepEqual(r.keysOf(7), []);
+  } finally { r.done(); }
+});
+
+test('a not-ready node on the roster is judged: its missed-replies end is logged, as the detector judges it with no ready gate (v0.82.0 review)', async () => {
+  // A failed interview on the faulty node must not blind missed-replies; the
+  // Log's roster set must hold every roster node, not only the ready ones.
+  const r = await offRosterRig();
+  try {
+    r.priv.lastNodes = r.listening({ ready: false });
+    r.priv.runEngine(r.T0);
+    r.priv.runEngine(r.T0 + 6 * 60_000);
+    assert.deepEqual(r.lines(7), ['onset missed-replies'], 'fixture guard: raised on a not-ready node');
+    r.shapes.set(7, cleanRing(r.shapes.get(7)!));
+    r.priv.runEngine(r.T0 + 7 * 60_000);
+    assert.deepEqual(r.lines(7), ['onset missed-replies', 'missed-replies cleared']);
+  } finally { r.done(); }
+});
+
+test('an eviction drops only the evicted node\'s logged keys, every kind of them: node 70 is untouched by node 7\'s, and a device on 7\'s freed id inherits no edge cluster (v0.82.0 review)', async () => {
+  const r = await offRosterRig();
+  try {
+    r.priv.lastNodes = r.listening();
+    r.priv.runEngine(r.T0);
+    r.priv.runEngine(r.T0 + 6 * 60_000);
+    assert.deepEqual(r.lines(70), ['onset missed-replies'], 'fixture guard: 70 raised and logged');
+    r.priv.loggedSymptomKeys.set('7:edge-cluster', { severity: 'warn', nodeId: 7, kind: 'edge-cluster' });
+    rosterNodes = [r.NODE70];
+    await r.poll();
+    r.priv.runEngine(r.T0 + 7 * 60_000);
+    await sleep(80);
+    await r.poll();
+    assert.ok(r.zd.events().some((e) => /node 7 left the network/.test(e.text)), 'fixture guard: evicted');
+    assert.deepEqual(r.keysOf(7), [], 'every kind of the evicted node\'s keys goes');
+    assert.deepEqual(r.keysOf(70), ['70:missed-replies'], 'node 70\'s key is not one of them');
+    r.priv.lastNodes = r.listening();
+    r.priv.runEngine(r.T0 + 8 * 60_000);
+    assert.ok(r.zd.symptoms().some((x) => x.nodeId === 70 && x.kind === 'missed-replies'), 'fixture guard: 70 still shown');
+    assert.deepEqual(r.lines(70), ['onset missed-replies'], 'node 70 keeps its key: no second onset');
+    // Another device on the freed id, quiet: nothing of the old one is logged.
+    r.shapes.set(7, []);
+    rosterNodes = [NODE7, r.NODE70];
+    await r.poll();
+    r.priv.lastNodes = r.listening();
+    r.priv.runEngine(r.T0 + 9 * 60_000);
+    assert.deepEqual(r.lines(7), ['onset missed-replies'], 'no edge-cluster cleared for the new device');
+  } finally { r.done(); }
+});

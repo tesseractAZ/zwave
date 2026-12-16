@@ -567,9 +567,13 @@ test('/api/health waits for the publisher\'s gate: before the engine has run, de
   const eng = { enabled: true, ready: 3, total: 38, timeoutReady: 38, timeoutWindowBlind: 0, rttReady: 22, rttCeiling: 0, rssiReady: 22, band: 0, bands: 6 };
   let ran = false;
   let syms: Symptom[] = [];
-  const d = data({ engineStatus: () => ({ ...eng, ran }), symptoms: () => syms });
+  let ready = false;
+  const d = data({ ready: () => ready, engineStatus: () => ({ ...eng, ran }), symptoms: () => syms });
   const bo = { writeActions: false, startedAt: 0 };
   assert.deepEqual(healthConclusions(d, 1e12, bo), { conclusionsReady: false, degraded: null, degradedReason: 'not judged yet — waiting for the first roster and engine tick', engine: {} });
+  // The roster in, the tick still to come: the reason names only that (v0.82.0 review).
+  ready = true;
+  assert.deepEqual(healthConclusions(d, 1e12, bo), { conclusionsReady: false, degraded: null, degradedReason: 'not judged yet — waiting for the engine\'s first tick', engine: {} });
   syms = [sym({ severity: 'crit' })];
   assert.equal(healthConclusions(d, 1e12, bo).degraded, null, 'nothing is judged before the first tick, whatever the list holds');
   ran = true;

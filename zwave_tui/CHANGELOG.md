@@ -61,9 +61,13 @@ instead.
   event, though a mesh event or an edge cluster folds it under itself, as it
   does a return-path symptom, and it raises no summons.
 - Its counts state the span they cover: "in the last 24 hours" and "(24h)"
-  only when every half-hour of the day was recorded; on a younger store (a
+  only when the node was sampled in every half-hour of the day; otherwise (a
   fresh install, a reset, add-on downtime) they read "in the N recorded
-  half-hours of the last 24 hours" and "(N recorded half-hours)".
+  half-hours of the last 24 hours" and "(N recorded half-hours)". The store
+  keeps every half-hour it sampled in the last day across a restart, quiet
+  ones included. A store written by 0.81.0 or earlier kept only the
+  half-hours that held traffic, so for a day after the upgrade the span
+  counts those.
 - REMEDY shows three steps: a power-cycle, then the path, then a re-interview,
   blocked while replies go missing. The power-cycle step's first line is a
   value refresh from the Actions menu, which shows at once whether replies
@@ -86,11 +90,6 @@ instead.
   all-clear's count reads "not rated on timeouts — too quiet, asleep or
   Dead"), where they read "too quiet in 10 min" or "too little traffic in 10
   min".
-- Before the engine's first tick after a start, REMEDY counts no node as
-  unmeasured and reads `timeout: none rated yet — waiting for the first roster
-  and engine tick`. The count reads that tick's verdicts, so before it the
-  count held every quiet listening node, then fell at the tick with nothing
-  changed. Home Assistant already waited for the tick.
 
 ### Changed — edge-cluster
 
@@ -100,9 +99,22 @@ instead.
   flagged.
 - Every edge-cluster plan says the repeater is not marked degrading rather
   than that it looks fine.
+- A head repeater off the roster (a roster blink, the gap of a
+  `replace_failed_node`) is not judged: its cluster's dwell is kept, so on its
+  return the cluster goes on. Through 0.81.0 the Log read `edge-cluster
+  cleared` and announced the cluster again five minutes later. A member off
+  the roster is still not counted toward the quorum.
 
 ### Changed — REMEDY
 
+- Before the engine's first tick after a start, REMEDY reads `◷ Not judged
+  yet — the symptom engine has not run since start.` (title `not judged yet`)
+  in place of the all-clear, partial-coverage and learning states. The
+  symptom list is empty then only because nothing has been judged: those
+  states said no symptom was firing while a `node-down` raised before the
+  restart came back a tick later, and the unmeasured count held every quiet
+  listening node, then fell at the tick with nothing changed. Home Assistant
+  already waited for the tick.
 - A card of a kind the ledger never scores (`node-down`, `missed-report`,
   `repeated-frames`, `missed-replies`) no longer says its node's owed
   verification probes leave a score pending. Those probes belong to another
@@ -135,6 +147,13 @@ instead.
   logged `cleared`; its eviction drops them without a line, as a device swap
   does, beside `node N left the network`. Through 0.81.0 each was logged
   `<kind> cleared`.
+
+### Changed — `/api/health`
+
+- Before the first engine tick, `degradedReason` names only what is still
+  awaited: `not judged yet — waiting for the engine's first tick` once the
+  roster is in, where it read `waiting for the first roster and engine tick`
+  until the first tick.
 
 ### Fixed — REMEDY overflow footer
 

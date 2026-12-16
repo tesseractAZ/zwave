@@ -462,7 +462,12 @@ export interface HealthConclusions {
 
 export function healthConclusions(data: DataProvider, now: number, bo: BuildOpts): HealthConclusions {
   if (!conclusionsReady(data)) {
-    return { conclusionsReady: false, degraded: null, degradedReason: 'not judged yet — waiting for the first roster and engine tick', engine: {} };
+    // Which half is pending (v0.82.0 review): ready() turns true with the
+    // first roster, so after it only the engine's first tick is awaited.
+    const degradedReason = data.ready()
+      ? 'not judged yet — waiting for the engine\'s first tick'
+      : 'not judged yet — waiting for the first roster and engine tick';
+    return { conclusionsReady: false, degraded: null, degradedReason, engine: {} };
   }
   const conclusions = buildStates(data, now, bo);
   const degraded = conclusions.find((s) => s.entity === ENTITY_DEGRADED);
