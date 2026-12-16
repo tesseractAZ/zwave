@@ -11122,7 +11122,7 @@ const MUTANTS = [
   { id: "edge-head-card-plural", file: "src/zwave/symptoms.ts", tests: ["symptoms"],
     find: "its own card${headKinds.length === 1 ? '' : 's'}",
     repl: "its own card${headKinds.length === 0 ? '' : 's'}",
-    what: "two head cards read 'cards'" },
+    what: "one head card reads 'card', not 'cards'" },
   { id: "edge-head-card-kinds", file: "src/zwave/symptoms.ts", tests: ["symptoms"],
     find: "${headKinds.join(', ')})`;",
     repl: "${headKinds[0]})`;",
