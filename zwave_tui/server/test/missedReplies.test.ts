@@ -151,7 +151,9 @@ test('missed-replies: it clears once three half-hours in a row are answered, the
   const NOW = B0 + 2 * DAY / 48 + PROBE_ANSWER_SPAN_MS; // every bucket up to B0 + H closed and settled
   const judge = (answered: number[]) => {
     const state: SymptomState = new Map([[KEY, { ...matured(), lastSeen: NOW - 10_000 }]]);
-    return mr(detectSymptoms(input(NOW, { 16: ring(...misses, ...answered.map(ans)) }), state));
+    // An empty open half-hour, as the store writes it: the newest answered
+    // half-hour must be an answered one, not the newest bucket (review).
+    return mr(detectSymptoms(input(NOW, { 16: ring(...misses, ...answered.map(ans), { ...bucket(0, {}), t0: B0 + 2 * H }) }), state));
   };
   const at6h = MISS + 6 * 3_600_000;
   assert.equal(at6h, B0, 'fixture guard');
