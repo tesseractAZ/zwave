@@ -288,7 +288,8 @@ test('missed-replies: power-cycle first (physical), the path second, re-intervie
     // prevents harm (review: as a fourth it was never drawn).
     assert.deepEqual(p.candidates.map((c) => c.action), [null, null, 'reInterview']);
     const [cycle, path, interview] = p.candidates;
-    assert.match(cycle.title, /^Power-cycle the device/);
+    // Whole: the HA recommendation sensor publishes it, and DOCS quotes it (review).
+    assert.equal(cycle.title, 'Power-cycle the device, then see whether replies come back');
     assert.equal(cycle.cost, 'physical');
     assert.equal(cycle.blocked, null);
     // The refresh is named, not a row, in the FIRST sentence: REMEDY draws

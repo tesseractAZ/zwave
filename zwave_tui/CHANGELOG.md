@@ -56,10 +56,10 @@ instead.
   after the first miss with reads every 1 to 4 hours); and a node that only a
   sweep of 8 hours or slower reads is never raised.
 - Severity warn. It opens no ledger episode of its own, so it queues no
-  verification reads to a node that does not answer them (another episode on
-  the node can still owe some). It does not count toward a mesh event, though
-  a mesh event or an edge cluster folds it under itself, as it does a
-  return-path symptom, and it raises no summons.
+  verification reads to a node whose replies to them go missing (another
+  episode on the node can still owe some). It does not count toward a mesh
+  event, though a mesh event or an edge cluster folds it under itself, as it
+  does a return-path symptom, and it raises no summons.
 - REMEDY shows three steps: a power-cycle, then the path, then a re-interview,
   blocked while replies go missing. The power-cycle step's first line is a
   value refresh from the Actions menu, which shows at once whether replies
@@ -98,6 +98,10 @@ instead.
   `none` (`ghost-suspect`, `chatty-device`, `edge-cluster`): its own episode
   closes unverifiable, so the score never comes. The card without auto-ping
   already left these kinds out.
+- The same cards, and those of the mesh-scoped kinds, no longer file their
+  past episodes under "could not be scored — too few readings": no number of
+  readings scores a kind whose recovery metric is `none`, so the row reads
+  `closed unscored — the kind has no recovery metric; by design, not a gap`.
 
 ### Fixed — REMEDY overflow footer
 

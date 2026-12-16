@@ -1003,11 +1003,15 @@ test('a node with probes OWED says the score is pending, not absent (v0.47.0)', 
 });
 
 test('a probeable node with nothing owed says NOTHING extra (v0.47.0)', () => {
-  const ctxQ: ScreenCtx = { view: mkView(200, 40),
-    data: { ...data([sym()]), probeable: () => true, verifyOwedFor: () => 0 },
-    visibleNodes: nodes, filtering: false, actionsEnabled: true };
-  const joined = plain(renderRemedy(ctxQ));
-  assert.doesNotMatch(joined, /cannot be probed|still owed/, 'no news is no line');
+  // With a runner (v0.82.0 review): without one the card takes the auto-ping
+  // off branch and never reaches the owed check this test is named for.
+  for (const kind of ['return-path-degraded', 'rtt-degraded', 'weak-signal'] as const) {
+    const at = (owed: number): string => plain(renderRemedy({ view: mkView(200, 40),
+      data: { ...data([sym({ kind })]), probeable: () => true, verifyOwedFor: () => owed, autoPingState: () => ({ suppressed: 'none', nodes: [] }) as never },
+      visibleNodes: nodes, filtering: false, actionsEnabled: true }));
+    assert.match(at(3), /3 verification probes still owed/, `${kind}: fixture guard, the owed branch is reached`);
+    assert.doesNotMatch(at(0), /cannot be probed|still owed|score pending|owed — pending|auto-ping is off/, `${kind}: no news is no line`);
+  }
 });
 
 test('a provider that predates probeability claims nothing about it (v0.47.0)', () => {
@@ -1659,4 +1663,32 @@ test('the all-clear\'s thin-window note: the middle and short forms, thin count 
   assert.match(plain(renderRemedy(engCtx(62, 30, e39))), /\(5 of 39: too quiet, asleep or Dead to rate timeouts\.\)/, '62 columns');
   const e120 = { ...ENG, total: 120, timeoutReady: 120, rttReady: 120, rssiReady: 120, timeoutWindowBlind: 100 };
   assert.match(plain(renderRemedy(engCtx(60, 30, e120))), /\(100\/120 not rated on timeouts\.\)/, '60 columns');
+});
+
+// ── review round 29 ──────────────────────────────────────────────────────────
+
+test('a kind with no recovery metric files its unscored episodes by cause, not as too few readings (v0.82.0 review)', () => {
+  // Its evidence floor is never met, so every closure lands in the plain
+  // counter whatever its readings; the row names the cause the scorer applies.
+  const counted = (kind: SymptomKind, n: number) => ({ unverifiableCount: (k: SymptomKind) => (k === kind ? n : 0) });
+  for (const kind of ['ghost-suspect', 'chatty-device', 'edge-cluster'] as const) {
+    assert.equal(metricOf(kind), 'none', `${kind}: fixture guard`);
+    const s = sym({ kind, severity: kind === 'chatty-device' ? 'watch' : 'warn', ...(kind === 'edge-cluster' ? { nodeId: 6, members: [7, 8] } : {}) });
+    const at = (cols: number, n = 3): string => plain(renderRemedy(ctxWith(cols, 40, [s], counted(kind, n))));
+    assert.match(at(200), /\n {4}○ 3 past episodes of this kind closed unscored — the kind has no recovery metric; by design, not a gap\n/, `${kind} at 200`);
+    assert.match(at(200, 1), /\n {4}○ 1 past episode of this kind closed unscored — the kind has no recovery metric; by design, not a gap\n/, `${kind}: singular`);
+    assert.match(at(80), /\n {4}○ 3 past episodes closed unscored — this kind has no recovery metric\n/, `${kind} at 80`);
+    assert.match(at(60), /\n {4}○ 3 past episodes closed unscored — no recovery metric\n/, `${kind} at 60`);
+    for (const cols of [200, 80, 60]) assert.doesNotMatch(at(cols), /too few readings|could not be scored/, `${kind} at ${cols}`);
+    assert.doesNotMatch(at(200, 0), /closed unscored|unscoreable/, `${kind}: silent at zero`);
+  }
+  // Control: a kind with a recovery metric keeps the fixable reading.
+  assert.match(plain(renderRemedy(ctxWith(200, 40, [sym()], counted('return-path-degraded', 3)))),
+    /○ 3 past episodes of this kind could not be scored — too few readings to judge recovery/);
+});
+
+test('the owed line at 60 columns: the middle form, singular and plural (review)', () => {
+  const over = (owed: number) => ({ probeable: () => true, verifyOwedFor: () => owed, autoPingState: () => apSnap() });
+  assert.match(plain(renderRemedy(ctxWith(60, 40, [sym()], over(1)))), /\n {4}○ 1 verification probe still owed — score pending\n/);
+  assert.match(plain(renderRemedy(ctxWith(60, 40, [sym()], over(3)))), /\n {4}○ 3 verification probes still owed — score pending\n/);
 });

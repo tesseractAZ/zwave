@@ -1047,3 +1047,14 @@ test('missed-replies narrative: one received command reads "1 command", however 
   const s = raises(ring(bucket(4, { tx: 4, to: 1 }), bucket(3, { tx: 4, to: 1 }), bucket(2, { tx: 4, to: 1 }), bucket(1, { tx: 4, to: 1, rx: 1 })));
   assert.match(s?.narrative ?? '', /1 command from it reached the controller/);
 });
+
+// ── review round 29 ──────────────────────────────────────────────────────────
+
+test('missed-replies narrative: the request reached the device, the REPLY goes missing (v0.82.0 review)', () => {
+  // DETAIL calls a reached probe read "answered", so the card's own words say
+  // the reply goes missing rather than that the device does not answer.
+  const s = raises(node16());
+  assert.ok(s, 'fixture guard: node 16 raises');
+  assert.match(s.narrative, /Each of those requests was acknowledged, so it reached the device; what goes missing is the reply\. /);
+  assert.doesNotMatch(s.narrative, /does not answer|is the answer\b/);
+});

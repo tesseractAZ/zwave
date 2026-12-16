@@ -410,9 +410,22 @@ function symptomBlock(sym: Symptom, now: number, W: number, nameOf: (id: number)
     // cadence would flatten it, so its windows can never be filled and the
     // verdict is structural. Reported as one number, the permanent kind
     // silently drained the meaning from the fixable one.
+    // A kind with no recovery metric (ghost-suspect, chatty-device,
+    // edge-cluster, the mesh-scoped kinds) lands here whatever its readings:
+    // its evidence floor is never met, so every closure is unverifiable. That
+    // count is structural, like the three below, and "too few readings" would
+    // promise a score more traffic could bring (v0.82.0 review).
     const unver = ledger.unverifiable(sym.kind);
-    if (unver > 0) {
-      const eps = `past episode${unver === 1 ? '' : 's'}`;
+    const eps = `past episode${unver === 1 ? '' : 's'}`;
+    if (unver > 0 && metricOf(sym.kind) === 'none') {
+      rows.push(tally([
+        `○ ${unver} ${eps} of this kind closed unscored — the kind has no recovery metric; by design, not a gap`,
+        `○ ${unver} ${eps} closed unscored — this kind has no recovery metric`,
+        `○ ${unver} ${eps} closed unscored — no recovery metric`,
+        `○ ${unver} unscoreable — no recovery metric`,
+        `○ ${unver} unscoreable`,
+      ]));
+    } else if (unver > 0) {
       rows.push(tally([
         `○ ${unver} ${eps} of this kind could not be scored — too few readings to judge recovery`,
         `○ ${unver} ${eps} could not be scored — too few readings to judge recovery`,

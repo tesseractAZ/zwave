@@ -150,6 +150,7 @@ test('missed-replies recommends the power-cycle after the persistence bar, with 
     assert.equal(r.state, 'physical', `writeActions ${writeActions}`);
     assert.equal(r.attrs.action, null);
     assert.equal(r.attrs.symptom, 'missed-replies');
-    assert.match(String(r.attrs.recommendation), /^Power-cycle the device/);
+    // Whole: an automation may match on it, and DOCS quotes it (review).
+    assert.equal(r.attrs.recommendation, 'Power-cycle the device, then see whether replies come back');
   }
 });

@@ -2026,7 +2026,7 @@ class ZwaveDataImpl implements ZwaveData {
       if (s.kind === 'repeated-frames') continue;
       // Nor does missed-replies (v0.82.0): a 24 h count of missed replies that
       // no per-sample window can score, and its verification reads would go to
-      // a node that does not answer them.
+      // a node whose replies to them go missing.
       if (s.kind === 'missed-replies') continue;
       // An UNPROBEABLE node opens no episode either (v0.38.1). Its evidence
       // windows can never be filled — no lane may wake a sleeping battery or

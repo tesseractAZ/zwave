@@ -757,6 +757,9 @@ test('ENGINE names missed-report, repeated-frames and missed-replies as not scor
   assert.match(wide, /sleeping device cannot be probed/);
   assert.match(wide, /duplicate bursts/);
   assert.match(wide, /a 24 h count of missed replies/);
+  // The widest form whole, the reason and the card it points to (review: each
+  // clause could be cut and the fragments above still matched).
+  assert.match(wide, /\n {2,}○ not scored by design — a 24 h count of missed replies, not a per-sample reading\. See its REMEDY card\.\n/);
 });
 
 

@@ -2794,6 +2794,43 @@ test('an edge-cluster or chatty-device episode that owes a burst draws no owed l
   }
 });
 
+test('a metric-none episode closes unscored, and its card names that cause through the real provider, not too few readings (v0.82.0 review)', async () => {
+  const ha = fakeHa();
+  const dir = mkdtempSync(join(tmpdir(), 'zwtui-mrt-'));
+  const zd = await bootedZwaveData(ha, {
+    refreshMs: 60_000, routePollMs: 60_000, evidenceSampleMs: 60_000,
+    evidencePath: join(dir, 'evidence.json'), baselinesPath: join(dir, 'baselines.json'),
+    outcomesPath: join(dir, 'outcomes.json'), driverWsUrl: null,
+  });
+  const tdp = createTuiDataProvider({ zwaveData: buildZwaveDataSource(zd as never), refreshMs: 60_000, log: () => {} } as never);
+  try {
+    await waitFor(() => zd.snapshot().some((n: NodeSnapshot) => n.nodeId === 7), 4000);
+    const listening = zd.snapshot().map((n) => (n.nodeId === 7 ? { ...n, isListening: true } : n));
+    const shadow = zd as unknown as { snapshot: () => NodeSnapshot[]; updateEpisodes: (s: unknown[], now: number) => void };
+    shadow.snapshot = () => listening;
+    zd.setAutoPingSnapshot(runningAutoPing);
+    for (const [i, kind] of (['ghost-suspect', 'chatty-device', 'edge-cluster'] as const).entries()) {
+      const t0 = 1_800_000_000_000 + i * 3_600_000;
+      const symptom = { kind, nodeId: 7, ...(kind === 'edge-cluster' ? { members: [8, 9] } : {}), severity: 'warn', sinceMs: t0, basis: 'measured', evidence: [], narrative: '' };
+      shadow.updateEpisodes([symptom], t0);
+      shadow.updateEpisodes([], t0 + 60_000);
+      shadow.updateEpisodes([], t0 + 12 * 60_000);
+      assert.equal(zd.unverifiableCount(kind), 1, `${kind}: fixture guard, one closure in the plain counter`);
+      assert.equal(zd.unverifiableTransientCount(kind) + zd.unverifiableUndersampledCount(kind) + zd.unverifiableUnprobeableCount(kind), 0,
+        `${kind}: fixture guard, filed under no structural counter`);
+      const live = { ...symptom, sinceMs: Date.now() - 20 * 60_000, narrative: 'x' } as Symptom;
+      const out = renderRemedy({ view: mkView({ screen: 'remedy', cols: 160, rows: 40 }), data: { ...tdp.provider, symptoms: () => [live] } as DataProvider,
+        visibleNodes: listening, filtering: false, actionsEnabled: true }).map((l) => l.replace(/\x1b\[[0-9;]*m/g, '')).join('\n');
+      assert.match(out, /○ 1 past episode of this kind closed unscored — the kind has no recovery metric; by design, not a gap/, `${kind}:\n${out}`);
+      assert.doesNotMatch(out, /too few readings|could not be scored/, `${kind}`);
+    }
+  } finally {
+    tdp.stop();
+    zd.stop();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test('a routed read targets the node\'s own switch value, and nothing that merely LOOKS like one (v0.70.0)', async () => {
   const ent = (entity_id: string, unique_id: string, over: Record<string, unknown> = {}) =>
     ({ entity_id, unique_id, device_id: DEV_ID, disabled_by: null, platform: 'zwave_js', original_name: entity_id, ...over });
@@ -3752,7 +3789,8 @@ function missedReplyRing(now: number): CoarseBucket[] {
 test('missed-replies is wired from the coarse tier and opens no episode (v0.82.0)', async () => {
   // The store's own coarse tier reaches the detector (coarseOf), the symptom
   // fires on a listening node, and updateEpisodes skips it by kind: an
-  // episode's verification reads would go to a node that does not answer them.
+  // episode's verification reads would go to a node whose replies to them go
+  // missing.
   const ha = fakeHa();
   const dir = mkdtempSync(join(tmpdir(), 'zwtui-mr-'));
   const zd = await bootedZwaveData(ha, {

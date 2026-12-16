@@ -87,8 +87,8 @@ export type SymptomKind =
    * the coarse tier. The return-path detectors read a 10-minute window that
    * needs 20 sends, which a quiet node never has, so a device that answered
    * none of its reads for a day was never judged. Opens no ledger episode:
-   * an episode's verification reads would go to a node that does not answer
-   * them.
+   * an episode's verification reads would go to a node whose replies to them
+   * go missing.
    */
   | 'missed-replies'
   | 'rate-fallback'
@@ -1296,7 +1296,7 @@ export function detectSymptoms(input: DetectInput, state: SymptomState): Symptom
               { label: 'commands received (24h)', value: `${mw.rx}` },
             ],
             narrative: `${node.name} acknowledged ${sends} of the controller's transmissions in the last 24 hours, but ${times} the reply the driver waited for did not come in time (${pct}%), ${halves}. `
-              + 'Each of those requests was acknowledged, so it reached the device; what goes missing is the answer. '
+              + 'Each of those requests was acknowledged, so it reached the device; what goes missing is the reply. '
               + 'The counters cannot tell whether a reply was never sent, was lost on the way back, or came too late. '
               + (mw.rx > 0
                 ? `${mw.rx} command${mw.rx === 1 ? '' : 's'} from it reached the controller in that time, so some of its frames do get through.`
