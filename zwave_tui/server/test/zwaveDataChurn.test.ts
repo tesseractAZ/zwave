@@ -2718,6 +2718,7 @@ test('a node too quiet for 10 minutes but rated over 24 h by missed-replies is n
     }
   } finally {
     zd.stop();
+    rmSync(dir, { recursive: true, force: true });
   }
 });
 
@@ -3660,7 +3661,7 @@ test('the detector reads the drop record: repeated-frames fires from zwaveData, 
     priv.runEngine(t0 + 6 * 60_000);
     assert.ok(zd.symptoms().some((x) => x.kind === 'repeated-frames' && x.nodeId === 7), `symptoms: ${JSON.stringify(zd.symptoms().map((x) => x.kind))}`);
     assert.ok(!priv.outcomes.openEpisodeDetails().some((e) => e.kind === 'repeated-frames'), 'no episode for a 24 h count');
-  } finally { zd.stop(); }
+  } finally { zd.stop(); rmSync(dir, { recursive: true, force: true }); }
 });
 
 /** A coarse ring with node 16's shape on 12-14 (v0.82.0): 18 half-hours, each
@@ -3700,7 +3701,7 @@ test('missed-replies is wired from the coarse tier and opens no episode (v0.82.0
     assert.ok(zd.symptoms().some((x) => x.kind === 'missed-replies' && x.nodeId === 7), `symptoms: ${JSON.stringify(zd.symptoms().map((x) => x.kind))}`);
     assert.ok(!priv.outcomes.openEpisodeDetails().some((e) => e.nodeId === 7), 'no episode for a 24 h count');
     assert.equal(zd.verifyOwedFor(7), 0, 'no verification reads owed');
-  } finally { zd.stop(); }
+  } finally { zd.stop(); rmSync(dir, { recursive: true, force: true }); }
 });
 
 

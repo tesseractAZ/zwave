@@ -333,6 +333,16 @@ test('missed-replies: the raise\'s per-half-hour average is inclusive — 3 full
   assert.equal(raises(at(17)), undefined, '3 of 21');
 });
 
+test('missed-replies: the average raises a day whose newest half-hour missed only lightly (review)', () => {
+  // Three closed half-hours missing 2 of 5 (40 %, under the heavy line), then
+  // the open one missing 1 of 7: its own share is under 15 %, so only the
+  // per-half-hour average lets the raise through.
+  const r = ring(bucket(5, { tx: 5, to: 2 }), bucket(3, { tx: 5, to: 2 }), bucket(1, { tx: 5, to: 2 }), bucket(0, { tx: 7, to: 1, rx: 6 }));
+  const w = missedReplyWindow(r, T);
+  assert.ok(w && w.newestShare < 0.15 && w.missShareSum >= 0.15 * w.judgedBuckets && w.heavyInARow === 0, 'fixture guard: newest light, average over the line, no heavy pair');
+  assert.ok(raises(r), '7 of 22 sends, four half-hours in a row, the newest 1 of 7');
+});
+
 // After a day of answered half-hours, a node whose every read misses: three
 // 6-Get reads 3 h apart, all lost, the newest in the open half-hour, after 24
 // half-hours of one Set each reported back. 3 of 27 judged half-hours missed.
