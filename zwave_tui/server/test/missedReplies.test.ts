@@ -740,6 +740,7 @@ test('missed-replies: a half-hour with no verdict neither ends nor extends a run
   assert.ok(s, 'node 16 with its empty half-hours, as the store writes them, raises');
   assert.match(s.evidence[1].value, /; newest 18 in a row$/, 'the empty half-hours between its misses are skipped');
   assert.ok(raises(dense(node16(), 2, 36, (k) => bucket(k, { tx: 1 }))), 'and with a Set (no verdict) in each');
+  assert.ok(raises(dense(node16(), 2, 36, (k) => bucket(k, { rx: 2 }))), 'and with only received commands (no verdict) in each');
   // The answered run: hourly reads answered since the last miss 8 h ago clear a raised one.
   const misses = [bucket(22, { tx: 2, to: 2 }), bucket(20, { tx: 2, to: 2 }), bucket(18, { tx: 2, to: 2 })];
   const answered = [14, 12, 10, 8, 6, 4, 2].map((k) => bucket(k, { tx: 1, rx: 1 }));
