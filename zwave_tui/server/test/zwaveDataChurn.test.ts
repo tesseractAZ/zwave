@@ -2701,6 +2701,9 @@ test('a node too quiet for 10 minutes but rated over 24 h by missed-replies is n
         // The roster is polled every 2 s and the engine ticks every 10 s. Read
         // Dead between ticks, the node keeps the verdict its shown symptom
         // came from (review: it was shown and counted at once).
+        // Read not listening between ticks, the same (review: only Dead was pinned).
+        inner.lastNodes = base.map((n) => ({ ...n, ...alive, ...(n.nodeId === id0 ? { isListening: false } : {}) }));
+        assert.equal(count(), base.length - 1, 'read not listening between ticks: still rated, as shown');
         const deadNow = base.map((n) => ({ ...n, ...alive, ...(n.nodeId === id0 ? { status: NodeStatus.Dead } : {}) }));
         inner.lastNodes = deadNow;
         assert.equal(count(), base.length - 1, 'read Dead between ticks: still rated, as shown');
@@ -2715,6 +2718,75 @@ test('a node too quiet for 10 minutes but rated over 24 h by missed-replies is n
       inner.baselines = real.baselines;
       inner.lastNodes = real.lastNodes;
       inner.coarseOf = real.coarseOf;
+    }
+  } finally {
+    zd.stop();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('a network change forgets the missed-replies verdicts of the old mesh until the new one is judged (v0.82.0 review)', async () => {
+  // The wipe sits beside lastSymptoms' reset: a node id the old mesh rated is
+  // a different device on the new one, so it is unmeasured until a tick of the
+  // new mesh rates it.
+  const ha = fakeHa();
+  const logged: string[] = [];
+  const dir = mkdtempSync(join(tmpdir(), 'zwtui-mrn-'));
+  const zd = await bootedZwaveData(ha, {
+    refreshMs: 600_000, routePollMs: 600_000, evidenceSampleMs: 600_000,
+    evidencePath: join(dir, 'evidence.json'), baselinesPath: join(dir, 'baselines.json'),
+    outcomesPath: join(dir, 'outcomes.json'), driverWsUrl: null, log: (m: unknown) => { logged.push(String(m)); },
+  });
+  try {
+    await waitFor(() => zd.snapshot().length > 0);
+    const inner = zd as unknown as { runEngine: (now: number) => void; evidence: (id: number) => unknown[]; baselines: unknown;
+      lastNodes: NodeSnapshot[]; coarseOf: (id: number) => readonly CoarseBucket[]; refresh: () => Promise<void> };
+    const ready = { timeoutNormal: () => ({ ready: true }), rttNormal: () => ({ ready: true }), rssiNormal: () => ({ ready: true }) };
+    inner.evidence = () => [];
+    inner.coarseOf = () => missedReplyRing(Date.now());
+    const base = zd.snapshot().filter((n) => !n.isController).map((n) => ({ ...n, isListening: true, status: NodeStatus.Alive }));
+    const count = () => { const b = inner.baselines; inner.baselines = ready; try { return zd.engineStatus().timeoutWindowBlind; } finally { inner.baselines = b; } };
+    inner.lastNodes = base;
+    inner.runEngine(Date.now());
+    assert.equal(count(), 0, 'fixture guard: rated on the old mesh');
+    homeOverride = HOME + 1;
+    await inner.refresh();
+    await waitFor(() => logged.some((l) => /network changed/.test(l)));
+    inner.lastNodes = base;                              // the new mesh numbers its nodes the same way
+    assert.equal(count(), base.length, 'no tick of the new mesh has judged them');
+  } finally {
+    homeOverride = null;
+    zd.stop();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('an edge-cluster or chatty-device episode that owes a burst draws no owed line: its score never comes (v0.82.0 review)', async () => {
+  const ha = fakeHa();
+  const dir = mkdtempSync(join(tmpdir(), 'zwtui-mrm-'));
+  const zd = await bootedZwaveData(ha, {
+    refreshMs: 80, routePollMs: 120, evidenceSampleMs: 80,
+    evidencePath: join(dir, 'evidence.json'), baselinesPath: join(dir, 'baselines.json'),
+    outcomesPath: join(dir, 'outcomes.json'), driverWsUrl: null,
+  });
+  try {
+    await waitFor(() => zd.snapshot().some((n: NodeSnapshot) => n.nodeId === 7), 4000);
+    const listening = zd.snapshot().map((n) => (n.nodeId === 7 ? { ...n, isListening: true } : n));
+    const shadow = zd as unknown as { snapshot: () => NodeSnapshot[]; updateEpisodes: (s: unknown[], now: number) => void };
+    shadow.snapshot = () => listening;
+    zd.setAutoPingSnapshot(runningAutoPing);
+    for (const kind of ['edge-cluster', 'chatty-device'] as const) {
+      const t0 = 1_800_000_000_000 + (kind === 'edge-cluster' ? 0 : 3_600_000);
+      const symptom = { kind, nodeId: 7, ...(kind === 'edge-cluster' ? { members: [8, 9] } : {}), severity: 'warn', sinceMs: t0, basis: 'measured', evidence: [], narrative: '' };
+      shadow.updateEpisodes([symptom], t0);
+      assert.equal((zd.openEpisodes() ?? []).filter((e) => e.nodeId === 7 && e.kind === kind).length, 1, `${kind}: fixture guard, the episode opened`);
+      assert.ok(zd.verifyOwedFor(7) > 0, `${kind}: fixture guard, the node owes probes`);
+      const live = { ...symptom, sinceMs: Date.now() - 20 * 60_000, narrative: 'x' } as Symptom;
+      const data = (): DataProvider => ({ ...mockData({ nodes: listening }), symptoms: () => [live],
+        probeable: (id: number) => zd.probeable(id), verifyOwedFor: (id: number) => zd.verifyOwedFor(id), autoPingState: () => zd.autoPingState() } as DataProvider);
+      const out = renderRemedy({ view: mkView({ screen: 'remedy', cols: 160, rows: 40 }), data: data(), visibleNodes: listening, filtering: false, actionsEnabled: true })
+        .map((l) => l.replace(/\x1b\[[0-9;]*m/g, '')).join('\n');
+      assert.doesNotMatch(out, /still owed|score pending|owed — pending/, `${kind}: no owed line`);
     }
   } finally {
     zd.stop();

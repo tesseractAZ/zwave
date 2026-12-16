@@ -94,7 +94,10 @@ instead.
 - A card of a kind the ledger never scores (`node-down`, `missed-report`,
   `repeated-frames`, `missed-replies`) no longer says its node's owed
   verification probes leave a score pending. Those probes belong to another
-  episode on the same node.
+  episode on the same node. Nor does a card of a kind whose recovery metric is
+  `none` (`ghost-suspect`, `chatty-device`, `edge-cluster`): its own episode
+  closes unverifiable, so the score never comes. The card without auto-ping
+  already left these kinds out.
 
 ### Fixed — REMEDY overflow footer
 

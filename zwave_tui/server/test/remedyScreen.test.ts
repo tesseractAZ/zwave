@@ -6,6 +6,7 @@ import { NodeStatus } from '../src/types';
 import type { DataProvider, NodeSnapshot, ControllerSnapshot, ScreenCtx, ViewState, Symptom, SymptomKind } from '../src/types';
 import type { AutoPingSnapshot, AutoPingNodeState } from '../src/zwave/autoPing';
 import { buildRecommendation } from '../src/zwave/recommendation';
+import { metricOf } from '../src/zwave/outcomes';
 
 const now = Date.now();
 function node(id: number): NodeSnapshot {
@@ -1606,4 +1607,56 @@ test('every rebuild (healNode) candidate on REMEDY names priority routes at 80 a
   }
   const seen = kinds.filter((kind) => plain(renderRemedy(ctx(120, 40, [sym({ kind })]))).includes('▸ Rebuild routes'));
   assert.ok(seen.length >= 4, `fixture: most of these kinds carry a rebuild candidate: ${seen.join(', ')}`);
+});
+
+// ── review round 28 ──────────────────────────────────────────────────────────
+
+test('a card of a kind whose metric is none names no owed probes: its score never comes (v0.82.0 review)', () => {
+  // Its episode closes unverifiable, whatever the probes return; the card with
+  // no runner already left these kinds out.
+  const over = { probeable: () => true, verifyOwedFor: () => 3, autoPingState: () => apSnap() };
+  for (const kind of ['ghost-suspect', 'chatty-device', 'edge-cluster'] as const) {
+    assert.equal(metricOf(kind), 'none', `${kind}: fixture guard`);
+    const s = sym({ kind, severity: kind === 'chatty-device' ? 'watch' : 'warn', ...(kind === 'edge-cluster' ? { nodeId: 6, members: [7, 8] } : {}) });
+    const j = plain(renderRemedy(ctxWith(200, 40, [s], over)));
+    assert.match(j, new RegExp(kind), `${kind}: fixture guard, the card is drawn`);
+    assert.doesNotMatch(j, /still owed|score pending|owed — pending/, `${kind}: no owed line`);
+  }
+  // Control: a kind with a recovery metric on the same node still names them.
+  assert.match(plain(renderRemedy(ctxWith(200, 40, [sym()], over))), /3 verification probes still owed — the score is pending, not absent/);
+});
+
+test('the owed line: one probe in the singular, and on a card folded under a cluster (review)', () => {
+  const over = (owed: number) => ({ probeable: () => true, verifyOwedFor: () => owed, autoPingState: () => apSnap() });
+  assert.match(plain(renderRemedy(ctxWith(200, 40, [sym()], over(1)))), /○ 1 verification probe still owed — the score is pending, not absent/);
+  const folded = plain(renderRemedy(ctxWith(200, 40, [sym({ subsumedBy: '10:edge-cluster' })], over(3))));
+  assert.match(folded, /edge cluster/, 'fixture guard: drawn as a member');
+  assert.match(folded, /3 verification probes still owed/);
+});
+
+test('M4: the two-sided footer puts the cards above under ▴ and those below under ▾, from one card above (review)', () => {
+  const many = (n: number): Symptom[] => Array.from({ length: n }, (_, i) => sym({ kind: 'weak-signal', severity: 'watch', nodeId: 100 + i }));
+  const footerAt = (n: number, cursor: number): string => {
+    const cx = ctx(80, 24, many(n));
+    cx.view.remedyCursor = cursor;
+    return renderRemedy(cx).map((l) => l.replace(/\x1b\[[0-9;]*m/g, '')).find((l) => /more symptoms? not shown/.test(l))?.trimEnd() ?? '';
+  };
+  assert.match(footerAt(12, 1), /^ {2}▴1 ▾10 more symptoms not shown/, 'one ↓ press keeps the count below');
+  assert.match(footerAt(12, 3), /^ {2}▴3 ▾8 more symptoms not shown/, 'each half under its own arrow');
+  // One card hidden below and none above: the singular follows the hidden count.
+  const two: Symptom[] = [sym({ severity: 'crit', kind: 'dead-flap', nodeId: 6 }), sym({ severity: 'warn', kind: 'return-path-degraded', nodeId: 7 })];
+  const footer = renderRemedy(ctx(100, 9, two)).map((l) => l.replace(/\x1b\[[0-9;]*m/g, '')).find((l) => /more symptoms? not shown/.test(l));
+  assert.match(footer ?? '', /^ {2}▾ 1 more symptom not shown/, `footer: "${footer}"`);
+});
+
+test('the unmeasured note\'s second form, at 84 columns, counts the thin windows (review)', () => {
+  const t = plain(renderRemedy(engCtx(84, 24, { ...PARTIAL, timeoutWindowBlind: 38 })));
+  assert.match(t, /\n {4}timeout: 38 not rated — too quiet, asleep or Dead; timeout detectors skip them\.\n/, t);
+});
+
+test('the all-clear\'s thin-window note: the middle and short forms, thin count first (review)', () => {
+  const e39 = { ...ENG, total: 39, timeoutReady: 39, rttReady: 39, rssiReady: 39, timeoutWindowBlind: 5 };
+  assert.match(plain(renderRemedy(engCtx(62, 30, e39))), /\(5 of 39: too quiet, asleep or Dead to rate timeouts\.\)/, '62 columns');
+  const e120 = { ...ENG, total: 120, timeoutReady: 120, rttReady: 120, rssiReady: 120, timeoutWindowBlind: 100 };
+  assert.match(plain(renderRemedy(engCtx(60, 30, e120))), /\(100\/120 not rated on timeouts\.\)/, '60 columns');
 });

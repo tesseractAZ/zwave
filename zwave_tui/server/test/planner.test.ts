@@ -3,6 +3,8 @@ import assert from 'node:assert/strict';
 import { planFor, planAll, REFUSAL_INDICTS, refusalScope, type Plan } from '../src/zwave/planner';
 import type { Symptom, SymptomKind } from '../src/zwave/symptoms';
 import { NodeStatus } from '../src/types';
+import { metricOf } from '../src/zwave/outcomes';
+import { unscoreableReason } from '../src/telnet/ledgerText';
 import type { NodeSnapshot, NodeStats } from '../src/types';
 
 const now = 1_700_000_000_000;
@@ -334,4 +336,37 @@ test('missed-replies keeps its re-interview blocked on a Dead node and offers no
   const p = planFor(sym('missed-replies', { nodeId: 7 }), node(7, { status: NodeStatus.Dead }), ON);
   assert.equal(p.candidates.some((c) => c.action === 'refreshValues'), false);
   assert.equal(p.candidates[2].blocked, 'replies lost — an interview needs them');
+});
+
+test('missed-replies: the lead sentence follows write actions alone, the path row Long-Range alone, on every node shape (review)', () => {
+  // The drawn first sentence says what a refresh needs on this install; the
+  // second row is the direct link on Long-Range and the path otherwise. Neither
+  // depends on the node's status, flags or whether the roster still lists it,
+  // and the path row is never blocked: only the re-interview is.
+  const ON_RE = /^Then refresh its values \(Actions menu\) to see if replies come back\. /;
+  const OFF_RE = /^With write actions on, a value refresh shows if replies come back\. /;
+  const shapes: Array<[string, NodeSnapshot | undefined, number, boolean]> = [
+    ['mesh', node(7), 7, false], ['Long-Range', node(300, { isLongRange: true }), 300, true],
+    ['Long-Range roster miss', undefined, 300, true], ['mesh roster miss', undefined, 7, false],
+    ['mesh Dead', node(7, { status: NodeStatus.Dead }), 7, false], ['mesh not listening', node(7, { isListening: false }), 7, false],
+  ];
+  for (const [name, n, id, isLr] of shapes) {
+    for (const ctx of [ON, OFF]) {
+      const p = planFor(sym('missed-replies', { nodeId: id }), n, ctx);
+      const at = `${name}, write actions ${ctx.writeActions ? 'on' : 'off'}`;
+      assert.match(p.candidates[0].rationale, ctx.writeActions ? ON_RE : OFF_RE, at);
+      assert.match(p.candidates[1].title, isLr ? /Long-Range is a direct link/ : /what sits between it and the controller/, at);
+      for (const c of p.candidates.slice(0, 2)) assert.equal(c.blocked, null, `${at}: ${c.title}`);
+    }
+  }
+});
+
+test('every kind the ledger never scores has the recovery metric none (v0.82.0 review)', () => {
+  // REMEDY's owed and no-runner lines test both, and the metric covers the
+  // reason: a kind with a reason and a real metric would be scored by the
+  // ledger while its card says it is not.
+  for (const kind of ALL_KINDS) {
+    if (unscoreableReason(kind) != null) assert.equal(metricOf(kind), 'none', kind);
+  }
+  assert.ok(ALL_KINDS.filter((k) => unscoreableReason(k) != null).length >= 4, 'fixture guard: node-down, missed-report, repeated-frames, missed-replies');
 });

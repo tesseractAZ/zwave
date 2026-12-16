@@ -872,7 +872,8 @@ test('missed-replies: the evidence row counts every answered half-hour of the ne
   assert.equal(s?.evidence[1].value, '3; the newest 4 answered');
 });
 
-test('missed-replies rated: exactly the nodes whose window can hold a raise (review)', () => {
+test('missed-replies rated: a node not raised is rated exactly when its window can hold a raise (review)', () => {
+  // A raised one is rated on any window with an acknowledged send (the scan); see 'thin, raised' above.
   const rated = (coarse: CoarseBucket[], over: Partial<NodeSnapshot> = {}) => {
     const ids: number[] = [];
     detectSymptoms({ ...input(T, { 16: coarse }, { nodes: [node(1), node(16, over)] }), missedReplyRated: (id) => { ids.push(id); } }, new Map());
@@ -1000,4 +1001,49 @@ test('missed-replies: fewer sends than timeouts raise once the timeouts are 4 (r
   const w = missedReplyWindow(shape, T);
   assert.ok(w && w.tx === 2 && w.timeouts === 4, 'fixture guard');
   assert.ok(raises(shape));
+});
+
+// ── review round 28: the operand each rule reads ─────────────────────────────
+// Each fixture tells a rule's operand from a sibling that agrees with it on
+// every older fixture (judged vs active half-hours, timeouts vs missed
+// half-hours, the missed run vs the heavy run, received commands vs timeouts).
+
+test('missed-replies: the raise average is over judged half-hours, so Set-only half-hours do not dilute it (review)', () => {
+  const shape = ring(bucket(3, { tx: 3, to: 2 }), bucket(2, { tx: 3, to: 1 }), bucket(1, { tx: 3, to: 1 }),
+    ...[4, 5, 6, 7, 8, 9].map((k) => bucket(k, { tx: 1 })));
+  const w = missedReplyWindow(shape, T);
+  assert.deepEqual(w && { tx: w.tx, to: w.timeouts, judged: w.judgedBuckets, active: w.activeBuckets, heavy: w.heavyInARow },
+    { tx: 15, to: 4, judged: 3, active: 9, heavy: 0 }, 'fixture guard');
+  assert.ok(raises(shape), '1.33 missed per 3 judged half-hours (44 %): over the line; per active half-hour it would be 14.8 %');
+});
+
+test('missed-replies: the hold average is over judged half-hours, so 17 Set-only half-hours do not dilute it (review)', () => {
+  const coarse = ring(...[7, 5, 3].map((k) => bucket(k, { tx: 1, to: 1 })), ...Array.from({ length: 17 }, (_, i) => bucket(8 + i, { tx: 1 })), bucket(1, { tx: 1, rx: 1 }));
+  const w = missedReplyScan(coarse, T);
+  assert.deepEqual(w && { judged: w.judgedBuckets, active: w.activeBuckets, newest: w.newestShare }, { judged: 4, active: 21, newest: 0 }, 'fixture guard');
+  assert.ok(shownRaised(coarse).s, '3 missed of 4 judged: kept; per active half-hour it would be 3 of 21');
+});
+
+test('missed-replies evidence: more timeouts than sends read as many sends, whatever the missed half-hours (review: "4 of 3")', () => {
+  // One orphan timeout at the edge and one half-hour that lost two sends:
+  // 3 sends, 4 timeouts, 3 missed half-hours.
+  const { s } = shownRaised(ring(bucket(47, { to: 1 }), bucket(30, { tx: 2, to: 2 }), bucket(2, { tx: 1, to: 1 })));
+  assert.equal(s?.evidence[0].value, '4 of 4 acknowledged sends (100%)');
+  assert.match(s?.narrative ?? '', /acknowledged 4 of the controller's transmissions/);
+});
+
+test('missed-replies narrative: two misses in one half-hour read "2 times … in one half-hour" (review)', () => {
+  const { s } = shownRaised(ring(bucket(3, { tx: 1, rx: 1 }), bucket(2, { tx: 2, to: 2 })));
+  assert.match(s?.narrative ?? '', /but 2 times the reply the driver waited for did not come in time \(67%\), in one half-hour\./);
+});
+
+test('missed-replies evidence: light misses in a row read "newest 4 in a row", with no heavy run (review)', () => {
+  const shape = ring(...[4, 3, 2, 1].map((k) => bucket(k, { tx: 4, to: 1 })));
+  assert.equal(missedReplyWindow(shape, T)?.heavyInARow, 0, 'fixture guard: no half-hour missed half its sends');
+  assert.equal(raises(shape)?.evidence[1].value, '4; newest 4 in a row');
+});
+
+test('missed-replies narrative: one received command reads "1 command", however many timeouts (review)', () => {
+  const s = raises(ring(bucket(4, { tx: 4, to: 1 }), bucket(3, { tx: 4, to: 1 }), bucket(2, { tx: 4, to: 1 }), bucket(1, { tx: 4, to: 1, rx: 1 })));
+  assert.match(s?.narrative ?? '', /1 command from it reached the controller/);
 });

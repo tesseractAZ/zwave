@@ -376,6 +376,29 @@ test('EDGE-CLUSTER: a head showing a card of its own that does not mark it degra
   assert.match(rf.find((s) => s.kind === 'edge-cluster')?.narrative ?? '', /\(its own cards: missed-replies, repeated-frames\) — /);
 });
 
+test('EDGE-CLUSTER: a Dead, a silent and a flooding head are each named by their own card, not "not flagged" (review)', () => {
+  // None of node-down, quiet-node or chatty-device marks degrading, so each
+  // head passes the gate; the clause names the card beside it. A Dead
+  // repeater under degrading dependents is the classic shared dependency.
+  const run = (head: NodeSnapshot, headRecent: (now: number) => EvidenceSample[]) => settle((now: number) => input({
+    nodes: [node(1), head, node(6, { stats: st([10]) }), node(7, { stats: st([10]) }), node(8, { stats: st([10]) })],
+    recent: new Map([[10, headRecent(now)], [6, window(now, 12, BAD)], [7, window(now, 12, BAD)], [8, window(now, 12, BAD)]]),
+    now,
+  }), new Map(), T, 8);
+  for (const [name, head, recent, kind] of [
+    ['a Dead repeater', node(10, { stats: st([]), status: NodeStatus.Dead }), () => [] as EvidenceSample[], 'node-down'],
+    ['a silent mains repeater', node(10, { stats: { ...st([]), lastSeen: T - 8 * 3600_000 } }), () => [] as EvidenceSample[], 'quiet-node'],
+    ['a flooding repeater', node(10, { stats: st([]) }), (now: number) => window(now, 12, { ...OK, dRx: 600 }), 'chatty-device'],
+  ] as const) {
+    const out = run(head, recent);
+    assert.deepEqual(out.filter((s) => s.nodeId === 10 && s.kind !== 'edge-cluster').map((s) => s.kind), [kind], `${name}: fixture guard, the head shows exactly its own card`);
+    const cl = out.find((s) => s.kind === 'edge-cluster');
+    assert.ok(cl, `${name}: the cluster forms`);
+    assert.match(cl.narrative, new RegExp(`and that repeater is not marked degrading \\(its own card: ${kind}\\) — `), name);
+    assert.doesNotMatch(cl.narrative, /not flagged/, name);
+  }
+});
+
 test('EDGE-CLUSTER: a lone degrading dependent under a shared repeater is NOT a cluster (needs ≥2)', () => {
   const nodes = [node(1), node(10, { stats: st([]) }), node(6, { stats: st([10]) }), node(7, { stats: st([10]) })];
   const inp = (now: number) => input({

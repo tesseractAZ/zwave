@@ -495,10 +495,12 @@ function symptomBlock(sym: Symptom, now: number, W: number, nameOf: (id: number)
         '    ○ auto-ping off: no verify probes',
       ];
       rows.push(c.grey(clipWords(forms.find((f) => visLen(f) <= W) ?? forms[forms.length - 1], W)));
-    } else if (owed > 0 && unscoreableReason(sym.kind) == null) {
+    } else if (owed > 0 && unscoreableReason(sym.kind) == null && metricOf(sym.kind) !== 'none') {
       // Not on a kind the ledger never scores (v0.82.0 review): the probes are
       // owed to another episode on the node, and "the score is pending" would
-      // sit right above "not measured by the ledger".
+      // sit right above "not measured by the ledger". Nor on a kind whose
+      // metric is 'none', as in the no-runner branch above: its episodes close
+      // unverifiable, so the score never comes (v0.82.0 review).
       const probes = `verification probe${owed === 1 ? '' : 's'}`;
       rows.push(tally([
         `○ ${owed} ${probes} still owed — the score is pending, not absent`,
