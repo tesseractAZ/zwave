@@ -11202,7 +11202,7 @@ const MUTANTS = [
   { id: "mrp-rx-only-missed", file: "src/zwave/symptoms.ts", tests: ["missedReplies"],
     find: "    const missed = b.dTimeout >= 1;\n",
     repl: "    const missed = b.dTimeout >= 1 || (b.dRx >= 1 && b.dTx === 0);\n",
-    what: "a receive-only half-hour counts as missed and extends the run" },
+    what: "a receive-only half-hour is no verdict, so it does not extend the missed run" },
   { id: "mrp-pct-multiply-first", file: "src/zwave/symptoms.ts", tests: ["missedReplies"],
     find: "          const pct = Math.min(100, Math.round((100 * mw.timeouts) / sends));",
     repl: "          const pct = Math.min(100, Math.round((mw.timeouts / sends) * 100));",
