@@ -1112,9 +1112,8 @@ export function renderRemedy(ctx: ScreenCtx): string[] {
       // and never a zero half: `▾0 more` counted nothing below (v0.82.0).
       const where = above === 0 ? `▾ ${below}` : below === 0 ? `▴${above}` : `▴${above} ▾${below}`;
       // Whole forms, richest first; the guidance is dropped clause by clause and
-      // never cut (v0.82.0: it was cut wherever the full form did not fit, under
-      // 78 columns and at 80 with two counts of three digits together, to
-      // "…; ↑↓ to reach the"). clipWords is the floor.
+      // never cut (v0.82.0: it was cut off, often mid-word and with no ellipsis,
+      // wherever the full form was wider than the screen). clipWords is the floor.
       const head = c.yellow(`  ${where} more symptom${hidden === 1 ? '' : 's'} not shown`);
       const forms = [head + c.grey(' — actionable first, then worst; ↑↓ to reach them'), head + c.grey('; ↑↓ to reach them'), head];
       body.push(clipWords(forms.find((f) => visLen(f) <= W) ?? head, W));

@@ -98,12 +98,13 @@ instead.
 
 ### Fixed — REMEDY overflow footer
 
-- The footer under a list too long for the screen was cut mid-word, with no
-  ellipsis, whenever it did not fit: on terminals under 78 columns, and at 78
-  to 80 columns once its counts were long enough (at 80, once its two counts
-  together reached three digits, it read "…; ↑↓ to reach the"). It drops its
-  guidance clause by clause, never mid-word, and leaves out a count of zero,
-  which read "▾0 more" with nothing below. The fault dated from 0.25.0.
+- The footer under a list too long for the screen was cut off with no
+  ellipsis, often mid-word, whenever it was wider than the screen: on almost
+  any terminal under 78 columns, and on wider ones once its counts were long
+  enough (at 80 columns, once its two counts together had three digits, it was
+  cut to "…; ↑↓ to reach the" or shorter). It drops its guidance clause by
+  clause, never mid-word, and leaves out a count of zero, which read "▾0 more"
+  with nothing below. The fault dated from 0.25.0.
 
 ### Tests
 

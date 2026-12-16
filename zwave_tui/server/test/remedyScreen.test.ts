@@ -150,9 +150,8 @@ test('M4: the overflow footer survives even when one oversized block fills a tin
 });
 
 test('M4: the overflow footer is a whole form at every width, and never counts zero above or below (v0.82.0)', () => {
-  // The full footer was cut mid-word wherever it did not fit (under 78 columns,
-  // and at 80 with two counts of three digits together, to "…; ↑↓ to reach the");
-  // with nothing below it read "▾0 more" (review).
+  // The full footer was cut off, often mid-word, wherever it was wider than the
+  // screen; with nothing below it read "▾0 more" (review).
   const many = (n: number): Symptom[] => Array.from({ length: n }, (_, i) => sym({ kind: 'weak-signal', severity: 'watch', nodeId: 100 + i }));
   const FULL = ' — actionable first, then worst; ↑↓ to reach them';
   const SHORT = '; ↑↓ to reach them';
@@ -1169,7 +1168,7 @@ test('with no auto-ping runner a card says no verification probe is sent, never 
 
 test('a missed-replies card draws its blocked re-interview, and no owed probes under "not measured" (v0.82.0 review)', () => {
   // The plan's re-interview row is the one that prevents harm: the Actions
-  // menu offers a re-interview with no warning. As a fourth candidate it was
+  // menu offers a re-interview with only its generic caution note. As a fourth candidate it was
   // never drawn. The node may owe probes to ANOTHER episode (return-path on a
   // busy window); "the score is pending" would sit right above "not measured
   // by the ledger" on this card.
