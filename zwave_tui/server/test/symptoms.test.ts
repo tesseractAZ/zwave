@@ -509,12 +509,14 @@ test('s2-desync: a lane that goes dark one sample at a time HOLDS a matured symp
 
 test('s2-desync: an ARMED key is dropped by a hold — maturing on resume from its pre-dark start would be a dwell nobody watched (v0.76.0 review)', () => {
   const nodes = [node(1), node(17)];
-  const at = (now: number, r: EvidenceSample[]) => detectSymptoms(input({ nodes, recent: new Map([[17, r]]), now }), state);
+  const told: string[] = [];
+  const at = (now: number, r: EvidenceSample[]) => detectSymptoms({ ...input({ nodes, recent: new Map([[17, r]]), now }), heldExpired: (k) => { told.push(k); } }, state);
   const state: SymptomState = new Map();
   at(T, ring(T, () => 0.5));
   assert.equal(state.get('17:s2-desync')?.since, T, 'armed');
   at(T + MIN, ring(T + MIN, () => 0.5, T - 4 * MIN, T + 2 * MIN)); // the recent slice unseen
   assert.ok(!state.has('17:s2-desync'), 'an armed key is not held');
+  assert.deepEqual(told, [], 'an armed key was never logged: nothing to withdraw (v0.82.0 review)');
   at(T + 2 * MIN, ring(T + 2 * MIN, () => 0.5));
   assert.equal(state.get('17:s2-desync')?.since, T + 2 * MIN, 'it arms afresh');
 });
@@ -525,13 +527,16 @@ test('s2-desync: a long pause lets a held symptom go a whole window after it las
   const state: SymptomState = new Map();
   settle(inp, state, T, 6);
   let lastSeen = 0;
+  const told: string[] = [];
   for (let m = 7; m <= 50; m++) {
-    detectSymptoms(inp(T + m * MIN), state);
+    detectSymptoms({ ...inp(T + m * MIN), heldExpired: (k) => { told.push(k); } }, state);
     const e = state.get('17:s2-desync');
     if (!e) {
       assert.ok(T + m * MIN - lastSeen > 30 * MIN, `m${m}: let go only past its deadline`);
+      assert.deepEqual(told, ['17:s2-desync'], 'reported withdrawn on the tick it goes, not cleared (v0.82.0 review)');
       return;
     }
+    assert.deepEqual(told, [], `m${m}: nothing withdrawn while kept`);
     if (!e.held) lastSeen = e.lastSeen;
     else assert.ok(T + m * MIN - e.lastSeen <= 30 * MIN, `m${m}: held within the deadline`);
   }
@@ -590,6 +595,16 @@ test('heldSymptoms names what a dark lane holds; the episode lifecycle keeps it 
   assert.deepEqual(held.events, [], 'not "cleared" while held');
   assert.ok(held.next.has('17:s2-desync'), 'and not logged as new on resume');
   assert.deepEqual(diffSymptomLog(logged, []).events.map((e) => e.text), ['s2-desync cleared']);
+  // Its hold ran out unjudged: withdrawn, at info, and gone from the map (v0.82.0 review).
+  const gone = diffSymptomLog(logged, [], new Set(), new Set(['17:s2-desync']));
+  assert.deepEqual(gone.events, [{ severity: 'info', nodeId: 17, text: 's2-desync withdrawn unjudged — its hold ran out with no verdict' }]);
+  assert.equal(gone.next.has('17:s2-desync'), false);
+  // At info whatever the symptom's own severity, as a clearance is.
+  const warned = new Map([['16:missed-replies', { severity: 'warn' as const, nodeId: 16, kind: 'missed-replies' as const }]]);
+  assert.deepEqual(diffSymptomLog(warned, [], new Set(), new Set(['16:missed-replies'])).events,
+    [{ severity: 'info', nodeId: 16, text: 'missed-replies withdrawn unjudged — its hold ran out with no verdict' }]);
+  // Only a key the Log has said something about is withdrawn.
+  assert.deepEqual(diffSymptomLog(new Map(), [], new Set(), new Set(['17:s2-desync'])).events, []);
 });
 
 test('s2-desync: a single burst that STOPPED never matures (recency conjunct)', () => {

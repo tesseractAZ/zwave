@@ -1671,14 +1671,22 @@ test('a kind with no recovery metric files its unscored episodes by cause, not a
   // Its evidence floor is never met, so every closure lands in the plain
   // counter whatever its readings; the row names the cause the scorer applies.
   const counted = (kind: SymptomKind, n: number) => ({ unverifiableCount: (k: SymptomKind) => (k === kind ? n : 0) });
-  for (const kind of ['ghost-suspect', 'chatty-device', 'edge-cluster'] as const) {
+  // The mesh-scoped kinds (no node) and node-down (a ledger carried from
+  // before v0.37 holds a count) take the same row (review).
+  for (const kind of ['ghost-suspect', 'chatty-device', 'edge-cluster', 'mesh-interference', 'controller-degraded', 'node-down'] as const) {
     assert.equal(metricOf(kind), 'none', `${kind}: fixture guard`);
-    const s = sym({ kind, severity: kind === 'chatty-device' ? 'watch' : 'warn', ...(kind === 'edge-cluster' ? { nodeId: 6, members: [7, 8] } : {}) });
+    const meshScoped = kind === 'mesh-interference' || kind === 'controller-degraded';
+    const s = sym({ kind, severity: kind === 'chatty-device' ? 'watch' : kind === 'node-down' ? 'crit' : 'warn',
+      ...(kind === 'edge-cluster' ? { nodeId: 6, members: [7, 8] } : meshScoped ? { nodeId: null } : {}) });
     const at = (cols: number, n = 3): string => plain(renderRemedy(ctxWith(cols, 40, [s], counted(kind, n))));
     assert.match(at(200), /\n {4}○ 3 past episodes of this kind closed unscored — the kind has no recovery metric; by design, not a gap\n/, `${kind} at 200`);
     assert.match(at(200, 1), /\n {4}○ 1 past episode of this kind closed unscored — the kind has no recovery metric; by design, not a gap\n/, `${kind}: singular`);
     assert.match(at(80), /\n {4}○ 3 past episodes closed unscored — this kind has no recovery metric\n/, `${kind} at 80`);
+    assert.match(at(80, 1), /\n {4}○ 1 past episode closed unscored — this kind has no recovery metric\n/, `${kind}: singular at 80`);
     assert.match(at(60), /\n {4}○ 3 past episodes closed unscored — no recovery metric\n/, `${kind} at 60`);
+    assert.match(at(60, 1), /\n {4}○ 1 past episode closed unscored — no recovery metric\n/, `${kind}: singular at 60`);
+    // A four-digit count overflows the third form at the narrowest session width.
+    assert.match(at(60, 1000), /\n {4}○ 1000 unscoreable — no recovery metric\n/, `${kind}: fourth form`);
     for (const cols of [200, 80, 60]) assert.doesNotMatch(at(cols), /too few readings|could not be scored/, `${kind} at ${cols}`);
     // Any tally row at zero, either arm's wording (review: a thin-evidence row
     // drawn at zero on these cards passed the narrower check).

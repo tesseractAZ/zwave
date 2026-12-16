@@ -219,6 +219,11 @@ export interface DetectInput {
    *  unmeasured count reads the verdict of the tick whose symptoms are shown,
    *  not one recomputed later against a roster that has moved on (review). */
   missedReplyRated?: (nodeId: number) => void;
+  /** Told the key of a MATURED held entry dropped with no tick having judged
+   *  it (v0.82.0 review): its hold ran out (s2-desync a whole window through a
+   *  dark lane, missed-replies a day unjudged). The Log calls it withdrawn,
+   *  not cleared: nothing saw it end. */
+  heldExpired?: (key: string) => void;
   /** The CONFIGURED liveness-sweep cadence in ms (v0.63.0), or undefined when
    *  the sweep is off. quiet-node's dwell is derived from this rather than from
    *  the default the constant was written against — on an install that
@@ -1154,6 +1159,8 @@ export function detectSymptoms(input: DetectInput, state: SymptomState): Symptom
       if (s2 == null || (!recentPos && recentDark)) {
         markDegrading(id, false);
         if (e) {
+          // A matured one whose window ran out dark is withdrawn, not cleared (v0.82.0 review).
+          if (e.lastSeen - e.since >= DWELL_MS && now - e.lastSeen > S2_WINDOW_MS) input.heldExpired?.(k2);
           if (e.lastSeen - e.since < DWELL_MS || now - e.lastSeen > S2_WINDOW_MS) state.delete(k2);
           else e.held = true;
         }
@@ -1260,6 +1267,7 @@ export function detectSymptoms(input: DetectInput, state: SymptomState): Symptom
         // dwell; a raised one is HELD (not shown, still live) for a day after
         // it was last judged, then goes.
         if (me) {
+          if (raised && now - me.lastSeen > MISSED_REPLY_WINDOW_MS) input.heldExpired?.(mk);
           if (now - me.lastSeen > (raised ? MISSED_REPLY_WINDOW_MS : DWELL_MS)) state.delete(mk);
           else if (raised) me.held = true;
         }
@@ -1869,11 +1877,13 @@ export function armingNodes(state: SymptomState, now: number): Set<number> {
 
 /**
  * The nodes armingNodes counts only for HELD entries (v0.82.0 review): a
- * matured symptom not shown this tick (s2-desync through a dark lane,
- * missed-replies while its window cannot be judged). Their baseline is held as
- * an arming node's is, and the quarantine is the same set, but nothing on them
- * is arming, so DETAIL names this hold apart. A node with any other counted
- * entry is arming. Built from armingNodes, so the two share its skip rules.
+ * matured symptom kept live while it cannot be judged (s2-desync through a
+ * dark lane, missed-replies while its window cannot be judged). Their baseline
+ * is held as an arming node's is, and the quarantine is the same set, but
+ * nothing on them is arming, so DETAIL names this hold apart. A node with any
+ * other counted entry is arming. An s2-desync can be SHOWN while its entry is
+ * still flagged held (a carried tick), so baselineHold asks symptomatic first.
+ * Built from armingNodes, so the two share its skip rules.
  */
 export function heldOnlyNodes(state: SymptomState, now: number): Set<number> {
   const notHeld = armingNodes(new Map([...state].filter(([, e]) => e.held !== true)), now);

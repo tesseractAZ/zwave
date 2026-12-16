@@ -650,7 +650,7 @@ test('a node whose learning is PAUSED says so — "3d so far" is not advancing',
     ['symptomatic', /a symptom is live, so the baseline is not folding/],
     ['arming', /arming a symptom, so the baseline is held/],
     // v0.82.0 review: a matured symptom not shown this tick is held, not arming.
-    ['held', /a held symptom \(live, not shown\) keeps the baseline from folding/],
+    ['held', /a held symptom \(live, not shown\) holds the baseline/],
     // v0.78.0: one slow round trip lifts the RTT average but arms nothing.
     ['rtt-over-line', /RTT average is over its line with no breach started/],
   ] as const) {

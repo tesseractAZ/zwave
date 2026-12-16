@@ -1833,6 +1833,8 @@ class ZwaveDataImpl implements ZwaveData {
     // whose RTT average is over the line (v0.78.0).
     const suspects = new Map<number, { t: number; raw: number | null }>();
     const rttOver = new Set<number>();
+    // Matured held keys the detector dropped unjudged this tick (v0.82.0 review).
+    const expired = new Set<string>();
     const mrRated = new Set<number>();
     // The tick that takes a restored carry (v0.79.5): its write-out does not start the prompt save's minute.
     let tookCarry = false;
@@ -1874,6 +1876,7 @@ class ZwaveDataImpl implements ZwaveData {
         rttSuspect: (id, f) => { suspects.set(id, f); },
         rttOverLine: (id) => { rttOver.add(id); },
         missedReplyRated: (id) => { mrRated.add(id); },
+        heldExpired: (k) => { expired.add(k); },
         // The CONFIGURED sweep cadence (v0.63.0) — quiet-node's dwell derives
         // from it rather than from the default its constant was written
         // against. 0/absent when the sweep is off, which floors the dwell at
@@ -1919,7 +1922,7 @@ class ZwaveDataImpl implements ZwaveData {
     // Held through a dark lane (v0.76.0): live for the log and the episodes.
     const held = heldSymptoms(this.symptomState);
     // Log NEW symptoms once (source 'net', kind 'symptom'); prune resolved keys.
-    const { next, events } = diffSymptomLog(this.loggedSymptomKeys, symptoms, new Set(held.map((h) => h.key)));
+    const { next, events } = diffSymptomLog(this.loggedSymptomKeys, symptoms, new Set(held.map((h) => h.key)), expired);
     this.loggedSymptomKeys = next;
     for (const e of events) this.pushEvent('net', e.severity, 'symptom', e.nodeId, e.text);
     // M5: advance the outcome ledger's episode lifecycle off the same signal.
@@ -2749,8 +2752,9 @@ class ZwaveDataImpl implements ZwaveData {
   baselineHold(nodeId: number): 'symptomatic' | 'held' | 'arming' | 'rtt-over-line' | null {
     if (!this.baselines) return null;
     if (this.lastQuarantineSym.has(nodeId)) return 'symptomatic';
-    // A matured symptom not shown this tick holds the baseline as arming does,
-    // but nothing is arming (v0.82.0 review).
+    // A held symptom (matured, kept live while it cannot be judged) holds the
+    // baseline as arming does, but nothing is arming (v0.82.0 review). One
+    // shown on a carried tick while still flagged held is symptomatic above.
     if (this.lastQuarantineHeld.has(nodeId)) return 'held';
     if (this.lastQuarantineArm.has(nodeId)) return 'arming';
     // The RTT average is over the line with no breach started (v0.78.0).
@@ -5705,6 +5709,9 @@ export function diffSymptomLog(
   live: readonly Symptom[],
   /** Keys held through a dark lane (v0.76.0): kept as logged, never "cleared". */
   held: ReadonlySet<string> = new Set(),
+  /** Matured held keys dropped unjudged this tick (v0.82.0 review): withdrawn,
+   *  not "cleared", since nothing saw them end. */
+  withdrawn: ReadonlySet<string> = new Set(),
 ): { next: Map<string, LoggedSymptom>; events: { severity: LogEvent['severity']; nodeId: number | null; text: string }[] } {
   const sevOf = (s: Severity): LogEvent['severity'] => (s === 'crit' ? 'error' : s === 'warn' ? 'warn' : 'info');
   const next = new Map<string, LoggedSymptom>();
@@ -5726,6 +5733,7 @@ export function diffSymptomLog(
   for (const [k, was] of prev) {
     if (next.has(k)) continue;
     if (held.has(k)) { next.set(k, was); continue; }
+    if (withdrawn.has(k)) { events.push({ severity: 'info', nodeId: was.nodeId, text: `${was.kind} withdrawn unjudged — its hold ran out with no verdict` }); continue; }
     events.push({ severity: 'info', nodeId: was.nodeId, text: `${was.kind} cleared` });
   }
   return { next, events };

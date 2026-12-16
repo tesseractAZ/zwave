@@ -662,20 +662,27 @@ test('missed-replies: after the clock steps back, a raised one is held, then sho
 
 test('missed-replies: cannot judge — a raised one is held for 24 h after it was last judged; an arming one goes after the dwell', () => {
   const L = T - 10_000;
+  let told: string[] = [];
   const at = (now: number, seed: { since: number; lastSeen: number; hits: number }) => {
     const state: SymptomState = new Map([[KEY, { ...seed }]]);
-    detectSymptoms(input(now, {}), state);
+    told = [];
+    detectSymptoms({ ...input(now, {}), heldExpired: (k) => { told.push(k); } }, state);
     return state;
   };
   const kept = at(L + DAY, matured());
   assert.equal(kept.has(KEY), true, 'kept through 24 h');
   assert.deepEqual(heldSymptoms(kept).map((h) => h.key), [KEY]);
+  assert.deepEqual(told, [], 'nothing withdrawn while kept');
   assert.equal(at(L + DAY + 1, matured()).has(KEY), false, 'gone after');
+  assert.deepEqual(told, [KEY], 'and reported withdrawn, so the Log does not call it cleared (review)');
   const arming = { since: T - 60_000, lastSeen: L, hits: 2 };
   const a = at(L + DWELL_MS, arming);
   assert.equal(a.has(KEY), true, 'arming kept through the dwell');
   assert.deepEqual(heldSymptoms(a), [], 'an arming entry is never held');
   assert.equal(at(L + DWELL_MS + 1, arming).has(KEY), false, 'arming gone after the dwell');
+  assert.deepEqual(told, [], 'an arming one was never logged: nothing to withdraw');
+  assert.equal(at(L + DAY + 1, arming).has(KEY), false, 'fixture guard: an arming one first seen a day unjudged');
+  assert.deepEqual(told, [], 'is not withdrawn either');
 });
 
 test('missed-replies: returning from a hold keeps the original since and clears the hold', () => {
@@ -1078,4 +1085,6 @@ test('heldOnlyNodes: a node quarantined only for a held symptom is named apart f
   assert.deepEqual(at([['16:missed-replies', e({ raised: true, held: true, lastSeen: T - DWELL_MS })]]), { arming: [16], held: [16] }, 'at exactly the dwell, still counted');
   // A held entry beside a SKIPPED unheld one on the same node is still held only.
   assert.deepEqual(at([['16:missed-replies', e({ raised: true, held: true })], ['16:chronic-return-path', e({ lastSeen: T - DWELL_MS - 1 })]]), { arming: [16], held: [16] });
+  // The unheld one at exactly the dwell still counts: the node is arming (review).
+  assert.deepEqual(at([['16:missed-replies', e({ raised: true, held: true })], ['16:chronic-return-path', e({ lastSeen: T - DWELL_MS })]]), { arming: [16], held: [] });
 });

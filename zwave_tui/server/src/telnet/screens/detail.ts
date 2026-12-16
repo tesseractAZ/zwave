@@ -710,7 +710,7 @@ export function renderDetail(ctx: ScreenCtx): string[] {
           // v0.82.0 review: a matured symptom not shown this tick (held) was
           // read as arming, beside a REMEDY with no card for the node.
           : hold === 'held'
-            ? 'Learning is PAUSED — a held symptom (live, not shown) keeps the baseline from folding'
+            ? 'Learning is PAUSED — a held symptom (live, not shown) holds the baseline'
           : hold === 'arming'
             ? 'Learning is PAUSED — this node is arming a symptom, so the baseline is held until it settles'
             // v0.78.0: one slow round trip lifts the average but starts nothing.

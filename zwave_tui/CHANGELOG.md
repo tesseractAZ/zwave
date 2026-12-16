@@ -109,7 +109,15 @@ instead.
   `missed-replies` while its window cannot be judged, or an `s2-desync`
   through a dark lane: live, but not shown) no longer reads "this node is
   arming a symptom". It reads `Learning is PAUSED — a held symptom (live, not
-  shown) keeps the baseline from folding`. The quarantine itself is unchanged.
+  shown) holds the baseline`, whole at 80 columns. The quarantine itself is
+  unchanged.
+
+### Changed — activity Log
+
+- A held symptom whose hold runs out with no tick having judged it (a matured
+  `missed-replies` a day without a verdict, an `s2-desync` a whole window
+  through a dark lane) is logged `withdrawn unjudged — its hold ran out with
+  no verdict`, not `cleared`: nothing saw it end.
 
 ### Fixed — REMEDY overflow footer
 

@@ -22,7 +22,7 @@ import type { HaWsClient, HaEventHandler, HaSubscription } from '../src/ha/haWsC
 import { mockServer } from './_driverWsMock';
 import { createRefreshTrial, trialHandle } from '../src/zwave/refreshTrial';
 import type { WindowMetrics } from '../src/zwave/outcomes';
-import { createEvidenceStore, COARSE_BUCKET_MS, type CoarseBucket } from '../src/zwave/evidenceStore';
+import { createEvidenceStore, COARSE_BUCKET_MS, type CoarseBucket, type EvidenceSample } from '../src/zwave/evidenceStore';
 import { renderRemedy } from '../src/telnet/screens/remedy';
 import { renderDetail } from '../src/telnet/screens/detail';
 import { renderEngine } from '../src/telnet/screens/engine';
@@ -1208,6 +1208,11 @@ test('a symptom held through a dark lane keeps its episode open and is never log
     for (const m of [1, 6, 12, 20]) shadow.runEngine(t0 + m * 60_000);
     assert.ok(open(), 'held for 20 min, past the 10-min confirmation window: still open');
     assert.ok(!zd.events().some((e) => /s2-desync cleared/.test(e.text)), 'and not logged cleared');
+    // A whole window dark, the hold runs out: withdrawn, still not cleared (v0.82.0 review).
+    shadow.runEngine(t0 + 31 * 60_000);
+    assert.equal(shadow.symptomState.has('7:s2-desync'), false, 'fixture guard: the hold ran out');
+    assert.deepEqual(zd.events().filter((e) => /^s2-desync (cleared|withdrawn)/.test(e.text)).map((e) => e.text),
+      ['s2-desync withdrawn unjudged — its hold ran out with no verdict']);
   } finally {
     zd.stop();
     rmSync(dir, { recursive: true, force: true });
@@ -1619,6 +1624,7 @@ test('baselineHold reports the quarantine the tick computes, and ranks symptomat
     const inner = zd as unknown as {
       lastQuarantineSym: Set<number>;
       lastQuarantineArm: Set<number>;
+      lastQuarantineHeld: Set<number>;
     };
     // Nothing held: the screen must render nothing rather than claim learning
     // is running when it cannot know.
@@ -1632,6 +1638,13 @@ test('baselineHold reports the quarantine the tick computes, and ranks symptomat
     inner.lastQuarantineSym = new Set([7]);
     assert.equal(zd.baselineHold(7), 'symptomatic',
       'a live symptom outranks an arming one when BOTH apply — it is the stronger statement');
+    // v0.82.0 review: a held-only node (a subset of arming) reads held, and a
+    // shown symptom still outranks it: a carried s2-desync is shown while its
+    // entry is still flagged held.
+    inner.lastQuarantineHeld = new Set([7]);
+    assert.equal(zd.baselineHold(7), 'symptomatic', 'shown outranks held');
+    inner.lastQuarantineSym = new Set();
+    assert.equal(zd.baselineHold(7), 'held', 'held outranks arming');
 
     assert.equal(zd.baselineHold(999), null, 'a node in neither set is not held');
   } finally {
@@ -2809,9 +2822,11 @@ test('a metric-none episode closes unscored, and its card names that cause throu
     const shadow = zd as unknown as { snapshot: () => NodeSnapshot[]; updateEpisodes: (s: unknown[], now: number) => void };
     shadow.snapshot = () => listening;
     zd.setAutoPingSnapshot(runningAutoPing);
-    for (const [i, kind] of (['ghost-suspect', 'chatty-device', 'edge-cluster'] as const).entries()) {
+    // The mesh-scoped kinds open episodes too (nodeId null), and their metric is none (review).
+    for (const [i, kind] of (['ghost-suspect', 'chatty-device', 'edge-cluster', 'mesh-interference', 'controller-degraded'] as const).entries()) {
       const t0 = 1_800_000_000_000 + i * 3_600_000;
-      const symptom = { kind, nodeId: 7, ...(kind === 'edge-cluster' ? { members: [8, 9] } : {}), severity: 'warn', sinceMs: t0, basis: 'measured', evidence: [], narrative: '' };
+      const meshScoped = kind === 'mesh-interference' || kind === 'controller-degraded';
+      const symptom = { kind, nodeId: meshScoped ? null : 7, ...(kind === 'edge-cluster' ? { members: [8, 9] } : {}), severity: 'warn', sinceMs: t0, basis: 'measured', evidence: [], narrative: '' };
       shadow.updateEpisodes([symptom], t0);
       shadow.updateEpisodes([], t0 + 60_000);
       shadow.updateEpisodes([], t0 + 12 * 60_000);
@@ -2871,17 +2886,113 @@ test('a raised missed-replies held while its node reads not listening pauses lea
     const e = priv.symptomState.get('7:missed-replies');
     assert.ok(e?.raised === true && e.held === true, 'fixture guard: raised and held');
     assert.equal(zd.baselineHold(7), 'held');
-    assert.deepEqual(paused(deaf), ['Learning is PAUSED — a held symptom (live, not shown) keeps the baseline from folding']);
+    assert.deepEqual(paused(deaf), ['Learning is PAUSED — a held symptom (live, not shown) holds the baseline']);
     assert.equal(card(deaf), false, 'and REMEDY shows no card on the same tick');
+    // At exactly the dwell since it was last judged, still counted, and held.
+    priv.runEngine(e!.lastSeen + 5 * M);
+    assert.equal(zd.baselineHold(7), 'held', 'at exactly the dwell');
     // Unjudged for longer than the dwell, it leaves the quarantine while still held.
     priv.runEngine(e!.lastSeen + 5 * M + 1);
     assert.ok(priv.symptomState.get('7:missed-replies')?.held === true, 'fixture guard: still held');
     assert.equal(zd.baselineHold(7), null);
+    // A day unjudged, the hold runs out: withdrawn, not cleared (v0.82.0 review).
+    const lines = () => zd.events().filter((x) => /^missed-replies (cleared|withdrawn)/.test(x.text)).map((x) => x.text);
+    priv.runEngine(e!.lastSeen + 24 * 60 * M);
+    assert.ok(priv.symptomState.has('7:missed-replies'), 'fixture guard: kept at exactly a day');
+    assert.deepEqual(lines(), []);
+    priv.runEngine(e!.lastSeen + 24 * 60 * M + 1);
+    assert.equal(priv.symptomState.has('7:missed-replies'), false, 'fixture guard: gone');
+    assert.deepEqual(lines(), ['missed-replies withdrawn unjudged — its hold ran out with no verdict']);
   } finally {
     tdp.stop();
     zd.stop();
     rmSync(dir, { recursive: true, force: true });
   }
+});
+
+/** One sample a minute over 32 minutes, 0.5 S2 resyncs a minute, the log lane
+ *  dark in [darkFrom, darkTo): symptoms.test's s2 ring, through the engine. */
+function s2DarkRing(now: number, darkFrom: number, darkTo: number, rtt?: (t: number, last: boolean) => number): EvidenceSample[] {
+  const out: EvidenceSample[] = [];
+  for (let m = 31; m >= 0; m--) {
+    const t = now - m * 60_000;
+    out.push({ t, dTx: 100, dTimeout: 0, dDropTx: 0, dRx: 5, dFlaps: 0, dRouteChanges: 0, dS2Resync: t >= darkFrom && t < darkTo ? null : 0.5, fresh: true,
+      rtt: rtt ? rtt(t, m === 0) : 30, rssi: -60, rateKbps: 100, routeKey: 'direct', status: NodeStatus.Alive, lastSeen: null, isListening: null, isFrequentListening: null } as EvidenceSample);
+  }
+  return out;
+}
+
+async function s2HoldRig(runner: boolean) {
+  const ha = fakeHa();
+  const dir = mkdtempSync(join(tmpdir(), 'zwtui-s2h-'));
+  const zd = await bootedZwaveData(ha, {
+    refreshMs: 60_000, routePollMs: 60_000, evidenceSampleMs: 60_000,
+    evidencePath: join(dir, 'evidence.json'), baselinesPath: join(dir, 'baselines.json'),
+    outcomesPath: join(dir, 'outcomes.json'), driverWsUrl: null,
+  });
+  const tdp = createTuiDataProvider({ zwaveData: buildZwaveDataSource(zd as never), refreshMs: 60_000, log: () => {} } as never);
+  const done = () => { tdp.stop(); zd.stop(); rmSync(dir, { recursive: true, force: true }); };
+  try {
+    await waitFor(() => zd.snapshot().some((n: NodeSnapshot) => n.nodeId === 7), 4000);
+  } catch (err) { done(); throw err; }
+  const priv = zd as unknown as { runEngine: (now: number) => void; lastNodes: NodeSnapshot[];
+    evidenceStore: { forNode: (id: number) => EvidenceSample[] }; symptomState: Map<string, { held?: true }>;
+    lastSymptoms: { kind: string; nodeId: number | null }[] };
+  const listening = zd.snapshot().map((n) => (n.nodeId === 7 ? { ...n, isListening: true, status: NodeStatus.Alive } : n));
+  priv.lastNodes = listening;
+  if (runner) zd.setAutoPingSnapshot(runningAutoPing);
+  const T0 = Math.floor(Date.now() / 60_000) * 60_000;
+  const cov = { firstSeenAt: T0 - 3_600_000, samples: 500, freshSamples: 480, statusFeedLive: true, statsFeedLive: true,
+    probesAsked: 0, probesAnswered: 0, probesSelfProven: 0, probesEchoOnly: 0, probesAttribUnknown: 0, probesUnheard: 0,
+    probesReadAsked: 0, probesReadAnswered: 0, laneEpoch: 1_000, creditEpoch: 1_000 };
+  const paused = (): string[] => renderDetail({ view: mkView({ screen: 'detail', cols: 140, rows: 300, selected: listening.findIndex((n) => n.nodeId === 7) }),
+    data: { ...tdp.provider, evidenceCoverage: () => cov as never } as DataProvider, visibleNodes: listening, filtering: false, actionsEnabled: true })
+    .map((l) => l.replace(/\x1b\[[0-9;]*m/g, '').trim()).filter((l) => /Learning is PAUSED/.test(l));
+  const tick = (m: number, rtt?: (t: number, last: boolean) => number) => {
+    const ring = s2DarkRing(T0 + m * 60_000, T0 + 7 * 60_000, T0 + 20 * 60_000, rtt);
+    priv.evidenceStore.forNode = (id) => (id === 7 ? ring : []);
+    priv.runEngine(T0 + m * 60_000);
+    return { held: priv.symptomState.get('7:s2-desync')?.held === true, shown: priv.lastSymptoms.some((s) => s.kind === 's2-desync' && s.nodeId === 7) };
+  };
+  return { zd, T0, tick, paused, done };
+}
+
+test('a carried s2-desync shown while still flagged held reads symptomatic in DETAIL, and held while not shown (v0.82.0 review)', async () => {
+  const r = await s2HoldRig(false);
+  try {
+    let heldShown = 0;
+    let heldHidden = 0;
+    for (let m = 0; m <= 30; m++) {
+      const { held, shown } = r.tick(m);
+      if (held && shown) {
+        heldShown += 1;
+        assert.equal(r.zd.baselineHold(7), 'symptomatic', `m${m}: shown outranks held`);
+        assert.deepEqual(r.paused(), ['Learning is PAUSED — a symptom is live, so the baseline is not folding (it must not chase the fault)'], `m${m}`);
+      } else if (held) {
+        heldHidden += 1;
+        assert.equal(r.zd.baselineHold(7), 'held', `m${m}: held, not shown`);
+      }
+    }
+    assert.ok(heldShown > 0, 'fixture guard: a carried tick shows the held entry');
+    assert.ok(heldHidden > 0, 'fixture guard: the dark lane holds it unshown');
+  } finally { r.done(); }
+});
+
+test('a held-only s2-desync with one slow round trip still reads held, not arming (v0.82.0 review)', async () => {
+  // One slow round trip puts the node over its RTT line with no rtt dwell; a
+  // node held only for a held entry is held whatever else applies.
+  const r = await s2HoldRig(true);
+  try {
+    for (let m = 0; m <= 16; m++) {
+      // RTT rising 0.1 ms a minute from about 34 ms; at m15 the newest trip is 900 ms.
+      const { held, shown } = r.tick(m, (t, last) => (m === 15 && last ? 900 : Math.round((30 + 0.1 * ((t - r.T0) / 60_000 + 40)) * 10) / 10));
+      if (m === 15) {
+        assert.ok(held && !shown, 'fixture guard: held, not shown');
+        assert.equal(r.zd.baselineHold(7), 'held');
+        assert.deepEqual(r.paused(), ['Learning is PAUSED — a held symptom (live, not shown) holds the baseline']);
+      }
+    }
+  } finally { r.done(); }
 });
 
 test('a routed read targets the node\'s own switch value, and nothing that merely LOOKS like one (v0.70.0)', async () => {
