@@ -29,6 +29,7 @@ import {
   noteAttempt,
   trackEpisodes,
   judgeProbeAnswers,
+  ROSTER_DEPART_MS,
   type AutoPingConfig,
   type AutoPingState,
 } from '../src/zwave/autoPing';
@@ -253,7 +254,74 @@ test('a removed node does not leak episode state forever', () => {
   tick(s, mesh(20, [dead(7)]), T);
   assert.equal(s.deadSince.has(7), true);
   trackEpisodes(s, mesh(20), T + MIN); // node 7 excluded from the mesh
+  trackEpisodes(s, mesh(20), T + MIN + ROSTER_DEPART_MS + 1); // …and gone past the eviction dwell (v0.82.0)
   assert.equal(s.deadSince.has(7), false, 'bookkeeping for a departed node must be dropped');
+});
+
+test('a roster blink is not a departure: a node off the roster keeps its bookkeeping for ROSTER_DEPART_MS from the first tick it was missing, and loses it past that (v0.82.0)', () => {
+  assert.equal(ROSTER_DEPART_MS, 5 * MIN, 'the data layer\'s eviction dwell');
+  const s = createAutoPingState();
+  tick(s, mesh(20, [dead(7)]), T);
+  s.attempts.set(7, 3); s.gaveUpAnnounced.add(7); s.lastPingAt.set(7, T); s.missStreak.set(7, 3);
+  const book = () => [s.deadSince.get(7), s.attempts.get(7), s.gaveUpAnnounced.has(7), s.lastPingAt.get(7), s.missStreak.get(7)];
+  const all = [T, 3, true, T, 3];
+  trackEpisodes(s, mesh(20), T + MIN);
+  assert.deepEqual(book(), all, 'one tick off the roster');
+  trackEpisodes(s, mesh(20), T + 3 * MIN);
+  trackEpisodes(s, mesh(20), T + MIN + ROSTER_DEPART_MS);
+  assert.deepEqual(book(), all, 'off for exactly the dwell: kept, as the data layer still keeps the node');
+  trackEpisodes(s, mesh(20), T + MIN + ROSTER_DEPART_MS + 1);
+  assert.deepEqual(book(), [undefined, undefined, false, undefined, undefined], 'past it: gone');
+});
+
+test('a node the data layer hands over as departed (an eviction, a device swap) loses its bookkeeping at this tick, on the roster or off it, and no other node does (v0.82.0)', () => {
+  const s = createAutoPingState();
+  tick(s, mesh(20, [dead(7), dead(9)]), T);
+  s.attempts.set(7, 3); s.missStreak.set(7, 3); s.probeKills.set(7, [T]); s.attempts.set(9, 2);
+  trackEpisodes(s, mesh(20, [dead(9)]), T + MIN);
+  assert.equal(s.missStreak.get(7), 3, 'off the roster: kept');
+  trackEpisodes(s, mesh(20, [dead(9)]), T + 2 * MIN, [7]);
+  assert.deepEqual([s.deadSince.has(7), s.attempts.has(7), s.missStreak.has(7), s.probeKills.has(7)], [false, false, false, false]);
+  assert.equal(s.attempts.get(9), 2, 'another node keeps its own');
+  const u = createAutoPingState();
+  tick(u, mesh(20, [node(7)]), T);
+  u.missStreak.set(7, 2); u.readRevivals.set(7, [T]);
+  trackEpisodes(u, mesh(20, [node(7)]), T + MIN, [7]);
+  assert.deepEqual([u.seenAlive.has(7), u.missStreak.has(7), u.readRevivals.has(7)], [false, false, false], 'on the roster too');
+  trackEpisodes(u, mesh(20, [node(7)]), T + 2 * MIN);
+  assert.equal(u.seenAlive.has(7), true, 'the device on the id now is tracked from the next tick');
+});
+
+test('a node handed over on the roster is the roster\'s from that tick: a blink right after keeps what the device on the id gathered since (v0.82.0)', () => {
+  const s = createAutoPingState();
+  tick(s, mesh(20, [node(7)]), T);
+  s.missStreak.set(7, 2);
+  trackEpisodes(s, mesh(20, [node(7)]), T + MIN, [7]); // a replacement, on the roster
+  assert.equal(s.missStreak.has(7), false, 'the old device\'s streak goes');
+  noteStale(s, 7, T + MIN);                            // the new device's own probe, this tick
+  trackEpisodes(s, mesh(20), T + 2 * MIN);             // off the roster for one tick
+  assert.equal(s.lastStaleAt.get(7), T + MIN, 'a blink inside the dwell: the new device keeps it');
+  trackEpisodes(s, mesh(20), T + 2 * MIN + ROSTER_DEPART_MS + 1);
+  assert.equal(s.lastStaleAt.has(7), false, 'past the dwell: gone');
+});
+
+test('a node back on the roster ends its time off it: the next blink is timed afresh, and one back as no ping candidate is dropped at once (v0.82.0)', () => {
+  const s = createAutoPingState();
+  tick(s, mesh(20, [dead(7)]), T);
+  s.attempts.set(7, 3);
+  trackEpisodes(s, mesh(20), T + MIN);
+  trackEpisodes(s, mesh(20, [dead(7)]), T + 4 * MIN);
+  trackEpisodes(s, mesh(20), T + 5 * MIN);
+  trackEpisodes(s, mesh(20), T + MIN + ROSTER_DEPART_MS + 1);
+  assert.equal(s.attempts.get(7), 3, 'timed from the second departure, not the first');
+  trackEpisodes(s, mesh(20), T + 5 * MIN + ROSTER_DEPART_MS + 1);
+  assert.equal(s.attempts.has(7), false);
+  const u = createAutoPingState();
+  tick(u, mesh(20, [dead(7)]), T);
+  u.attempts.set(7, 3);
+  trackEpisodes(u, mesh(20), T + MIN);
+  trackEpisodes(u, mesh(20, [dead(7, { isListening: null })]), T + 2 * MIN);
+  assert.equal(u.attempts.has(7), false, 'on the roster with its listening flag unknown: dropped at once, as before');
 });
 
 /* ── runner: the side-effecting half ──────────────────────────────────── */
@@ -287,6 +355,26 @@ test('the runner suppresses inside its boot window, then probes after it', async
   h.tick();
   assert.deepEqual(pinged, [7], 'must probe once the boot window has elapsed');
   h.stop();
+});
+
+test('the runner applies a departure it drains on a tick the node is off the roster: a device back on the id starts with no misses (v0.82.0)', async () => {
+  const { startAutoPing } = await import('../src/zwave/autoPing');
+  let clock = T;
+  let nodes = mesh(0, [dead(7)]);
+  let departed: number[] = [];
+  const h = startAutoPing({
+    nodes: () => nodes, controller: () => null, ready: () => true, ping: async () => true,
+    departed: () => { const out = departed; departed = []; return out; },
+    log: () => {}, config: cfg(), tickMs: 1_000_000, now: () => clock,
+  });
+  try {
+    for (let m = 0; m <= 120; m++) { clock = T + m * MIN; h.tick(); }
+    const n7 = () => h.snapshot().nodes.find((n) => n.nodeId === 7);
+    assert.deepEqual([n7()?.attempts, n7()?.gaveUp, n7()?.missStreak], [3, true, 3], 'given up after three misses');
+    nodes = mesh(0); departed = [7]; clock = T + 121 * MIN; h.tick();   // drained while off the roster
+    nodes = mesh(0, [node(7)]); clock = T + 122 * MIN; h.tick();        // the device on the id now, Alive
+    assert.equal(n7()?.missStreak ?? 0, 0, 'the old device\'s misses went with it');
+  } finally { h.stop(); }
 });
 
 test('the runner does not probe until the roster is ready', async () => {
@@ -1354,6 +1442,7 @@ test('roster departure prunes the judgment bookkeeping too (v0.40.2)', () => {
   s.lastVerifyAt.set(77, T);
   pendProbe(s, 77, T, 'sweep');
   trackEpisodes(s, mesh(3), T + MIN);               // node 77 leaves the roster
+  trackEpisodes(s, mesh(3), T + MIN + ROSTER_DEPART_MS + 1); // …past the eviction dwell (v0.82.0)
   assert.equal(s.missStreak.has(77), false, 'a re-included id must not inherit a miss streak');
   assert.equal(s.awaitingAnswer.has(77), false);
   assert.equal(s.gaveUpAnnounced.has(77), false);
@@ -1746,7 +1835,8 @@ test('a departed node leaves no watched-alive mark for a re-included nodeId (v0.
   const heard = { stats: { lastSeen: T - 120 * MIN } as never };
   tick(s, mesh(20, [node(7, heard)]), T);            // seen Alive
   tick(s, mesh(20), T + MIN);                        // removed from the roster
-  tick(s, mesh(20, [dead(7, heard)]), T + 2 * MIN);  // a new device reusing id 7, first seen Dead
+  tick(s, mesh(20), T + MIN + ROSTER_DEPART_MS + 1); // …past the eviction dwell (v0.82.0)
+  tick(s, mesh(20, [dead(7, heard)]), T + 2 * MIN + ROSTER_DEPART_MS); // a new device reusing id 7, first seen Dead
   assert.equal(s.deadSince.get(7), T - 120 * MIN, 'treated as a first sighting, so v0.50.0 dating applies');
 });
 
@@ -1815,7 +1905,8 @@ test('a departed node leaves no probe-death mark for a re-included nodeId (v0.64
   pendProbe(s, 7, T + 10_000, 'sweep', 'echo-only');
   trackEpisodes(s, mesh(20, [dead(7, old)]), T + MIN);
   tick(s, mesh(20), T + 2 * MIN);                                    // excluded from the mesh
-  const d = tick(s, mesh(20, [dead(7)]), T + 3 * MIN);               // a new device on id 7, never heard
+  tick(s, mesh(20), T + 2 * MIN + ROSTER_DEPART_MS + 1);              // …past the eviction dwell (v0.82.0)
+  const d = tick(s, mesh(20, [dead(7)]), T + 3 * MIN + ROSTER_DEPART_MS); // a new device on id 7, never heard
   assert.deepEqual(d.ping, [], 'a first sighting with no lastSeen serves the dwell from now');
 });
 
@@ -2601,6 +2692,7 @@ test('recovery clears the owed read but keeps the revival history; departure cle
   assert.equal(s.reads.has(7), false, 'and the per-episode count resets');
   assert.deepEqual(s.readRevivals.get(7), [T], 'but revivals span episodes — that is what bounds the loop');
   trackEpisodes(s, mesh(20), T + 2 * MIN);
+  trackEpisodes(s, mesh(20), T + 2 * MIN + ROSTER_DEPART_MS + 1);
   assert.equal(s.readRevivals.has(7), false, 'a node that left the roster takes its history with it');
 });
 

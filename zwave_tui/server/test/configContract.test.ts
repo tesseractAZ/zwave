@@ -503,6 +503,15 @@ test('index.ts wires the measurement read, its stamp, the death feed, the verify
   assert.match(index, /onProbeResult: \(nodeId, answered, cls, frame\) => zwaveData\.recordProbeResult\(nodeId, answered, cls, frame\)/);
 });
 
+test('index.ts hands auto-ping the nodes the data layer hands over as departed, the operator\'s own removals among them (v0.82.0)', () => {
+  // Optional too: omitted, auto-ping keeps an evicted node to its own roster
+  // dwell, and a device swapped or included on the id inside it inherits the
+  // old device's miss streak, kill and revival history.
+  const index = read('server/src/index.ts');
+  assert.match(index, /departed: \(\) => zwaveData\.drainDepartedNodes\(\)/);
+  assert.match(index, /onNodeRemoved: \(nodeId\) => \{ zwaveData\.forgetNodeBaselines\(nodeId\); zwaveData\.noteNodeRemoved\(nodeId\); \}/);
+});
+
 test('the pause file path is exported and read, and index.ts wires the pause into auto-ping (v0.72.0)', () => {
   const run = read('rootfs/etc/services.d/zwave-tui/run');
   assert.match(run, /^export AUTONOMY_PATH=\/data\/autonomy\.json$/m);

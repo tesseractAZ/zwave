@@ -216,6 +216,19 @@ export function planFor(symptom: Symptom, node: NodeSnapshot | undefined, ctx: P
     }
 
     case 'quiet-node': {
+      // A shown quiet-node stays shown while node-down arms on a node that now
+      // reads Dead (v0.82.0 review). The card then says what node-down's says:
+      // the Dead mark is a measured verdict, not silence, so the ping is priced
+      // as node-down prices it, with no warning that it could mark the node
+      // Dead, and the "silence is often not a fault" check gives way to
+      // node-down's physical step. HA's recommendation names the same step
+      // before and after the hand-over.
+      if (node?.status === NodeStatus.Dead) {
+        headline = 'Node is quiet and now marked Dead — the driver proved it, a ping often revives it';
+        candidates.push({ action: 'ping', title: 'Ping the node', rationale: 'The node hasn’t communicated in a while, and the driver now marks it Dead — a transmission to it failed and none has since succeeded. That is a measured verdict, not an inference from silence. A ping is the cheapest thing that can disprove it — a node whose radio is still present often answers and returns to Alive immediately.', basis: 'source', cost: 'safe', blocked: gateExecutable(node, ctx, { probes: true }) });
+        candidates.push({ action: null, title: 'Power-cycle the device, then exclude/re-include if it persists', rationale: 'If pings do not bring it back, the runbook is physical: power-cycle the device, and if it stays dead, exclude and re-include it. A route rebuild cannot repair a node that cannot be reached — the rebuild\u2019s first step is to query the node, which a dead node cannot answer.', basis: 'lore', cost: 'physical', blocked: null });
+        break;
+      }
       headline = 'Node is quiet — confirm reachability before assuming a fault';
       candidates.push({ action: 'ping', title: 'Ping (consented reachability check)', rationale: 'The node hasn’t communicated in a while, yet it is not marked Dead — silence is not proof of failure. A single consented ping prompts it to respond; watch its status/last-seen for the result (the ping itself returns none). A ping is one ACK-only attempt on the stored routes, so on a marginal link it can itself mark the node Dead; with auto-ping’s liveness sweep on, every mains node is already asked on a cadence, by a routed read where the node has a switch/light value.', basis: 'source', cost: 'caution', blocked: gateExecutable(node, ctx, { probes: true }) });
       // Always-available guidance so a quiet node never renders as a single

@@ -361,7 +361,7 @@ verbatim where one exists — §3.5):
 | `missed-replies` | over the last 24 h of coarse buckets, ≥ 4 reply timeouts at ≥ 25 % of acknowledged sends in ≥ 3 half-hours, the newest two judged half-hours missed and the half-hour of the newest miss begun recently (within the longer of 3 h and the sweep cadence plus 1 h), and either misses averaging ≥ 15 % per judged half-hour or the newest two closed judged half-hours each ≥ 50 % missed with every miss of the day in the newest run of misses, with the hold true on the same window, so a raise never rests on one lightly missed half-hour (v0.82.0). `warn` after the dwell; holds while its misses average ≥ 15 % per half-hour that gave a verdict, or its newest judged half-hour missed ≥ 15 % (an answered half-hour counts once, so reported Sets dilute it only by the half-hours they fill, and old misses leaving the day do not clear one still missing at the line), until three judged half-hours in a row are answered, the newest begun 6 h after the half-hour of the newest miss (fewer, or the clock alone, let a node losing replies in pairs flap; random loss near half can still clear and re-raise now and then); judged on any send once raised; listening, non-Dead nodes only | a quiet node's thin 10-min window (the return-path detectors cannot rate it); sleepers and FLiRS (not judged); unsettled open buckets (never "answered"); a stepped-back clock (cannot judge) |
 | `missed-report` | a **sleeping** node silent past the report interval it **declares**: its Wake Up interval, or else a Configuration parameter labelled as a heartbeat, read from the driver's value DB over the driver-WS (v0.73.0). `watch` past 1.5 intervals, `warn` past 2.5, and one more interval when the silence spans a controller radio-off or a stretch the log stream did not watch. Watched only while the node is not Dead, has been heard at least once, declares an interval above 0, and the driver-WS link is live. Nothing is learned from traffic | a device that declares no interval (never watched: a learned cadence cannot tell a device's timer from a household routine); a heartbeat lost during the nightly NVM-backup radio-off; a node Dead now (node-down owns it) *(DOCS §11.12)* |
 | `node-down` | the driver reports the node Dead, sustained through the 5-min dwell (v0.37.0); since v0.79.2 a node not known to be listening (FLiRS, sleeping, capability unknown) first seen Dead within 10 min of a known driver start dwells 90 min instead (known starts only since v0.79.3), and since v0.79.3 a raised node-down is carried across a restart of the add-on — the ordinary outage, whose one or two transitions never reach `dead-flap`'s ≥ K | silence alone: Dead is set only after a failed transmission, and silence past a cadence is `quiet-node` *(§0)* |
-| `quiet-node` | mains **listening** node whose last-activity age ≫ its own learned reporting cadence — emits honest "unreachability unknown, no traffic attempted" (state ≠ healthy) (operationally, v0.38, cadence-derived since v0.63.0: no learned cadence — a listening node not Dead now whose `lastSeen` is older than 3 × the configured liveness-sweep cadence, floored at 6 h; a node with no `lastSeen` at all is never accused) | battery/FLiRS within wake interval; nodes with no learned cadence yet; a node Dead now (node-down owns it) *(DR; §3.7)* |
+| `quiet-node` | mains **listening** node whose last-activity age ≫ its own learned reporting cadence — emits honest "unreachability unknown, no traffic attempted" (state ≠ healthy) (operationally, v0.38, cadence-derived since v0.63.0: no learned cadence — a listening node not Dead now whose `lastSeen` is older than 3 × the configured liveness-sweep cadence, floored at 6 h; a node with no `lastSeen` at all is never accused); since the v0.82.0 review a SHOWN quiet-node stays shown while node-down arms on a node that now reads Dead, and is handed to node-down on the tick that is raised — logged handed over, not cleared | battery/FLiRS within wake interval; nodes with no learned cadence yet; a node Dead now (node-down owns it; a quiet-node already shown is handed to it, not ended) *(DR; §3.7)* |
 | `rate-fallback` | the **same routeKey** that previously sustained 100k now persistently below 100k (operationally, v0.64.6: at least 2 separate acknowledged transmissions on that routeKey since its newest 100k reading, the newest below 100k) — same-route regression needs no capability data *(fail-closed: cross-route comparison excluded until driver-WS capability data exists — DR)* | legacy/FLiRS capability cap; single-exchange retry *(§2.2)* |
 | `repeated-frames` | the driver drops a node's S2 frames as duplicates in bursts of ≥ 5 drops within a minute, matched in the driver-WS log stream (v0.74.0). `watch` after the dwell while the node has had two bursts in 24 h, or one of ≥ 15. The node is not hearing the controller's acknowledgements, so the link works one way | a single small burst; a node Dead now; a dark log lane (detection is off, and ENGINE says so); drop times are held in memory only, so a restart restarts the count *(DOCS §11.12)* |
 | `return-path-degraded` | windowed per-command timeout **rate** (ΣdTimeout/ΣdTx, min denominator) ≫ own baseline, dwell ≥ D | tiny samples; traffic-volume shifts (rate not count — DR); unsupervised-SET-only nodes that need no nonce exchange, and traffic-mix shifts between reply-expecting commands and unsupervised Sets — either direction moves the rate (toward reply-expecting commands can inflate it, toward unsupervised Sets can mask a breach) *(§0)* — supervised Sets DO accrue timeouts, and so does a secure send whose nonce Get is acknowledged but never answered (source-traced on zwave-js 15.27.1; empirical repro still open — RESEARCH §7 item 11) |
@@ -377,9 +377,18 @@ verbatim where one exists — §3.5):
   suppressed** by another symptom's state. *As built*, that holds for the
   per-node detectors, which a mesh event only demotes (`subsumedBy`). The
   mesh-scoped ladder is exclusive at detection time: an active
-  `controller-degraded` event resets the `mesh-interference` dwell, and
-  `edge-cluster` is not evaluated (its dwell is cleared) while a mesh or
-  controller event is active.
+  `controller-degraded` event resets a `mesh-interference` dwell still arming,
+  and while a mesh or controller event is active no `edge-cluster` starts or
+  matures (an arming one's dwell is cleared). One exception (v0.82.0 review): a
+  `mesh-interference` or `edge-cluster` already SHOWN when the higher rung
+  matures is held — its dwell kept, flagged held and not shown, still judged on
+  its own breadth or members, its episode open — and on the tick the event ends
+  it is judged afresh (mesh-interference at the raise line; edge-cluster at
+  quorum, with the healthy-head gate): shown from its first since, withdrawn, or
+  ended. Holding is not suppressing: it keeps a problem that did not end from
+  being logged as ended and announced again. The same holds across kinds on one
+  node: a shown `quiet-node` is handed to `node-down`, not ended, when the
+  driver marks the node Dead.
 - **Advice/presentation**: when a mesh-level event is active, per-node
   symptoms are still emitted but annotated `subsumedBy` — the planner and TUI
   demote them, never delete them. `edge-cluster` reads the evidence store and
@@ -707,7 +716,11 @@ after-window without fresh evidence (wedge, no traffic) yields
 > that does not answer them) and RESOLVES
 > only after the symptom has stayed gone through a 10-min
 > confirmation window (a blink of improvement is not a recovery, and the dwell
-> lets the after-window settle past the transition). The "action arm" is
+> lets the after-window settle past the transition). An episode of a kind
+> whose recovery metric is `none` (`ghost-suspect`, `chatty-device`,
+> `edge-cluster`) still opens and closes, though no reading can score it;
+> since v0.82.0 it books no verification burst at its open or its
+> confirmation (DOCS §9.7). The "action arm" is
 > populated through the ActionRunner's `onOutcome` hook (attributed to every
 > open episode on the acted node) — by operator type-CONFIRM actions and, since
 > v0.30, by the dead-node ladder's pings; since v0.72.0 each is booked to its

@@ -83,6 +83,8 @@ interface Fixture {
   probeAt?: Map<number, number>;
   /** v0.82.0: each node's coarse tier, sorted ascending by t0. */
   coarse?: Record<number, CoarseBucket[]>;
+  /** v0.82.0 review: collects the keys the detector hands to another kind. */
+  handed?: [string, string][];
 }
 function input(f: Fixture): DetectInput {
   return {
@@ -103,6 +105,7 @@ function input(f: Fixture): DetectInput {
     ...(f.ownRerouteAt ? { ownRerouteAt: (id: number) => f.ownRerouteAt!.get(id) ?? null } : {}),
     ...(f.probeAt ? { measuredProbeAt: (id: number) => f.probeAt!.get(id) ?? null } : {}),
     ...(f.driverStarts !== undefined ? { driverStarts: f.driverStarts } : {}),
+    ...(f.handed ? { handedOver: (k: string, to: string) => { f.handed!.push([k, to]); } } : {}),
     recordingSince: () => T - 30 * 86_400_000,
     sleeperWatch: (n) => f.sleeperWatch?.(n) ?? null,
     duplicateBursts: (id) => f.duplicateBursts?.(id) ?? [],
@@ -435,7 +438,7 @@ test('EDGE-CLUSTER: if the shared repeater is ITSELF degrading, no cluster fires
   assert.ok(fired.some((s) => s.kind === 'return-path-degraded' && s.nodeId === 10), 'the repeater surfaces its own per-node fault instead');
 });
 
-test('EDGE-CLUSTER: a head off the roster is not judged — its dwell is kept and the cluster goes on from its first since when the head is back; a head back without its cluster, or a mesh event, clears it (v0.82.0 review)', () => {
+test('EDGE-CLUSTER: a head off the roster is not judged — its dwell is kept, under a mesh event too, and the cluster goes on from its first since when the head is back; a head back without its cluster clears it (v0.82.0 review)', () => {
   // The stale prune dropped the dwell of a head missing from the roster, so a
   // roster blink of the head, or the gap of its replace_failed_node, logged
   // "edge-cluster cleared" on its return and a fresh onset five minutes later.
@@ -461,7 +464,8 @@ test('EDGE-CLUSTER: a head off the roster is not judged — its dwell is kept an
   // Back on the roster with its members recovered: judged, and the key goes.
   assert.equal(detectSymptoms(inp(T + 12 * MIN, true, OK), state).filter((s) => s.kind === 'edge-cluster').length, 0);
   assert.equal(state.has('10:edge-cluster'), false, 'a head on the roster heading no cluster loses its dwell');
-  // A mesh event owns the story, the head off the roster or not.
+  // A mesh event shows no cluster, but a head off the roster is still not
+  // judged: its key is kept, as without the event (v0.82.0 review).
   const others = [11, 12, 13, 14, 15].map((i) => node(i, { stats: st([]) }));
   const now = T + 20 * MIN;
   const meshState: SymptomState = new Map([
@@ -477,7 +481,8 @@ test('EDGE-CLUSTER: a head off the roster is not judged — its dwell is kept an
     now,
   }), meshState);
   assert.ok(meshOut.some((s) => s.kind === 'mesh-interference'), 'fixture guard: a mesh event');
-  assert.equal(meshState.has('10:edge-cluster'), false, 'superseded by the mesh event though its head is off the roster');
+  assert.equal(meshOut.filter((s) => s.kind === 'edge-cluster').length, 0, 'no cluster shown under the mesh event');
+  assert.equal(meshState.get('10:edge-cluster')?.since, T, 'kept under the mesh event while its head is off the roster');
 });
 
 test('EDGE-CLUSTER: an off-roster head keeps its dwell only while its members still make a quorum through it — members that recover while it is away end the cluster, so one re-formed before it is back re-arms from a fresh since (v0.82.0 review)', () => {
@@ -571,6 +576,395 @@ test('EDGE-CLUSTER: a mesh-wide event SUPPRESSES the cluster (mesh owns the stor
   assert.equal(fired.filter((s) => s.kind === 'edge-cluster').length, 0, 'edge-cluster suppressed under a mesh event');
   const mem = fired.find((s) => s.kind === 'return-path-degraded' && s.nodeId === 2);
   assert.ok(mem && mem.subsumedBy === 'mesh', 'members subsume under the MESH event, not the cluster');
+});
+
+/* ── v0.82.0 review: a larger event HOLDS a shown smaller one ─────────────── */
+
+/** Thirteen listening nodes, 2–14, and the controller: 2–4 route through
+ *  repeater 10, the rest direct. `bad` nodes run at 40 % timeouts, the rest at
+ *  0 %; `nak` serial NAKs a minute (none at 0). */
+const SUP_IDS = [2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14];
+const supNodes = (): NodeSnapshot[] => [node(1), ...SUP_IDS.map((i) => node(i, { stats: st([2, 3, 4].includes(i) ? [10] : []) }))];
+const supInput = (now: number, bad: number[], nak = 0): DetectInput => input({
+  nodes: supNodes(),
+  recent: new Map(SUP_IDS.map((i) => [i, window(now, 12, bad.includes(i) ? BAD : OK)] as [number, EvidenceSample[]])),
+  ...(nak > 0 ? { ctrl: Array.from({ length: 10 }, (_, m) => ({ t: now - m * MIN, dMsgTx: 100, dMsgDroppedTx: 0, dNak: nak, dCan: 0, dTimeoutAck: 0, dTimeoutResponse: 0, fresh: true, bg0: null, bg1: null, bg2: null, bg3: null })) } : {}),
+  now,
+});
+const kindsOf = (out: Symptom[]) => out.map((s) => s.kind).filter((k) => k === 'edge-cluster' || k === 'mesh-interference' || k === 'controller-degraded');
+
+test('EDGE-CLUSTER: a shown cluster is HELD under a mesh event while it keeps its quorum — not shown, live, its since kept — and shown again at once from that since when the event ends (v0.82.0 review)', () => {
+  // Deleted at the event, it was logged "edge-cluster cleared" though its three
+  // members still ran at 40 %, and raised afresh five minutes after the event.
+  const state: SymptomState = new Map();
+  let out: Symptom[] = [];
+  for (let m = 0; m <= 6; m++) out = detectSymptoms(supInput(T + m * MIN, [2, 3, 4]), state);
+  assert.deepEqual(kindsOf(out), ['edge-cluster'], 'fixture guard: the cluster is shown');
+  for (let m = 7; m <= 12; m++) out = detectSymptoms(supInput(T + m * MIN, [2, 3, 4, 5, 6]), state);
+  assert.deepEqual(kindsOf(out), ['mesh-interference'], 'the mesh event is shown, the cluster is not');
+  assert.deepEqual({ ...state.get('10:edge-cluster'), lastSeen: 0, hits: 0 }, { since: T, lastSeen: 0, hits: 0, held: true }, 'held, from its first since');
+  assert.ok(heldSymptoms(state).some((h) => h.key === '10:edge-cluster' && h.nodeId === 10), 'live for the Log and the episode');
+  for (let m = 13; m <= 16; m++) out = detectSymptoms(supInput(T + m * MIN, [2, 3, 4, 5, 6]), state);
+  assert.equal(state.get('10:edge-cluster')?.held, true, 'held for as long as the event lasts');
+  // The event ends with two members still breaching: shown at once, from T.
+  out = detectSymptoms(supInput(T + 17 * MIN, [2, 3]), state);
+  assert.deepEqual(kindsOf(out), ['edge-cluster'], 'the event is over');
+  const c = out.find((s) => s.kind === 'edge-cluster');
+  assert.equal(c?.sinceMs, T, 'shown on the tick the event ends, from its first since');
+  assert.deepEqual(c?.members, [2, 3]);
+  assert.equal(state.get('10:edge-cluster')?.held, undefined, 'shown, so no longer held');
+});
+
+test('EDGE-CLUSTER: under a mesh event a held cluster whose members recover is judged and dropped; one still arming is dropped and none starts until the event ends (v0.82.0 review)', () => {
+  const state: SymptomState = new Map();
+  for (let m = 0; m <= 6; m++) detectSymptoms(supInput(T + m * MIN, [2, 3, 4]), state);
+  for (let m = 7; m <= 12; m++) detectSymptoms(supInput(T + m * MIN, [2, 3, 4, 5, 6]), state);
+  assert.equal(state.get('10:edge-cluster')?.held, true, 'fixture guard: held under the event');
+  // Its members recover while the event goes on elsewhere: a real end.
+  const out = detectSymptoms(supInput(T + 13 * MIN, [5, 6, 7]), state);
+  assert.deepEqual(kindsOf(out), ['mesh-interference'], 'fixture guard: the event goes on');
+  assert.equal(state.has('10:edge-cluster'), false, 'below quorum: dropped');
+  // Arming when the event matures: dropped, and no cluster starts under it.
+  const s2: SymptomState = new Map();
+  for (let m = 0; m <= 9; m++) {
+    const o = detectSymptoms(supInput(T + m * MIN, [2, 3, 4, 5, 6]), s2);
+    if (m >= 5) {
+      assert.deepEqual(kindsOf(o), ['mesh-interference'], `T+${m}: fixture guard, the event`);
+      assert.equal(s2.has('10:edge-cluster'), false, `T+${m}: no cluster dwell under the event`);
+    }
+  }
+  // The event ends with 2 and 3 breaching: the cluster arms now, and waits its dwell.
+  for (let m = 10; m <= 14; m++) assert.deepEqual(kindsOf(detectSymptoms(supInput(T + m * MIN, [2, 3]), s2)), [], `T+${m}: arming`);
+  assert.deepEqual(kindsOf(detectSymptoms(supInput(T + 15 * MIN, [2, 3]), s2)), ['edge-cluster'], 'shown after its own dwell');
+});
+
+test('MESH: a shown mesh-interference is HELD under controller-degraded while its breach goes on, shown again at once from its first since when the controller event ends, and dropped if its breadth falls under the release line meanwhile (v0.82.0 review)', () => {
+  // Reset, it was logged "mesh-interference cleared" at the controller
+  // event's onset while the same five nodes ran at 40 %.
+  const bad = [2, 3, 4, 5, 6];
+  const state: SymptomState = new Map();
+  let out: Symptom[] = [];
+  for (let m = 0; m <= 5; m++) out = detectSymptoms(supInput(T + m * MIN, bad), state);
+  assert.deepEqual(kindsOf(out), ['mesh-interference'], 'fixture guard: shown');
+  for (let m = 6; m <= 11; m++) out = detectSymptoms(supInput(T + m * MIN, bad, 2), state);
+  assert.deepEqual(kindsOf(out), ['controller-degraded'], 'one mesh-scoped event shown at a time');
+  assert.deepEqual({ ...state.get('mesh:mesh-interference'), lastSeen: 0, hits: 0 }, { since: T, lastSeen: 0, hits: 0, held: true }, 'held, from its first since');
+  assert.ok(heldSymptoms(state).some((h) => h.key === 'mesh:mesh-interference' && h.nodeId === null), 'live for the Log and the episode');
+  out = detectSymptoms(supInput(T + 12 * MIN, bad), state);
+  assert.deepEqual(kindsOf(out), ['mesh-interference'], 'shown on the tick the controller event ends');
+  assert.equal(out.find((s) => s.kind === 'mesh-interference')?.sinceMs, T, 'from its first since');
+  assert.equal(state.get('mesh:mesh-interference')?.held, undefined);
+  // Held again, then its breadth falls to 2 of 13 under the controller event: ended.
+  for (let m = 13; m <= 18; m++) detectSymptoms(supInput(T + m * MIN, bad, 2), state);
+  assert.equal(state.get('mesh:mesh-interference')?.held, true, 'fixture guard: held again');
+  detectSymptoms(supInput(T + 19 * MIN, [2, 3], 2), state);
+  assert.equal(state.has('mesh:mesh-interference'), false, 'its breach ended while held: dropped');
+});
+
+test('MESH: a mesh-interference still ARMING when controller-degraded matures is reset, and none starts under it (v0.82.0 review)', () => {
+  const bad = [2, 3, 4, 5, 6];
+  const state: SymptomState = new Map();
+  for (let m = 0; m <= 5; m++) {
+    const out = detectSymptoms(supInput(T + m * MIN, bad, 2), state);
+    if (m === 5) assert.deepEqual(kindsOf(out), ['controller-degraded'], 'fixture guard: the controller event matured first');
+  }
+  assert.equal(state.has('mesh:mesh-interference'), false, 'the arming dwell is reset');
+  for (let m = 6; m <= 9; m++) detectSymptoms(supInput(T + m * MIN, bad, 2), state);
+  assert.equal(state.has('mesh:mesh-interference'), false, 'and none starts under the controller event');
+  for (let m = 10; m <= 14; m++) assert.deepEqual(kindsOf(detectSymptoms(supInput(T + m * MIN, bad), state)), [], `T+${m}: arming after it`);
+  assert.deepEqual(kindsOf(detectSymptoms(supInput(T + 15 * MIN, bad), state)), ['mesh-interference'], 'shown after its own dwell');
+});
+
+test('quiet-node: one SHOWN is held, still shown and saying the node reads Dead, while node-down arms on its node, then handed to node-down on the tick that is raised — never both shown (v0.82.0 review)', () => {
+  // Dropped at the first Dead reading, it was logged "quiet-node cleared" and
+  // the symptom count read 0 for node-down's five-minute dwell.
+  const seen = T - 7 * 3_600_000;
+  const at = (now: number, status: NodeStatus, handed: [string, string][]) => input({
+    nodes: [node(1), node(7, { status, stats: { lastSeen: seen } as never })], recent: new Map(), now, handed,
+  });
+  const state: SymptomState = new Map();
+  const handed: [string, string][] = [];
+  const of = (out: Symptom[]) => out.filter((s) => s.nodeId === 7).map((s) => s.kind);
+  let out: Symptom[] = [];
+  for (let m = 0; m <= 6; m++) out = detectSymptoms(at(T + m * MIN, NodeStatus.Alive, handed), state);
+  assert.deepEqual(of(out), ['quiet-node'], 'fixture guard: shown');
+  assert.deepEqual(out[0].evidence, [{ label: 'last heard', value: '7.1h ago' }], 'no driver status while the node is not Dead');
+  const since = out[0].sinceMs;
+  for (let m = 7; m <= 11; m++) {
+    out = detectSymptoms(at(T + m * MIN, NodeStatus.Dead, handed), state);
+    assert.deepEqual(of(out), ['quiet-node'], `T+${m}: still shown while node-down arms`);
+    assert.equal(out[0].sinceMs, since, `T+${m}: from its first since`);
+  }
+  const q = out[0];
+  assert.match(q.narrative, /^Node 7 is now marked Dead by the driver — a transmission to it failed\. It is a mains node that has not been heard from in 7\.2h\.$/);
+  assert.doesNotMatch(q.narrative, /has not marked it Dead/);
+  assert.deepEqual(q.evidence, [{ label: 'last heard', value: '7.2h ago' }, { label: 'driver status', value: 'Dead' }]);
+  assert.deepEqual(handed, [], 'nothing handed over while node-down arms');
+  out = detectSymptoms(at(T + 12 * MIN, NodeStatus.Dead, handed), state);
+  assert.deepEqual(of(out), ['node-down'], 'node-down raised: the quiet-node is not shown beside it');
+  const down = out.find((s) => s.kind === 'node-down')!;
+  assert.equal(down.sinceMs, T + 7 * MIN, 'node-down keeps its own dwell start');
+  assert.equal(down.problemSinceMs, since, 'and carries when the quiet-node began');
+  assert.equal(state.has('7:quiet-node'), false, 'dropped');
+  assert.deepEqual(handed, [['7:quiet-node', 'node-down']], 'and handed over, once');
+  for (let m = 13; m <= 14; m++) {
+    const o = detectSymptoms(at(T + m * MIN, NodeStatus.Dead, handed), state);
+    assert.deepEqual(of(o), ['node-down']);
+    assert.equal(o.find((s) => s.kind === 'node-down')?.problemSinceMs, since, `T+${m}: carried while it lasts`);
+  }
+  assert.equal(handed.length, 1, 'handed over once');
+});
+
+test('quiet-node: one still arming is dropped at a Dead reading, and a held one whose node is heard again before node-down is raised ends as cleared, not handed over (v0.82.0 review)', () => {
+  const state: SymptomState = new Map();
+  const handed: [string, string][] = [];
+  const at = (now: number, status: NodeStatus, seen: number) => input({
+    nodes: [node(1), node(7, { status, stats: { lastSeen: seen } as never })], recent: new Map(), now, handed,
+  });
+  const old = T - 7 * 3_600_000;
+  for (let m = 0; m <= 2; m++) detectSymptoms(at(T + m * MIN, NodeStatus.Alive, old), state);
+  assert.ok(state.has('7:quiet-node'), 'fixture guard: arming');
+  detectSymptoms(at(T + 3 * MIN, NodeStatus.Dead, old), state);
+  assert.equal(state.has('7:quiet-node'), false, 'never shown: dropped at the Dead reading, as before');
+  const s2: SymptomState = new Map();
+  for (let m = 0; m <= 6; m++) detectSymptoms(at(T + m * MIN, NodeStatus.Alive, old), s2);
+  for (let m = 7; m <= 8; m++) detectSymptoms(at(T + m * MIN, NodeStatus.Dead, old), s2);
+  assert.ok(s2.has('7:quiet-node'), 'fixture guard: held');
+  const back = detectSymptoms(at(T + 9 * MIN, NodeStatus.Alive, T + 9 * MIN - 1_000), s2);
+  assert.equal(back.filter((s) => s.nodeId === 7).length, 0, 'heard again: nothing shown');
+  assert.equal(s2.has('7:quiet-node'), false);
+  assert.deepEqual(handed, [], 'an end, not a hand-over');
+});
+
+test('one shown at exactly its dwell, on the tick before a larger event matures or its node reads Dead, is held all the same: an edge cluster, a mesh-interference, a quiet-node (v0.82.0 review)', () => {
+  // dwell() shows an entry at now − since >= DWELL_MS, so one shown at exactly
+  // the dwell was announced; its key must count as shown on the next tick.
+  const edge: SymptomState = new Map();
+  for (let m = 0; m <= 6; m++) {
+    const out = detectSymptoms(supInput(T + m * MIN, m === 0 ? [2, 3, 4] : [2, 3, 4, 5, 6]), edge);
+    if (m === 5) assert.deepEqual(kindsOf(out), ['edge-cluster'], 'fixture guard: shown at exactly the dwell');
+    if (m === 6) assert.deepEqual(kindsOf(out), ['mesh-interference'], 'fixture guard: the mesh event matures on the next tick');
+  }
+  assert.equal(edge.get('10:edge-cluster')?.held, true, 'the cluster is held');
+  const bad = [2, 3, 4, 5, 6];
+  const mesh: SymptomState = new Map();
+  for (let m = 0; m <= 6; m++) {
+    const out = detectSymptoms(supInput(T + m * MIN, bad, m === 0 ? 0 : 2), mesh);
+    if (m === 5) assert.deepEqual(kindsOf(out), ['mesh-interference'], 'fixture guard: shown at exactly the dwell');
+    if (m === 6) assert.deepEqual(kindsOf(out), ['controller-degraded'], 'fixture guard: the controller event matures on the next tick');
+  }
+  assert.equal(mesh.get('mesh:mesh-interference')?.held, true, 'the mesh event is held');
+  const quiet: SymptomState = new Map();
+  const at = (now: number, status: NodeStatus) => input({ nodes: [node(1), node(7, { status, stats: { lastSeen: T - 7 * 3_600_000 } as never })], recent: new Map(), now });
+  for (let m = 0; m <= 5; m++) detectSymptoms(at(T + m * MIN, NodeStatus.Alive), quiet);
+  const e = quiet.get('7:quiet-node')!;
+  assert.equal(e.lastSeen - e.since, DWELL_MS, 'fixture guard: shown at exactly the dwell');
+  assert.deepEqual(detectSymptoms(at(T + 6 * MIN, NodeStatus.Dead), quiet).filter((s) => s.nodeId === 7).map((s) => s.kind), ['quiet-node'], 'the quiet-node is still shown');
+});
+
+test('EDGE-CLUSTER: a held cluster whose head degrades too under the event stays held, judged on its members alone; on the tick the event ends it is shown from its first since if the head looks healthy, and ends if the head still degrades (v0.82.0 review)', () => {
+  // The head-healthy gate dropped the held candidate on the head's first
+  // degrading tick, and the stale sweep deleted the key: "edge-cluster
+  // cleared" while its three members still ran at 40 %. In a mesh-wide RF
+  // event the head degrading too is the likely case.
+  const state: SymptomState = new Map();
+  for (let m = 0; m <= 6; m++) detectSymptoms(supInput(T + m * MIN, [2, 3, 4]), state);
+  for (let m = 7; m <= 12; m++) detectSymptoms(supInput(T + m * MIN, [2, 3, 4, 5, 6]), state);
+  assert.equal(state.get('10:edge-cluster')?.held, true, 'fixture guard: held under the mesh event');
+  for (let m = 13; m <= 16; m++) {
+    const out = detectSymptoms(supInput(T + m * MIN, [2, 3, 4, 5, 6, 10]), state);
+    assert.deepEqual(kindsOf(out), ['mesh-interference'], `T+${m}: fixture guard, the event goes on`);
+    assert.ok(state.has('10:return-path-degraded'), `T+${m}: fixture guard, the head degrades`);
+    assert.deepEqual({ ...state.get('10:edge-cluster'), lastSeen: 0, hits: 0 }, { since: T, lastSeen: 0, hits: 0, held: true }, `T+${m}: still held, from its first since`);
+  }
+  // The event ends with the head healthy again: shown at once, from T.
+  const back = detectSymptoms(supInput(T + 17 * MIN, [2, 3]), state);
+  assert.deepEqual(kindsOf(back), ['edge-cluster']);
+  assert.equal(back.find((s) => s.kind === 'edge-cluster')?.sinceMs, T, 'from its first since');
+  // Under a controller event the same, and the event ends with the head still
+  // degrading: the gate applies again, and the cluster ends as it would with
+  // no event.
+  const s2: SymptomState = new Map();
+  for (let m = 0; m <= 6; m++) detectSymptoms(supInput(T + m * MIN, [2, 3, 4]), s2);
+  for (let m = 7; m <= 12; m++) detectSymptoms(supInput(T + m * MIN, [2, 3, 4], 2), s2);
+  assert.equal(s2.get('10:edge-cluster')?.held, true, 'fixture guard: held under the controller event');
+  for (let m = 13; m <= 14; m++) detectSymptoms(supInput(T + m * MIN, [2, 3, 4, 10], 2), s2);
+  assert.equal(s2.get('10:edge-cluster')?.held, true, 'held while its head degrades under the controller event');
+  const end = detectSymptoms(supInput(T + 15 * MIN, [2, 3, 4, 10]), s2);
+  assert.deepEqual(kindsOf(end), [], 'the controller event is over, and the head is not healthy: no cluster');
+  assert.equal(s2.has('10:edge-cluster'), false, 'ended');
+});
+
+test('EDGE-CLUSTER: an arming cluster whose head is off the roster is dropped when a mesh event matures, so none matures across the event at the head\'s return; a shown one is kept (v0.82.0 review)', () => {
+  // The off-roster exemption kept any key under the event, so an arming one
+  // matured on the head's return tick, dated from before the event.
+  const head = supNodes().find((n) => n.nodeId === 10)!;
+  const away = (now: number, bad: number[]) => ({ ...supInput(now, bad), nodes: supNodes().filter((n) => n.nodeId !== 10) });
+  const state: SymptomState = new Map();
+  for (let m = 0; m <= 2; m++) detectSymptoms(supInput(T + m * MIN, [2, 3, 4]), state);
+  assert.equal(state.get('10:edge-cluster')?.since, T, 'fixture guard: arming');
+  for (let m = 3; m <= 7; m++) {
+    const out = detectSymptoms(away(T + m * MIN, [2, 3, 4, 5, 6]), state);
+    assert.deepEqual(kindsOf(out), [], `T+${m}: fixture guard, the mesh event arming`);
+    assert.equal(state.get('10:edge-cluster')?.since, T, `T+${m}: kept while the head is away, as before`);
+  }
+  const ev8 = detectSymptoms(away(T + 8 * MIN, [2, 3, 4, 5, 6]), state);
+  assert.deepEqual(kindsOf(ev8), ['mesh-interference'], 'fixture guard: the event matures');
+  assert.equal(state.has('10:edge-cluster'), false, 'an arming key is dropped under the event, the head away or not');
+  for (let m = 9; m <= 10; m++) detectSymptoms(away(T + m * MIN, [2, 3]), state);
+  const ret = detectSymptoms({ ...supInput(T + 11 * MIN, [2, 3]), nodes: [...supNodes().filter((n) => n.nodeId !== 10), head] }, state);
+  assert.deepEqual(kindsOf(ret), [], 'the head is back after the event: not shown at once');
+  assert.equal(state.get('10:edge-cluster')?.since, T + 11 * MIN, 'armed afresh');
+  // Shown before the head left: kept under the event, as the ledger and the Log need.
+  const s2: SymptomState = new Map();
+  for (let m = 0; m <= 6; m++) detectSymptoms(supInput(T + m * MIN, [2, 3, 4]), s2);
+  for (let m = 7; m <= 13; m++) detectSymptoms(away(T + m * MIN, [2, 3, 4, 5, 6]), s2);
+  assert.ok(s2.has('mesh:mesh-interference'), 'fixture guard: the event');
+  assert.equal(s2.get('10:edge-cluster')?.since, T, 'a shown cluster whose head is away is kept under the event');
+});
+
+test('MESH: on the tick controller-degraded ends a held mesh-interference is judged afresh at the raise line — shown from its first since at it, withdrawn unjudged between the lines, ended under the release line (v0.82.0 review)', () => {
+  // Judged at the release line, it was shown again from its first since at a
+  // breadth that would not raise one: what it held through was outranked by
+  // the serial evidence, so the hold proves nothing about it.
+  const held = (): SymptomState => {
+    const state: SymptomState = new Map();
+    for (let m = 0; m <= 5; m++) detectSymptoms(supInput(T + m * MIN, [5, 6, 7, 8, 9]), state);
+    for (let m = 6; m <= 11; m++) detectSymptoms(supInput(T + m * MIN, [5, 6, 7, 8, 9], 2), state);
+    assert.equal(state.get('mesh:mesh-interference')?.held, true, 'fixture guard: held');
+    return state;
+  };
+  const at = (state: SymptomState, bad: number[], told: string[]) =>
+    detectSymptoms({ ...supInput(T + 12 * MIN, bad), heldExpired: (k) => { told.push(k); } }, state);
+  // 3 of 13 (23 %): over the release line, under the raise line.
+  {
+    const state = held();
+    const told: string[] = [];
+    const out = at(state, [5, 6, 7], told);
+    assert.deepEqual(kindsOf(out), [], 'not shown');
+    assert.equal(state.has('mesh:mesh-interference'), false, 'dropped');
+    assert.deepEqual(told, ['mesh:mesh-interference'], 'reported withdrawn, not ended');
+    for (let m = 13; m <= 19; m++) assert.deepEqual(kindsOf(detectSymptoms(supInput(T + m * MIN, [5, 6, 7]), state)), [], `T+${m}: nothing arms under the raise line`);
+    assert.equal(state.has('mesh:mesh-interference'), false);
+  }
+  // 5 of 13 (38 %): at the raise line, shown at once from T.
+  {
+    const state = held();
+    const told: string[] = [];
+    const out = at(state, [5, 6, 7, 8, 9], told);
+    assert.equal(out.find((s) => s.kind === 'mesh-interference')?.sinceMs, T);
+    assert.deepEqual(told, []);
+  }
+  // 1 of 13: under the release line, an end, not a withdrawal.
+  {
+    const state = held();
+    const told: string[] = [];
+    assert.deepEqual(kindsOf(at(state, [5], told)), []);
+    assert.equal(state.has('mesh:mesh-interference'), false);
+    assert.deepEqual(told, [], 'an end is not withdrawn');
+  }
+});
+
+test('quiet-node: after the hand-over, node-down raised through an Unknown reading keeps quiet-node off the node, and a later Dead reading hands nothing over again (v0.82.0 review)', () => {
+  // Unknown is no reading, so node-down stays raised through it; quiet-node's
+  // `status !== Dead` admitted Unknown, re-raised it beside node-down after
+  // its dwell (two cards for one fault), and the next Dead reading logged a
+  // second hand-over on a tick node-down did not newly raise.
+  const seen = T - 7 * 3_600_000;
+  const handed: [string, string][] = [];
+  const at = (now: number, status: NodeStatus, lastSeen = seen) => input({
+    nodes: [node(1), node(7, { status, stats: { lastSeen } as never })], recent: new Map(), now, handed,
+  });
+  const of = (out: Symptom[]) => out.filter((s) => s.nodeId === 7).map((s) => s.kind);
+  const state: SymptomState = new Map();
+  for (let m = 0; m <= 6; m++) detectSymptoms(at(T + m * MIN, NodeStatus.Alive), state);
+  for (let m = 7; m <= 12; m++) detectSymptoms(at(T + m * MIN, NodeStatus.Dead), state);
+  assert.deepEqual(handed, [['7:quiet-node', 'node-down']], 'fixture guard: handed over at the raise');
+  for (let m = 13; m <= 20; m++) {
+    assert.deepEqual(of(detectSymptoms(at(T + m * MIN, NodeStatus.Unknown), state)), ['node-down'], `T+${m}: node-down only`);
+    assert.equal(state.has('7:quiet-node'), false, `T+${m}: no quiet-node arming beside it`);
+  }
+  for (let m = 21; m <= 22; m++) assert.deepEqual(of(detectSymptoms(at(T + m * MIN, NodeStatus.Dead), state)), ['node-down'], `T+${m}`);
+  assert.equal(handed.length, 1, 'handed over once');
+  // The node reads Alive, still silent: node-down ends, and quiet-node arms
+  // its own dwell, as before.
+  assert.deepEqual(of(detectSymptoms(at(T + 23 * MIN, NodeStatus.Alive), state)), []);
+  for (let m = 24; m <= 28; m++) assert.deepEqual(of(detectSymptoms(at(T + m * MIN, NodeStatus.Alive), state)), [], `T+${m}: arming`);
+  assert.deepEqual(of(detectSymptoms(at(T + 29 * MIN, NodeStatus.Alive), state)), ['quiet-node'], 'shown after its own dwell');
+});
+
+test('quiet-node: one whose node first reads Dead on the tick it would have matured was never shown — dropped, and nothing handed over (v0.82.0 review)', () => {
+  // "Shown" is the state before this tick: an entry at lastSeen − since <
+  // DWELL_MS had not been announced, whatever `now` reads.
+  const handed: [string, string][] = [];
+  const at = (now: number, status: NodeStatus) => input({
+    nodes: [node(1), node(7, { status, stats: { lastSeen: T - 7 * 3_600_000 } as never })], recent: new Map(), now, handed,
+  });
+  const state: SymptomState = new Map();
+  for (let m = 0; m <= 4; m++) detectSymptoms(at(T + m * MIN, NodeStatus.Alive), state);
+  assert.equal(state.get('7:quiet-node')?.since, T, 'fixture guard: arming, one tick from its dwell');
+  const out = detectSymptoms(at(T + 5 * MIN, NodeStatus.Dead), state);
+  assert.equal(out.filter((s) => s.nodeId === 7).length, 0, 'not raised on a node already Dead');
+  assert.equal(state.has('7:quiet-node'), false);
+  for (let m = 6; m <= 10; m++) detectSymptoms(at(T + m * MIN, NodeStatus.Dead), state);
+  const own = detectSymptoms(at(T + 11 * MIN, NodeStatus.Dead), state).filter((s) => s.nodeId === 7);
+  assert.deepEqual(own.map((s) => s.kind), ['node-down'], 'fixture guard: node-down');
+  assert.equal(own[0].problemSinceMs, undefined, 'raised on its own: no earlier problem to date it from');
+  assert.deepEqual(handed, [], 'nothing to hand over');
+});
+
+test('at the production cadence (10-s ticks) a key arming for minutes is not shown: a quiet-node at a Dead reading, an edge cluster at a mesh event and a mesh-interference at a controller event are each dropped, not held (v0.82.0 review)', () => {
+  // "Shown" is time since the dwell began, never a count of ticks: routePollMs
+  // defaults to 10 s, so an arming key reaches six hits inside a minute.
+  const S = 10_000;
+  // quiet-node: arming 70 s, then Dead.
+  {
+    const state: SymptomState = new Map();
+    const at = (now: number, status: NodeStatus) => input({ nodes: [node(1), node(7, { status, stats: { lastSeen: T - 7 * 3_600_000 } as never })], recent: new Map(), now });
+    for (let t = 0; t <= 70 * 1000; t += S) detectSymptoms(at(T + t, NodeStatus.Alive), state);
+    assert.ok((state.get('7:quiet-node')?.hits ?? 0) > 6, 'fixture guard: arming, many ticks');
+    for (let t = 80 * 1000; t <= 400 * 1000; t += S) {
+      const out = detectSymptoms(at(T + t, NodeStatus.Dead), state);
+      assert.ok(!out.some((s) => s.kind === 'quiet-node'), `T+${t / 1000}s: no quiet-node on a Dead node`);
+    }
+  }
+  // edge-cluster: arming 180 s when the mesh event matures.
+  {
+    const state: SymptomState = new Map();
+    for (let t = 0; t < 120 * 1000; t += S) detectSymptoms(supInput(T + t, [5, 6, 7, 8, 9]), state);
+    let out: Symptom[] = [];
+    for (let t = 120 * 1000; t <= 300 * 1000; t += S) out = detectSymptoms(supInput(T + t, [2, 3, 4, 5, 6, 7, 8, 9]), state);
+    assert.deepEqual(kindsOf(out), ['mesh-interference'], 'fixture guard: the event matured');
+    assert.equal(state.has('10:edge-cluster'), false, 'the arming cluster is dropped, not held');
+    out = detectSymptoms(supInput(T + 310 * 1000, [2, 3]), state);
+    assert.deepEqual(kindsOf(out), [], 'the event over: the cluster arms afresh, not shown at once');
+  }
+  // mesh-interference: arming 180 s when controller-degraded matures.
+  {
+    const state: SymptomState = new Map();
+    for (let t = 0; t < 120 * 1000; t += S) detectSymptoms(supInput(T + t, [], 2), state);
+    let out: Symptom[] = [];
+    for (let t = 120 * 1000; t <= 300 * 1000; t += S) out = detectSymptoms(supInput(T + t, [2, 3, 4, 5, 6], 2), state);
+    assert.deepEqual(kindsOf(out), ['controller-degraded'], 'fixture guard: the controller event matured');
+    assert.equal(state.has('mesh:mesh-interference'), false, 'the arming mesh event is reset, not held');
+    out = detectSymptoms(supInput(T + 310 * 1000, [2, 3, 4, 5, 6]), state);
+    assert.deepEqual(kindsOf(out), [], 'the controller event over: it arms afresh, not shown at once');
+  }
+});
+
+test('diffSymptomLog: a key handed to another kind is logged handed over at info, not cleared, and only that key (v0.82.0 review)', () => {
+  const logged = new Map([
+    ['7:quiet-node', { severity: 'warn' as const, nodeId: 7, kind: 'quiet-node' as const }],
+    ['9:quiet-node', { severity: 'warn' as const, nodeId: 9, kind: 'quiet-node' as const }],
+  ]);
+  const down: Symptom = { kind: 'node-down', nodeId: 7, severity: 'crit', sinceMs: T, basis: 'measured', evidence: [], narrative: 'Node 7 is marked Dead by the driver. More.' };
+  const r = diffSymptomLog(logged, [down], new Set(), new Set(), new Map([['7:quiet-node', 'node-down' as const]]));
+  assert.deepEqual(r.events, [
+    { severity: 'error', nodeId: 7, text: 'node-down: Node 7 is marked Dead by the driver.' },
+    { severity: 'info', nodeId: 7, text: 'quiet-node handed to node-down — the problem did not end' },
+    { severity: 'info', nodeId: 9, text: 'quiet-node cleared' },
+  ]);
+  assert.deepEqual([...r.next.keys()], ['7:node-down']);
 });
 
 /* ── v0.26: s2-desync + the recency conjuncts (illusory-dwell fix) ───────── */
@@ -700,7 +1094,9 @@ test('heldSymptoms names what a dark lane holds; the episode lifecycle keeps it 
     ['18:s2-desync', { since: T, lastSeen: T, hits: 6 }],
     ['mesh:mesh-interference', { since: T, lastSeen: T, hits: 6, held: true }],
   ]);
-  assert.deepEqual(heldSymptoms(state), [{ key: '17:s2-desync', nodeId: 17, kind: 's2-desync' }], 'held node keys only');
+  // A held mesh-scoped key is named too, with no node (v0.82.0 review: a
+  // mesh-interference held under controller-degraded).
+  assert.deepEqual(heldSymptoms(state), [{ key: '17:s2-desync', nodeId: 17, kind: 's2-desync' }, { key: 'mesh:mesh-interference', nodeId: null, kind: 'mesh-interference' }], 'held keys only');
   const pending = new Map<string, number>();
   const open = [{ key: '17:s2-desync', nodeId: 17, kind: 's2-desync' as const }];
   for (let m = 0; m <= 30; m++) {

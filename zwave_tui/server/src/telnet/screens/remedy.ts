@@ -512,8 +512,10 @@ function symptomBlock(sym: Symptom, now: number, W: number, nameOf: (id: number)
       // Not on a kind the ledger never scores (v0.82.0 review): the probes are
       // owed to another episode on the node, and "the score is pending" would
       // sit right above "not measured by the ledger". Nor on a kind whose
-      // metric is 'none', as in the no-runner branch above: its episodes close
-      // unverifiable, so the score never comes (v0.82.0 review).
+      // metric is 'none', as in the no-runner branch above: no reading can
+      // score its episodes, so the score never comes (v0.82.0 review), and
+      // they book no burst (zwaveData.requestEpisodeBurst), so what the node
+      // owes is another episode's.
       const probes = `verification probe${owed === 1 ? '' : 's'}`;
       rows.push(tally([
         `○ ${owed} ${probes} still owed — the score is pending, not absent`,

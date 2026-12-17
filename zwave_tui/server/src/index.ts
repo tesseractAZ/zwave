@@ -159,7 +159,7 @@ async function main(): Promise<void> {
     onSettled: (kind, nodeId, origin, at, settledAt, effect) => zwaveData.noteActionSettled(kind, nodeId, origin, at, settledAt, effect),
     // v0.23: after a config write, drop the stale cache so DETAIL re-fetches.
     onConfigWritten: (nodeId) => zwaveData.invalidateConfigParams(nodeId),
-    onNodeRemoved: (nodeId) => zwaveData.forgetNodeBaselines(nodeId),
+    onNodeRemoved: (nodeId) => { zwaveData.forgetNodeBaselines(nodeId); zwaveData.noteNodeRemoved(nodeId); },
     enabled: config.writeActions,
   });
   log(
@@ -207,6 +207,10 @@ async function main(): Promise<void> {
       onMeasurementPlanned: (n, at) => zwaveData.noteMeasurementPlanned(n, at),
       onMeasurementWithdrawn: (n, at) => zwaveData.clearMeasurementProbe(n, at),
       deaths: () => zwaveData.drainDeadEvents(),
+      // v0.82.0: a node the data layer hands over as gone (an eviction, a
+      // device swap, a home-id change, the operator's own removal) drops what
+      // auto-ping holds for it at the next tick.
+      departed: () => zwaveData.drainDepartedNodes(),
       // v0.36: the outcome ledger's verification probes ride the same runner,
       // so they inherit every gate auto-ping already applies rather than
       // opening a second, less-guarded path to the mesh.

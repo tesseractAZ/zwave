@@ -72,8 +72,8 @@ import { refusalScope } from './planner';
 import { noteDrop, burstsOf, type Burst } from './repeatedFrames';
 import { sleeperWatch, latchWatch, type Declared, type SleeperWatch, type WatchLatch } from './missedReport';
 import { detectSymptoms, symptomaticNodes, armingNodes, heldOnlyNodes, heldSymptoms, nodeDownCarry, seedNodeDown, type DriverStart, windowTimeoutRate, rttFoldResidue, rttYardstick, type RttYardstick, WINDOW_MS as SYMPTOM_WINDOW_MS, DWELL_MS as SYMPTOM_DWELL_MS, WEAK_EVENT_LOOKBACK_MS, CHRONIC_DAYS_MS, type Symptom, type SymptomKind, type SymptomState, type Severity } from './symptoms';
-import { createOutcomeStore, windowMetrics, degradedSpan, confirmBurstDue, planEpisodeLifecycle, type OutcomeStore, type Efficacy, rttSeedBefore } from './outcomes';
-import { isPingCandidate, ANSWER_GRACE_MS, type AutoPingSnapshot } from './autoPing';
+import { createOutcomeStore, windowMetrics, degradedSpan, confirmBurstDue, planEpisodeLifecycle, metricOf, type OutcomeStore, type Efficacy, rttSeedBefore } from './outcomes';
+import { isPingCandidate, ANSWER_GRACE_MS, ROSTER_DEPART_MS, type AutoPingSnapshot } from './autoPing';
 import { createNodeDownHold } from './nodeDownHold';
 import type { ActionRefusal, ActionOrigin, ActionEffect } from './zwaveActions';
 import type { DriverWsState, LogGap, S2LaneFault } from './driverWsClient';
@@ -643,6 +643,14 @@ export interface ZwaveData {
   /** Drain the Alive→Dead transitions the feed has since seen clear, with the
    *  node's lastSeen at the death (v0.71.0). */
   drainDeadEvents(): { nodeId: number; at: number; seen: number | null; feedLive: boolean; clearedAt: number | null }[];
+  /** Drain the nodes handed over as gone since the last call (v0.82.0): an
+   *  eviction, a device swap, a home-id change (every node of the old
+   *  network) and the operator's own removal, once the roster no longer lists
+   *  the node. Auto-ping drops what it holds for each. */
+  drainDepartedNodes(): number[];
+  /** The operator's own removal succeeded (v0.82.0): the node is handed to
+   *  auto-ping at the first roster poll that no longer lists it. */
+  noteNodeRemoved(nodeId: number): void;
   rssiNormal(nodeId: number): { median: number; scale: number; ready: boolean; days: number } | null;
   /** The learned RTT yardstick for this node's CURRENT time-of-day band (v0.48.0). */
   rttNormal(nodeId: number): { median: number; scale: number; ready: boolean; days: number } | null;
@@ -967,6 +975,12 @@ class ZwaveDataImpl implements ZwaveData {
    *  stamp, so a later frame cannot move it); `cleared` is set when the same
    *  source sees the node leave Dead. See `drainDeadEvents`. */
   private deadEvents: { nodeId: number; at: number; seen: number | null; feedLive: boolean; cleared: boolean; clearedAt: number | null }[] = [];
+  /** Nodes handed over as gone, not yet drained by auto-ping (v0.82.0). See
+   *  `drainDepartedNodes`. */
+  private readonly departedNodes = new Set<number>();
+  /** Nodes the operator removed, still listed by the last roster poll
+   *  (v0.82.0). See `noteNodeRemoved`. */
+  private readonly removedNodes = new Set<number>();
   /** S2 SPAN-resync log events per node since the last evidence sample (v0.26).
    *  Fed by the driver-ws log listener; drains beside flapAccum. Nonce desync
    *  appears ONLY in driver logs — no statistics counter moves — so without
@@ -1154,8 +1168,10 @@ class ZwaveDataImpl implements ZwaveData {
   /** Nodes missed-replies judged on the tick that produced lastSymptoms (v0.82.0). */
   private missedReplyRatedIds: ReadonlySet<number> = new Set();
   /** The degraded alarm's node-down hold (v0.80.1), judged once per engine
-   *  tick, and what it held on the last one. */
-  private readonly nodeDownHold = createNodeDownHold();
+   *  tick, and what it held on the last one. It reads the engine's node-down
+   *  dwells (v0.82.0), so a counted node-down stays counted while its dwell
+   *  lasts, through ticks its node is off the roster and not judged. */
+  private readonly nodeDownHold = createNodeDownHold(() => new Map(nodeDownCarry(this.symptomState).map((d) => [d.nodeId, d.since])));
   private lastNodeDownHeld: number[] = [];
   /** Keys of symptoms already logged, so only NEW ones emit a log line. */
   /** What was last LOGGED about each live symptom (v0.45.0) — a Map, not a Set,
@@ -1356,7 +1372,7 @@ class ZwaveDataImpl implements ZwaveData {
   constructor(opts: ZwaveDataOptions) {
     this.client = opts.client;
     this.refreshMs = opts.refreshMs ?? Number(process.env.REFRESH_INTERVAL_MS ?? 2000);
-    this.evictAfterMs = opts.evictAfterMs ?? 5 * 60_000;
+    this.evictAfterMs = opts.evictAfterMs ?? ROSTER_DEPART_MS;
     this.routePollMs = opts.routePollMs ?? Number(process.env.ROUTE_POLL_INTERVAL_MS ?? 10_000);
     this.log = opts.log ?? (() => {});
     // Transitions go to BOTH sinks at WARN: the add-on log and the Log screen.
@@ -1835,6 +1851,8 @@ class ZwaveDataImpl implements ZwaveData {
     const rttOver = new Set<number>();
     // Matured held keys the detector dropped unjudged this tick (v0.82.0 review).
     const expired = new Set<string>();
+    // Shown keys another kind on the same node took over this tick (v0.82.0 review).
+    const handed = new Map<string, SymptomKind>();
     const mrRated = new Set<number>();
     // The tick that takes a restored carry (v0.79.5): its write-out does not start the prompt save's minute.
     let tookCarry = false;
@@ -1877,6 +1895,7 @@ class ZwaveDataImpl implements ZwaveData {
         rttOverLine: (id) => { rttOver.add(id); },
         missedReplyRated: (id) => { mrRated.add(id); },
         heldExpired: (k) => { expired.add(k); },
+        handedOver: (k, to) => { handed.set(k, to); },
         // The CONFIGURED sweep cadence (v0.63.0) — quiet-node's dwell derives
         // from it rather than from the default its constant was written
         // against. 0/absent when the sweep is off, which floors the dwell at
@@ -1919,7 +1938,8 @@ class ZwaveDataImpl implements ZwaveData {
       ev.save();
     }
     this.requestRttConfirms(suspects, now);
-    // Held through a dark lane (v0.76.0): live for the log and the episodes.
+    // Held through a dark lane (v0.76.0), or under a larger event (v0.82.0
+    // review): live for the log and the episodes.
     const held = heldSymptoms(this.symptomState);
     // Log NEW symptoms once (source 'net', kind 'symptom'); prune resolved keys.
     // A node off the roster is not judged at all, so its logged symptoms are
@@ -1936,7 +1956,7 @@ class ZwaveDataImpl implements ZwaveData {
       if (was.kind === 'edge-cluster' && !this.symptomState.has(k)) continue;
       unjudged.add(k);
     }
-    const { next, events } = diffSymptomLog(this.loggedSymptomKeys, symptoms, unjudged, expired);
+    const { next, events } = diffSymptomLog(this.loggedSymptomKeys, symptoms, unjudged, expired, handed);
     this.loggedSymptomKeys = next;
     for (const e of events) this.pushEvent('net', e.severity, 'symptom', e.nodeId, e.text);
     // M5: advance the outcome ledger's episode lifecycle off the same signal.
@@ -2007,7 +2027,7 @@ class ZwaveDataImpl implements ZwaveData {
    *  after the symptom has stayed gone for a CONFIRMATION window — a blink of
    *  improvement is not a recovery, and the extra dwell also lets the
    *  after-window settle past the transition. */
-  private updateEpisodes(symptoms: Symptom[], now: number, held: readonly { nodeId: number; kind: SymptomKind }[] = []): void {
+  private updateEpisodes(symptoms: Symptom[], now: number, held: readonly { nodeId: number | null; kind: SymptomKind }[] = []): void {
     const oc = this.outcomes;
     if (!oc) return;
     const CONFIRM_MS = 10 * 60_000;
@@ -2091,7 +2111,7 @@ class ZwaveDataImpl implements ZwaveData {
       }
       // Ask for verification probes while the symptom is LIVE, so the degraded
       // window can reach the verifier's evidence floor before it is scored.
-      this.requestVerification(s.nodeId);
+      this.requestEpisodeBurst(s.nodeId, s.kind);
     }
     // A node going Dead mid-episode confounds any later "no action" credit
     // (v0.40) — marked here, where node status is in front of us; resolve()
@@ -2204,6 +2224,7 @@ class ZwaveDataImpl implements ZwaveData {
     const WINDOW_MS = 5 * 60_000;
     for (const [key, since] of this.pendingResolve) {
       const id = Number(key.split(':')[0]);
+      const kind = key.slice(key.indexOf(':') + 1) as SymptomKind;
       // Timed from the hold's release (v0.72.0 review): a burst sent while an
       // action still ran would land outside the settled after-window, so it is
       // forgotten and sent again once the action settles.
@@ -2217,7 +2238,7 @@ class ZwaveDataImpl implements ZwaveData {
       if (!confirmBurstDue(held == null ? since : Math.max(since, held), now, CONFIRM_MS, WINDOW_MS)) continue;
       // Marked sent only when it was ACCEPTED (v0.72.0): a burst refused by
       // the pause is still owed if the window is open when it lifts.
-      if (Number.isFinite(id) && this.requestVerification(id)) this.confirmBurstSent.set(key, now);
+      if (Number.isFinite(id) && this.requestEpisodeBurst(id, kind)) this.confirmBurstSent.set(key, now);
     }
     // Forget keys that left the confirmation window, so a symptom that returns
     // and clears again gets a fresh burst rather than being remembered forever.
@@ -2651,6 +2672,28 @@ class ZwaveDataImpl implements ZwaveData {
       ...(probes < VERIFY_BURST ? { confirm: true as const } : {}),
     });
     return true;
+  }
+
+  /**
+   * The burst an EPISODE asks for, at its open and at its confirmation (v0.36),
+   * through requestVerification and all of its refusals.
+   *
+   * None for a kind whose recovery metric is 'none' (v0.82.0): ghost-suspect,
+   * chatty-device and edge-cluster (the mesh-scoped kinds have no node to
+   * probe anyway). No reading can score such an episode (sideFloorMet('none')
+   * is false; it closes unverifiable, or refused-misdiagnosis after a refused
+   * removal), so its probes were spent for nothing: on the head repeater an
+   * edge cluster's members degrade through, on a node already flooding the
+   * mesh, or, for a ghost-suspect's open, handed out for a Dead node and never
+   * sent. The episode itself still opens: a refused removal of a
+   * ghost-suspect is recorded against it, and its closure feeds REMEDY's
+   * unscored tally. Nor does it touch what the node already owes: a scored
+   * burst under way is neither topped back up to a fresh start nor withdrawn,
+   * and an owed rtt-degraded confirmation stays one probe.
+   */
+  private requestEpisodeBurst(nodeId: number | null, kind: SymptomKind): boolean {
+    if (metricOf(kind) === 'none') return false;
+    return this.requestVerification(nodeId);
   }
 
   /**
@@ -3446,6 +3489,9 @@ class ZwaveDataImpl implements ZwaveData {
           this.missingSince.delete(id);
           continue;
         }
+        // The operator's own removal (v0.82.0), at the first poll that no
+        // longer lists the node: auto-ping drops its summons and ladder now.
+        if (this.removedNodes.delete(id)) this.departedNodes.add(id);
         const since = this.missingSince.get(id);
         if (since == null) {
           this.missingSince.set(id, now);
@@ -3454,6 +3500,8 @@ class ZwaveDataImpl implements ZwaveData {
         } else if (now - since > this.evictAfterMs) {
           this.log(`node ${id} left the network — evicting its evidence + caches`);
           this.evictedSinceLoad.add(id);
+          // …and auto-ping's bookkeeping, at its next tick (v0.82.0).
+          this.departedNodes.add(id);
           this.evidenceStore?.evictNode(id);
           // Its dwells too (v0.79.3): a raised node-down is held through an
           // Unknown reading now, so a device that reuses the id would re-raise
@@ -3544,6 +3592,9 @@ class ZwaveDataImpl implements ZwaveData {
               if (ep.nodeId === id) { this.outcomes.abandon(ep.nodeId, ep.kind); this.pendingResolve.delete(ep.key); }
             }
           }
+          // Its owed probes too (v0.82.0 review): they served the abandoned
+          // episodes, and a device on the freed id would inherit the debt.
+          this.verifyOwed.delete(id);
           // ON THE RECORD, not only in stdout (v0.53.0). This throws away weeks
           // of learned baselines, the persisted evidence ring and any in-flight
           // ledger episode; the sibling home-id purge pushes a Log event and
@@ -3718,6 +3769,11 @@ class ZwaveDataImpl implements ZwaveData {
         this.driverHomeId = null;
         this.driverWs?.stop();
         this.driverWs?.start();
+        // Every node of the old network goes from auto-ping too (v0.82.0): an
+        // id absent from the new roster would keep its summons for the
+        // runner's roster dwell, and one on both names another device.
+        for (const id of this.prevStatus.keys()) this.departedNodes.add(id);
+        this.removedNodes.clear();
         this.prevStatus.clear(); // else the first poll logs spurious status transitions
         // The registry-derived maps (entityIndex/deviceByNodeId/…) are now stale:
         // the new network's entity_ids won't be in entityIndex, so the activity
@@ -4076,6 +4132,7 @@ class ZwaveDataImpl implements ZwaveData {
   private forgetSwappedDevice(nodeId: number, now: number): void {
     this.markFeedSuspect(nodeId);
     this.evidenceStore?.evictNode(nodeId);
+    this.departedNodes.add(nodeId);
     for (const k of [...this.symptomState.keys()]) if (k.startsWith(`${nodeId}:`)) this.symptomState.delete(k);
     for (const k of [...this.loggedSymptomKeys.keys()]) if (k.startsWith(`${nodeId}:`)) this.loggedSymptomKeys.delete(k);
     this.forgetNodeBaselines(nodeId);
@@ -4103,6 +4160,8 @@ class ZwaveDataImpl implements ZwaveData {
       this.pendingResolve.delete(ep.key);
       lostOpen += 1;
     }
+    // The old device's owed probes go with its episodes (v0.82.0 review).
+    this.verifyOwed.delete(nodeId);
     this.log(`node ${nodeId}'s device changed in Home Assistant (a replacement, or a misread hardware id) — dropping the old device's dwells, evidence + baselines`);
     this.pushEvent('engine', 'info', 'system', null,
       lostOpen > 0
@@ -4755,6 +4814,23 @@ class ZwaveDataImpl implements ZwaveData {
     const out = this.deadEvents.filter((e) => e.cleared);
     this.deadEvents = this.deadEvents.filter((e) => !e.cleared);
     return out.map(({ nodeId, at, seen, feedLive, clearedAt }) => ({ nodeId, at, seen, feedLive, clearedAt }));
+  }
+
+  /** The nodes handed over as gone since the last call (v0.82.0). Auto-ping
+   *  keeps a node off the roster for its own dwell (ROSTER_DEPART_MS), so a
+   *  roster blink costs it nothing; these tell it sooner, and on the roster
+   *  too: the eviction (a device included on the freed id within the runner's
+   *  dwell would inherit the old one's miss count), a swap (the replacement),
+   *  a home-id change (every node of the old network) and the operator's own
+   *  removal (its summons, read in Home Assistant, would last to the eviction). */
+  drainDepartedNodes(): number[] {
+    const out = [...this.departedNodes];
+    this.departedNodes.clear();
+    return out;
+  }
+
+  noteNodeRemoved(nodeId: number): void {
+    if (this.prevStatus.has(nodeId)) this.removedNodes.add(nodeId);
   }
 
   /** The runner is about to send a sweep or verification probe (v0.71.0). */
@@ -5729,6 +5805,10 @@ export function diffSymptomLog(
   /** Matured held keys dropped unjudged this tick (v0.82.0 review): withdrawn,
    *  not "cleared", since nothing saw them end. */
   withdrawn: ReadonlySet<string> = new Set(),
+  /** Shown keys another kind on the same node took over this tick, each with
+   *  that kind (v0.82.0 review: a quiet-node at node-down's raise): handed
+   *  over, not "cleared", since the problem went on under the other kind. */
+  handedOver: ReadonlyMap<string, SymptomKind> = new Map(),
 ): { next: Map<string, LoggedSymptom>; events: { severity: LogEvent['severity']; nodeId: number | null; text: string }[] } {
   const sevOf = (s: Severity): LogEvent['severity'] => (s === 'crit' ? 'error' : s === 'warn' ? 'warn' : 'info');
   const next = new Map<string, LoggedSymptom>();
@@ -5751,6 +5831,8 @@ export function diffSymptomLog(
     if (next.has(k)) continue;
     if (held.has(k)) { next.set(k, was); continue; }
     if (withdrawn.has(k)) { events.push({ severity: 'info', nodeId: was.nodeId, text: `${was.kind} withdrawn unjudged — its hold ran out with no verdict` }); continue; }
+    const to = handedOver.get(k);
+    if (to != null) { events.push({ severity: 'info', nodeId: was.nodeId, text: `${was.kind} handed to ${to} — the problem did not end` }); continue; }
     events.push({ severity: 'info', nodeId: was.nodeId, text: `${was.kind} cleared` });
   }
   return { next, events };

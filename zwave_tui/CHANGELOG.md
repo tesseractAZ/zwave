@@ -104,11 +104,67 @@ instead.
   than that it looks fine.
 - A head repeater off the roster (a roster blink, the gap of a
   `replace_failed_node`) keeps its cluster's dwell while at least two
-  degrading members still route through it, so on its return the cluster
-  goes on. Through 0.81.0 the Log read `edge-cluster cleared` and announced
-  the cluster again five minutes later. Members that recover while the head
-  is away end the cluster on that tick, and the Log says so then. A member
-  off the roster is still not counted toward the quorum.
+  degrading members still route through it, under a mesh event too if the
+  cluster was shown, so on its return the cluster goes on. Through 0.81.0 the
+  Log read `edge-cluster cleared` and announced the cluster again five minutes
+  later. Members that recover while the head is away end the cluster on that
+  tick, and the Log says so then. A member off the roster is still not counted
+  toward the quorum. A cluster still arming when a mesh event matures is
+  dropped, so none matures across the event at the head's return.
+- A cluster already shown when a mesh or controller event matures is held,
+  not ended. It stays live but is not shown, it is judged on its members (its
+  head degrading too does not end it), and its episode stays open. On the tick
+  the event ends it is shown again from its first `since` while its members
+  still make a quorum and its head is not marked degrading; otherwise it ends
+  then. Through 0.81.0 the Log read `edge-cluster cleared` when the event
+  matured and announced the cluster again five minutes after it ended.
+
+### Changed — mesh-interference
+
+- A `mesh-interference` already shown when `controller-degraded` matures is
+  held, not reset. It stays live but is not shown, it is judged on its
+  breadth, and its episode stays open. Breadth under the release line ends it.
+  On the tick the controller event ends it is judged at the raise line: at or
+  above it, it is shown again from its first `since`, one episode throughout;
+  between the lines it is logged `withdrawn unjudged — its hold ran out with
+  no verdict`; under the release line it has ended. Through 0.81.0 the Log
+  read `mesh-interference cleared` while the breadth went on, and a fresh
+  onset came five minutes after the controller event ended.
+
+### Changed — quiet-node
+
+- A shown `quiet-node` on a node the driver then marks Dead stays shown while
+  `node-down` arms, its narrative saying the node is now marked Dead. It is
+  handed to `node-down` on the tick that is raised. The Log reads `quiet-node
+  handed to node-down — the problem did not end`, not `quiet-node cleared`,
+  and `sensor.zwave_tui_symptoms` no longer drops by one for node-down's
+  dwell. While `node-down` is raised no quiet-node is judged on the node, so
+  an Unknown reading followed by Dead neither shows both nor hands over again.
+  A quiet-node still arming at the Dead reading is dropped, as before.
+
+### Changed — verification probes
+
+- An episode of a kind whose recovery metric is `none` (`ghost-suspect`,
+  `chatty-device`, `edge-cluster`) books no verification burst, at its open or
+  its confirmation: no reading can score it. For an edge cluster the probes
+  went to the head repeater its members degrade through, for a chatty device
+  to a node already flooding the mesh, and a ghost-suspect's open burst,
+  booked while its node was Dead, was handed out and never sent. Through
+  0.81.0, with auto-ping running, each such episode on a listening node booked
+  five probes at its open and five more once its symptom went absent, counted
+  in ENGINE's `verify-owed` and DETAIL's `N verification probes owed`, and
+  logged `auto-ping: node N verification probe (episode evidence, …)` when
+  sent.
+- Nor does its open change what the node already owes. Through 0.81.0 it
+  topped a scored burst under way back up to five, so that burst's next probe
+  was logged `burst start` again, and it turned an owed rtt-degraded
+  confirmation into a five-probe burst.
+- The episode still opens and closes, so a refused removal of a ghost-suspect
+  is still recorded against it, and its closure still counts in REMEDY's
+  unscored tally.
+- A node's owed probes go when it is evicted or its device changes, as its
+  open episodes already did. Through 0.81.0 they outlived the eviction, and
+  the device that next used the id was sent the old one's burst.
 
 ### Changed — REMEDY
 
@@ -125,8 +181,9 @@ instead.
   verification probes leave a score pending. Those probes belong to another
   episode on the same node. Nor does a card of a kind whose recovery metric is
   `none` (`ghost-suspect`, `chatty-device`, `edge-cluster`): its own episode
-  closes unverifiable, so the score never comes. The card without auto-ping
-  already left these kinds out.
+  books none (see verification probes, above) and no reading can score it, so
+  the score never comes. The card without auto-ping already left these kinds
+  out.
 - The same cards, and those of the mesh-scoped kinds, no longer file their
   past episodes under "could not be scored — too few readings": no number of
   readings scores a kind whose recovery metric is `none`, so the row reads
@@ -137,6 +194,12 @@ instead.
   engine was running and that the state was normal for the first seconds
   after a restart, though nothing has ticked before a roster and a failing
   roster poll holds the state for as long as it fails.
+
+- The `quiet-node` card on a node that now reads Dead is node-down's: `Node is
+  quiet and now marked Dead — the driver proved it, a ping often revives it`,
+  a `safe` `Ping the node`, and node-down's power-cycle step. These replace
+  the caution-priced reachability ping and the check that assumes silence is
+  often not a fault.
 
 ### Changed — CONTROLLER, ENGINE and INTERFERENCE
 
@@ -169,6 +232,22 @@ instead.
   logged `cleared`; its eviction drops them without a line, as a device swap
   does, beside `node N left the network`. Through 0.81.0 each was logged
   `<kind> cleared`.
+- A symptom handed to another kind is logged `<kind> handed to <to> — the
+  problem did not end` (a shown `quiet-node` handed to `node-down`), and a
+  `mesh-interference` held under `controller-degraded` and below the raise
+  line when that event ends is logged `withdrawn unjudged — its hold ran out
+  with no verdict`. Neither is logged `cleared`.
+
+### Changed — `sensor.zwave_tui_recommendation`
+
+- A `node-down` a shown `quiet-node` was handed to is dated from when the
+  quiet-node began, so the hand-over neither drops the recommendation to
+  `none` nor moves `since`. The date is held in memory only; after a restart
+  the carried `node-down` is dated from its own start. Through 0.81.0 the
+  quiet-node ended at the first Dead reading, and the recommendation read
+  `none` until `node-down` had lasted an hour.
+- A `quiet-node` on a node that now reads Dead names node-down's step:
+  `physical` while auto-ping's ladder works the node, the safe ping otherwise.
 
 ### Changed — `/api/health`
 
@@ -176,6 +255,37 @@ instead.
   awaited: `not judged yet — waiting for the engine's first tick` once the
   roster is in, where it read `waiting for the first roster and engine tick`
   until the first tick.
+
+### Fixed — a roster blink restarted auto-ping's ladder
+
+- A node missing from the roster for one auto-ping tick lost everything
+  auto-ping held for it, while the rest of the engine waits five minutes before
+  it calls a node gone. A Dead node auto-ping had given up on, back from such a
+  blink still Dead, was a new outage to auto-ping: the summons went, the ladder
+  pinged the node three more times, "giving up" was logged a second time for
+  the same outage, and the summons came back only when that second ladder
+  ended. Auto-ping now keeps a node off the roster for the same five minutes,
+  timed from the first tick it is missing, and forgets it at its first tick
+  after the data layer evicts it, or past the five minutes in any case.
+- The data layer hands auto-ping each node it knows has gone, and auto-ping
+  drops what it held for it (the episode, its attempts and give-up, the miss
+  streak, the kill and revival history) at its next tick: an eviction, a
+  device swap Home Assistant shows at a registry load, a home-id change (every
+  node of the old network) and a `removeFailed` from the TUI that succeeded,
+  once a roster poll no longer lists the node. Through 0.81.0 a swap reset
+  auto-ping only through the gap of the replacement, when the gap spanned an
+  auto-ping tick. A node excluded or removed outside the TUI keeps its summons
+  until the tick after its eviction, 5 to 6 minutes after it left the roster,
+  where 0.81.0 dropped it at the next tick.
+- The degraded alarm's node-down hold forgot a counted `node-down` on any
+  engine tick that did not list it, and the engine does not judge a node off
+  the roster. A blink during the first attempt after a pause on automatic
+  writes lifted had the `node-down` held again when the node came back:
+  `node_down_held` listed the node and the alarm read off until the hold's age
+  bound passed. A counted `node-down` now stays counted while the engine holds
+  its dwell. While its node is off the roster it is still not among the
+  symptoms, so the alarm reads off for those ticks unless something else
+  raises it, and on again at the first tick the node is back.
 
 ### Fixed — REMEDY overflow footer
 

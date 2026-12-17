@@ -22,17 +22,17 @@ import type { HaWsClient, HaEventHandler, HaSubscription } from '../src/ha/haWsC
 import { mockServer } from './_driverWsMock';
 import { createRefreshTrial, trialHandle } from '../src/zwave/refreshTrial';
 import type { WindowMetrics } from '../src/zwave/outcomes';
-import { createEvidenceStore, COARSE_BUCKET_MS, type CoarseBucket, type EvidenceSample } from '../src/zwave/evidenceStore';
+import { createEvidenceStore, COARSE_BUCKET_MS, type CoarseBucket, type ControllerSample, type EvidenceSample } from '../src/zwave/evidenceStore';
 import { renderRemedy } from '../src/telnet/screens/remedy';
 import { renderDetail } from '../src/telnet/screens/detail';
 import { renderEngine } from '../src/telnet/screens/engine';
 import { renderController } from '../src/telnet/screens/controller';
 import { renderInterference } from '../src/telnet/screens/interference';
 import { mockData, mkView, mkNode } from './_logHelpers';
-import type { DataProvider, Symptom } from '../src/types';
-import type { AutoPingSnapshot } from '../src/zwave/autoPing';
+import type { DataProvider, ScreenView, Symptom } from '../src/types';
+import { startAutoPing, type AutoPingSnapshot } from '../src/zwave/autoPing';
 import { buildZwaveDataSource, createTuiDataProvider } from '../src/telnet/dataProvider';
-import { buildStates, healthConclusions, ENTITY_DEGRADED } from '../src/haStates';
+import { buildStates, healthConclusions, ENTITY_DEGRADED, ENTITY_SUMMONS, ENTITY_SYMPTOMS, ENTITY_RECOMMENDATION } from '../src/haStates';
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 /** A running auto-ping's snapshot, every field set (v0.79.9): non-null is what
@@ -2776,7 +2776,129 @@ test('a network change forgets the missed-replies verdicts of the old mesh until
   }
 });
 
-test('an edge-cluster or chatty-device episode that owes a burst draws no owed line: its score never comes (v0.82.0 review)', async () => {
+test('an edge-cluster, chatty-device or ghost-suspect episode books no verification burst, at its open or its confirmation; a return-path-degraded episode on the same node books five at each (v0.82.0 review)', async () => {
+  // No reading can score an episode of a kind whose recovery metric is none,
+  // so its probes could never score it; for an edge cluster they went to the
+  // head repeater its members degrade through. The episode still opens and
+  // closes: the refused-misdiagnosis path and REMEDY's unscored tally hang on
+  // it.
+  const ha = fakeHa();
+  const dir = mkdtempSync(join(tmpdir(), 'zwtui-mnb-'));
+  const zd = await bootedZwaveData(ha, {
+    refreshMs: 600_000, routePollMs: 600_000, evidenceSampleMs: 600_000,
+    evidencePath: join(dir, 'evidence.json'), baselinesPath: join(dir, 'baselines.json'),
+    outcomesPath: join(dir, 'outcomes.json'), driverWsUrl: null,
+  });
+  const M = 60_000;
+  try {
+    await waitFor(() => zd.snapshot().some((n: NodeSnapshot) => n.nodeId === 7), 4000);
+    const listening = zd.snapshot().map((n) => (n.nodeId === 7 ? { ...n, isListening: true, status: NodeStatus.Alive } : n));
+    // A ghost-suspect's node is Dead when its episode opens, and back by its
+    // confirmation; still a ping candidate, so it opens.
+    const dead = listening.map((n) => (n.nodeId === 7 ? { ...n, status: NodeStatus.Dead } : n));
+    let roster = listening;
+    const shadow = zd as unknown as { snapshot: () => NodeSnapshot[]; updateEpisodes: (s: unknown[], now: number) => void };
+    shadow.snapshot = () => roster;
+    zd.setAutoPingSnapshot(runningAutoPing);
+    assert.equal(zd.probeable(7), true, 'fixture guard: a listening, probeable node');
+    const openOf = (kind: string) => (zd.openEpisodes() ?? []).filter((e) => e.nodeId === 7 && e.kind === kind).length;
+    // The runner's lane (index.ts: verifyRequests → drainVerifyRequests), run dry.
+    const drain = (from: number): number => {
+      let n = 0;
+      for (let k = 0; k < 8; k++) n += zd.drainVerifyRequests(from + k * 80_000).filter((e) => e.id === 7).length;
+      return n;
+    };
+    for (const [i, kind] of (['edge-cluster', 'chatty-device', 'ghost-suspect', 'return-path-degraded'] as const).entries()) {
+      const t0 = 1_800_000_000_000 + i * 3_600_000;
+      const want = kind === 'return-path-degraded' ? 5 : 0;
+      const symptom = { kind, nodeId: 7, ...(kind === 'edge-cluster' ? { members: [8, 9] } : {}), severity: 'warn', sinceMs: t0, basis: 'measured', evidence: [], narrative: '' };
+      roster = kind === 'ghost-suspect' ? dead : listening;
+      shadow.updateEpisodes([symptom], t0);
+      roster = listening;
+      assert.equal(openOf(kind), 1, `${kind}: fixture guard, the episode opened`);
+      assert.equal(zd.verifyOwedFor(7), want, `${kind}: probes owed at its open (DETAIL, REMEDY)`);
+      assert.equal(zd.verifyOwedCount(), want === 0 ? 0 : 1, `${kind}: the fleet count (ENGINE verify-owed, the probe line)`);
+      assert.equal(drain(t0), want, `${kind}: probes handed to the runner at its open`);
+      // Absent from t0+10m; its confirmation burst falls due five minutes on.
+      shadow.updateEpisodes([], t0 + 10 * M);
+      shadow.updateEpisodes([], t0 + 15 * M);
+      assert.equal(openOf(kind), 1, `${kind}: fixture guard, still confirming`);
+      assert.equal(zd.verifyOwedFor(7), want, `${kind}: probes owed at its confirmation`);
+      assert.equal(drain(t0 + 15 * M), want, `${kind}: probes handed to the runner at its confirmation`);
+      shadow.updateEpisodes([], t0 + 22 * M);
+      assert.equal(openOf(kind), 0, `${kind}: the episode still closes`);
+    }
+    assert.equal(zd.unverifiableCount('edge-cluster') + zd.unverifiableCount('chatty-device') + zd.unverifiableCount('ghost-suspect'), 3,
+      'each metric-none closure still reaches the unscored tally');
+  } finally {
+    zd.stop();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('a metric-none episode opening on a node already owed probes leaves them as they were: a scored burst mid-way, an rtt-degraded confirmation; a scored confirmation burst is booked once (v0.82.0 review)', async () => {
+  // Through 0.81.0 the metric-none open topped the scored burst back up to
+  // five and relabelled its next probe `burst start`; it must neither top it
+  // up nor withdraw it. And the helper's acceptance is what marks a
+  // confirmation burst sent: a burst booked but not marked is booked again on
+  // every tick of its window.
+  const ha = fakeHa();
+  const dir = mkdtempSync(join(tmpdir(), 'zwtui-mnm-'));
+  const zd = await bootedZwaveData(ha, {
+    refreshMs: 600_000, routePollMs: 600_000, evidenceSampleMs: 600_000,
+    evidencePath: join(dir, 'evidence.json'), baselinesPath: join(dir, 'baselines.json'),
+    outcomesPath: join(dir, 'outcomes.json'), driverWsUrl: null,
+  });
+  const M = 60_000;
+  try {
+    await waitFor(() => zd.snapshot().some((n: NodeSnapshot) => n.nodeId === 7), 4000);
+    const listening = zd.snapshot().map((n) => (n.nodeId === 7 ? { ...n, isListening: true, status: NodeStatus.Alive } : n));
+    const shadow = zd as unknown as { snapshot: () => NodeSnapshot[]; updateEpisodes: (s: unknown[], now: number) => void };
+    const priv = zd as unknown as { requestRttConfirms: (s: Map<number, { t: number; raw: number }>, now: number) => void };
+    shadow.snapshot = () => listening;
+    zd.setAutoPingSnapshot(runningAutoPing);
+    const sym = (kind: string, sinceMs: number) => ({ kind, nodeId: 7, ...(kind === 'edge-cluster' ? { members: [8, 9] } : {}), severity: 'warn', sinceMs, basis: 'measured', evidence: [], narrative: '' });
+    for (const [i, kind] of (['edge-cluster', 'chatty-device', 'ghost-suspect'] as const).entries()) {
+      const t0 = 1_800_000_000_000 + i * 3_600_000;
+      const scored = sym('return-path-degraded', t0);
+      shadow.updateEpisodes([scored], t0);
+      assert.deepEqual(zd.drainVerifyRequests(t0).filter((e) => e.id === 7), [{ id: 7, first: true }], `${kind}: fixture guard, the scored burst starts`);
+      zd.drainVerifyRequests(t0 + 80_000);
+      assert.equal(zd.verifyOwedFor(7), 3, `${kind}: fixture guard, two of five sent`);
+      shadow.updateEpisodes([scored, sym(kind, t0 + 170_000)], t0 + 170_000);
+      assert.equal(zd.verifyOwedFor(7), 3, `${kind}: the scored burst is neither topped up nor withdrawn`);
+      assert.deepEqual(zd.drainVerifyRequests(t0 + 200_000).filter((e) => e.id === 7), [{ id: 7, first: false }], `${kind}: its next probe is not a burst start`);
+      for (let k = 1; k < 8; k++) zd.drainVerifyRequests(t0 + 200_000 + k * 80_000);
+      // Both absent from +10 min; the scored confirmation burst falls due at +15.
+      shadow.updateEpisodes([], t0 + 10 * M);
+      shadow.updateEpisodes([], t0 + 15 * M);
+      assert.equal(zd.verifyOwedFor(7), 5, `${kind}: fixture guard, the scored confirmation burst is booked`);
+      zd.drainVerifyRequests(t0 + 15 * M);
+      shadow.updateEpisodes([], t0 + 16 * M);
+      assert.equal(zd.verifyOwedFor(7), 4, `${kind}: booked once, not again on the next tick`);
+      for (let k = 0; k < 8; k++) zd.drainVerifyRequests(t0 + 16 * M + k * 80_000);
+      shadow.updateEpisodes([], t0 + 30 * M);
+      assert.equal((zd.openEpisodes() ?? []).filter((e) => e.nodeId === 7).length, 0, `${kind}: fixture guard, both closed`);
+      // An owed rtt-degraded confirmation stays one probe: through 0.81.0 the
+      // metric-none open rewrote it into a five-probe episode burst, logged
+      // `burst start` and shown on DETAIL as episode evidence owed.
+      priv.requestRttConfirms(new Map([[7, { t: t0 + 31 * M, raw: 300 }]]), t0 + 31 * M);
+      assert.equal(zd.verifyOwedCount(), 1, `${kind}: fixture guard, one confirmation owed`);
+      shadow.updateEpisodes([sym(kind, t0 + 31 * M)], t0 + 31 * M);
+      assert.equal(zd.verifyOwedFor(7), 0, `${kind}: still no episode evidence owed (DETAIL, REMEDY)`);
+      assert.deepEqual(zd.drainVerifyRequests(t0 + 31 * M).filter((e) => e.id === 7), [{ id: 7, first: false, confirm: true }], `${kind}: the confirmation goes out as one`);
+      assert.equal(zd.verifyOwedCount(), 0, `${kind}: and nothing more is owed`);
+      shadow.updateEpisodes([], t0 + 32 * M);
+      shadow.updateEpisodes([], t0 + 50 * M);
+      assert.equal((zd.openEpisodes() ?? []).filter((e) => e.nodeId === 7).length, 0, `${kind}: fixture guard, closed`);
+    }
+  } finally {
+    zd.stop();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('an edge-cluster or chatty-device card on a node that owes another episode\'s burst draws no owed line: its score never comes (v0.82.0 review)', async () => {
   const ha = fakeHa();
   const dir = mkdtempSync(join(tmpdir(), 'zwtui-mrm-'));
   const zd = await bootedZwaveData(ha, {
@@ -2790,18 +2912,24 @@ test('an edge-cluster or chatty-device episode that owes a burst draws no owed l
     const shadow = zd as unknown as { snapshot: () => NodeSnapshot[]; updateEpisodes: (s: unknown[], now: number) => void };
     shadow.snapshot = () => listening;
     zd.setAutoPingSnapshot(runningAutoPing);
-    for (const kind of ['edge-cluster', 'chatty-device'] as const) {
+    // Each beside a scored kind on the same node, which books the burst: a
+    // metric-none episode books none of its own.
+    for (const [kind, scored] of [['edge-cluster', 'return-path-degraded'], ['chatty-device', 'rtt-degraded']] as const) {
       const t0 = 1_800_000_000_000 + (kind === 'edge-cluster' ? 0 : 3_600_000);
       const symptom = { kind, nodeId: 7, ...(kind === 'edge-cluster' ? { members: [8, 9] } : {}), severity: 'warn', sinceMs: t0, basis: 'measured', evidence: [], narrative: '' };
-      shadow.updateEpisodes([symptom], t0);
+      const other = { kind: scored, nodeId: 7, severity: 'warn', sinceMs: t0, basis: 'measured', evidence: [], narrative: '' };
+      shadow.updateEpisodes([symptom, other], t0);
       assert.equal((zd.openEpisodes() ?? []).filter((e) => e.nodeId === 7 && e.kind === kind).length, 1, `${kind}: fixture guard, the episode opened`);
-      assert.ok(zd.verifyOwedFor(7) > 0, `${kind}: fixture guard, the node owes probes`);
-      const live = { ...symptom, sinceMs: Date.now() - 20 * 60_000, narrative: 'x' } as Symptom;
-      const data = (): DataProvider => ({ ...mockData({ nodes: listening }), symptoms: () => [live],
+      assert.equal(zd.verifyOwedFor(7), 5, `${kind}: fixture guard, the node owes the ${scored} episode's burst`);
+      const data = (s: Symptom): DataProvider => ({ ...mockData({ nodes: listening }), symptoms: () => [s],
         probeable: (id: number) => zd.probeable(id), verifyOwedFor: (id: number) => zd.verifyOwedFor(id), autoPingState: () => zd.autoPingState() } as DataProvider);
-      const out = renderRemedy({ view: mkView({ screen: 'remedy', cols: 160, rows: 40 }), data: data(), visibleNodes: listening, filtering: false, actionsEnabled: true })
+      const card = (s: Symptom): string => renderRemedy({ view: mkView({ screen: 'remedy', cols: 160, rows: 40 }), data: data(s), visibleNodes: listening, filtering: false, actionsEnabled: true })
         .map((l) => l.replace(/\x1b\[[0-9;]*m/g, '')).join('\n');
-      assert.doesNotMatch(out, /still owed|score pending|owed — pending/, `${kind}: no owed line`);
+      const live = (s: typeof symptom | typeof other): Symptom => ({ ...s, sinceMs: Date.now() - 20 * 60_000, narrative: 'x' }) as Symptom;
+      assert.match(card(live(other)), /○ 5 verification probes still owed — the score is pending, not absent/, `${kind}: fixture guard, the ${scored} card on the same node draws it`);
+      assert.doesNotMatch(card(live(symptom)), /still owed|score pending|owed — pending/, `${kind}: no owed line`);
+      for (let k = 0; k < 8; k++) zd.drainVerifyRequests(t0 + k * 80_000);
+      assert.equal(zd.verifyOwedFor(7), 0, `${kind}: fixture guard, run dry before the next kind`);
     }
   } finally {
     zd.stop();
@@ -3832,6 +3960,13 @@ test('an after-window burst sent while an action ran is sent again once it settl
     assert.equal(E.R.zd.verifyOwedCount(), 0, 'not yet: the settled after-window starts 5 min after the settle');
     E.R.priv.updateEpisodes([], E.t0 + 17 * 60_000 + 1_000);
     assert.equal(E.R.zd.verifyOwedCount(), 1, 'sent again, inside the settled after-window');
+    // …once (v0.82.0 review): marked when it was booked, after the settle. A
+    // mark at the first absence, before the settle, would read stale on every
+    // tick and top the burst back up to five.
+    E.R.zd.drainVerifyRequests(Date.now() + 20 * 86_400_000);
+    assert.equal(E.R.zd.verifyOwedFor(7), 4, 'fixture guard: one of the five sent');
+    E.R.priv.updateEpisodes([], E.t0 + 18 * 60_000);
+    assert.equal(E.R.zd.verifyOwedFor(7), 4, 'not booked again on the next tick');
   } finally { E.R.stop(); }
 });
 
@@ -5606,6 +5741,287 @@ test('an eviction drops only the evicted node\'s logged keys, every kind of them
   } finally { r.done(); }
 });
 
+test('an eviction or a device swap drops the node\'s owed verification probes, and only its own: a device on the freed id owes the old one nothing (v0.82.0 review)', async () => {
+  // The eviction abandoned the node's episodes but kept the burst they had
+  // booked: after "node 7 left the network" verifyOwedFor(7) still read 5,
+  // and the probes went to whatever device next used the id.
+  const r = await offRosterRig();
+  try {
+    const inner = r.priv as unknown as { verifyOwed: Map<number, { left: number; nextAt: number }>; forgetSwappedDevice: (id: number, now: number) => void };
+    const owe = (id: number, left: number) => inner.verifyOwed.set(id, { left, nextAt: 0 });
+    owe(7, 5); owe(70, 4);
+    assert.equal(r.zd.verifyOwedFor(7), 5, 'fixture guard: 7 owes a burst');
+    rosterNodes = [r.NODE70];
+    await r.poll();
+    r.priv.runEngine(r.T0 + 7 * 60_000);
+    await sleep(80);
+    await r.poll();
+    assert.ok(r.zd.events().some((e) => /node 7 left the network/.test(e.text)), 'fixture guard: evicted');
+    assert.equal(r.zd.verifyOwedFor(7), 0, 'the evicted node owes nothing');
+    assert.equal(r.zd.verifyOwedFor(70), 4, 'node 70\'s burst is not one of them');
+    assert.equal(r.zd.verifyOwedCount(), 1, 'the fleet count drops by one (ENGINE verify-owed)');
+    owe(7, 5);
+    inner.forgetSwappedDevice(7, r.T0 + 8 * 60_000);
+    assert.equal(r.zd.verifyOwedFor(7), 0, 'a swapped device owes nothing of the old one\'s');
+    assert.equal(r.zd.verifyOwedFor(70), 4, 'node 70\'s burst is kept through 7\'s swap');
+  } finally { r.done(); }
+});
+
+/* ── v0.82.0 review: a roster blink is not a departure ─────────────────────
+ * The real auto-ping runner wired to the real engine as index.ts wires it
+ * (its snapshot feeds the engine's node-down hold, its log the engine's
+ * ring, the engine's departures feed its `departed`), the add-on's own
+ * provider under buildStates. Nodes 7 and 8 are listening; 7 goes Dead at
+ * minute 6 and stays Dead, its pings unanswered. The poll loop is driven by
+ * hand, one roster poll, one runner tick and one engine tick a minute; a
+ * roster poll can also run alone at a fractional minute (the 2 s cadence).
+ * The data layer's clock is the rig's, so its eviction runs at its default
+ * dwell, ROSTER_DEPART_MS. */
+async function blinkRig() {
+  const ha = fakeHa();
+  const dir = mkdtempSync(join(tmpdir(), 'zwtui-blink-'));
+  const NODE8 = { node_id: 8, status: 4, ready: true, is_routing: true, is_secure: false };
+  let seven: 'alive' | 'dead' | 'gone' = 'alive';
+  const roster = () => [...(seven === 'gone' ? [] : [{ ...NODE7, status: seven === 'dead' ? 3 : 4 }]), NODE8];
+  rosterNodes = roster();
+  const zd = await bootedZwaveData(ha, {
+    refreshMs: 60_000, routePollMs: 60_000, evidenceSampleMs: 60_000,
+    evidencePath: join(dir, 'evidence.json'), baselinesPath: join(dir, 'baselines.json'),
+    outcomesPath: join(dir, 'outcomes.json'), driverWsUrl: null, uptimeMs: () => 1e9,
+  });
+  const tdp = createTuiDataProvider({ zwaveData: buildZwaveDataSource(zd as never), refreshMs: 60_000, log: () => {} } as never);
+  const priv = zd as unknown as { runEngine: (now: number) => void; tick: () => Promise<void>; pollTimer: ReturnType<typeof setTimeout> | null;
+    driverListening: Map<number, { isListening: boolean | null; isFrequentListening: boolean | null }> };
+  for (const id of [7, 8]) priv.driverListening.set(id, { isListening: true, isFrequentListening: false });
+  const MIN = 60_000;
+  // After the boot's own stamps, so the rig's clock never runs back past them.
+  const T0 = (Math.floor(Date.now() / MIN) + 1) * MIN;
+  let clock = T0;
+  const realNow = Date.now;
+  Date.now = () => clock;
+  let paused = false;
+  const ap = startAutoPing({
+    nodes: () => zd.snapshot(), controller: () => null, ready: () => true,
+    ping: async () => true,
+    departed: () => zd.drainDepartedNodes(),
+    log: (sev, id, text) => zd.logEngineAction(sev, id, text),
+    log2: Object.assign(() => {}, { warn: () => {}, debug: () => {}, error: () => {} }),
+    config: { enabled: true, writeActions: true, afterMs: 10 * MIN, maxAttempts: 3, staleMs: 0 },
+    tickMs: 2_000_000_000, now: () => clock, paused: () => paused, setTimer: () => {},
+  });
+  zd.setAutoPingSnapshot(() => ap.snapshot());
+  const d = { ...tdp.provider, nodeById: (id: number) => zd.snapshot().find((n) => n.nodeId === id) } as DataProvider;
+  const bo = { writeActions: true, startedAt: T0 };
+  const done = () => { Date.now = realNow; homeOverride = null; ap.stop(); tdp.stop(); rosterNodes = [NODE7]; zd.stop(); rmSync(dir, { recursive: true, force: true }); };
+  const poll = async () => { if (priv.pollTimer) clearTimeout(priv.pollTimer); await priv.tick(); };
+  /** What every surface reads at the current minute. */
+  const read = () => {
+    const st = buildStates(d, clock, bo);
+    const deg = st.find((s) => s.entity === ENTITY_DEGRADED)!;
+    const sum = st.find((s) => s.entity === ENTITY_SUMMONS)!;
+    const h = healthConclusions(d, clock, bo);
+    assert.equal(h.degraded, deg.state === 'on', '/api/health reads the same alarm');
+    const n7 = ap.snapshot().nodes.find((n) => n.nodeId === 7);
+    return { degraded: deg.state, reason: deg.attrs.reason as string, held: deg.attrs.node_down_held as number[],
+      summons: sum.state, summonsIds: sum.attrs.node_ids as number[], attempts: n7?.attempts ?? 0, gaveUp: n7?.gaveUp ?? false,
+      deadSinceMin: n7?.deadSinceMs == null ? null : (n7.deadSinceMs - T0) / MIN };
+  };
+  /** A roster poll alone, at minute `m` (fractional: the poll cadence is 2 s). */
+  const pollAt = async (m: number, s: 'alive' | 'dead' | 'gone') => {
+    clock = T0 + Math.round(m * MIN);
+    seven = s;
+    rosterNodes = roster();
+    await poll();
+  };
+  /** One minute: the roster poll, the runner's tick, the engine's tick. */
+  const step = async (m: number, s: 'alive' | 'dead' | 'gone') => {
+    await pollAt(m, s);
+    ap.tick();
+    priv.runEngine(clock);
+    return read();
+  };
+  const giveUps = () => zd.events().filter((e) => e.nodeId === 7 && /giving up/.test(e.text)).length;
+  const pings = () => zd.events().filter((e) => e.nodeId === 7 && /probing \(attempt \d\/3\)/.test(e.text)).map((e) => e.text.match(/attempt (\d)\/3/)![1]).reverse();
+  /** Each unanswered probe of node 7, oldest first: its ordinal and the line's severity. */
+  const misses = () => zd.events().filter((e) => e.nodeId === 7 && /did NOT answer/.test(e.text)).reverse()
+    .map((e) => `${e.text.match(/\((\w+) consecutive miss/)![1]} ${e.severity}`);
+  const streak = () => ap.snapshot().nodes.find((n) => n.nodeId === 7)?.missStreak ?? 0;
+  const evicted = () => zd.events().some((e) => /^node 7 left the network/.test(e.text));
+  const relisten = () => priv.driverListening.set(7, { isListening: true, isFrequentListening: false });
+  return { zd, step, pollAt, read, giveUps, pings, misses, streak, evicted, done, relisten, setPaused: (p: boolean) => { paused = p; }, T0 };
+}
+
+/** Node 7 Dead from minute 6, its three pings unanswered, given up at 59. */
+const GAVE_UP = { degraded: 'on', reason: '1 node(s) need a human', held: [], summons: '1', summonsIds: [7], attempts: 3, gaveUp: true, deadSinceMin: 6 };
+/** What every surface reads once auto-ping holds nothing for node 7 and no symptom of it is raised. */
+const FORGOTTEN = { degraded: 'off', reason: 'none', held: [], summons: '0', summonsIds: [], attempts: 0, gaveUp: false, deadSinceMin: null };
+/** Three ladder misses, the first at info and the rest at warn. */
+const LADDER = ['1st info', '2nd warn', '3rd warn'];
+
+for (const blink of [1, 4]) {
+  test(`a ${blink}-tick roster blink after the give-up keeps the summons, the attempt count and the one give-up: no second ladder (v0.82.0 review)`, async () => {
+    const r = await blinkRig();
+    try {
+      for (let m = 0; m < 60; m++) await r.step(m, m < 6 ? 'alive' : 'dead');
+      assert.deepEqual(r.read(), GAVE_UP);
+      for (let m = 60; m < 60 + blink; m++) assert.deepEqual(await r.step(m, 'gone'), GAVE_UP, `off the roster at minute ${m}`);
+      for (let m = 60 + blink; m <= 130; m++) assert.deepEqual(await r.step(m, 'dead'), GAVE_UP, `back on the roster at minute ${m}`);
+      assert.deepEqual(r.pings(), ['1', '2', '3'], 'Through 0.81.0 the ladder ran again: 1, 2, 3, 1, 2, 3');
+      assert.equal(r.giveUps(), 1, 'one "giving up" for one outage');
+      assert.deepEqual(r.misses(), LADDER);
+      assert.equal(r.evicted(), false);
+    } finally { r.done(); }
+  });
+
+  test(`a ${blink}-tick roster blink right after a pause lifts keeps the counted node-down counted (v0.82.0 review)`, async () => {
+    const r = await blinkRig();
+    try {
+      r.setPaused(true);
+      for (let m = 0; m < 12; m++) await r.step(m, m < 6 ? 'alive' : 'dead');
+      assert.deepEqual(r.read(), { degraded: 'on', reason: '1 critical symptom(s)', held: [], summons: '0', summonsIds: [], attempts: 0, gaveUp: false, deadSinceMin: 6 },
+        'raised while paused: counted');
+      r.setPaused(false);
+      await r.step(12, 'dead');
+      // Off the roster the engine does not judge the node: its node-down is
+      // not among the tick's symptoms, so the alarm reads off for the blink.
+      for (let m = 13; m < 13 + blink; m++) {
+        const v = await r.step(m, 'gone');
+        assert.deepEqual([v.degraded, v.reason, v.held, v.deadSinceMin], ['off', 'none', [], 6], `off the roster at minute ${m}`);
+      }
+      // Back on the roster: the outage counted is the one still dwelling, and
+      // auto-ping's episode is the one from minute 6.
+      for (let m = 13 + blink; m <= 30; m++) {
+        const v = await r.step(m, 'dead');
+        assert.deepEqual([v.degraded, v.reason, v.held, v.deadSinceMin], ['on', '1 critical symptom(s)', [], 6], `minute ${m}`);
+      }
+      assert.deepEqual(r.pings(), ['1', '2'], 'one ladder, from minute 6');
+    } finally { r.done(); }
+  });
+}
+
+test('an exclusion: the data layer evicts the node past its default dwell, ROSTER_DEPART_MS, and hands it to auto-ping, whose summons, attempts, give-up and latch go at its next tick; a device included on the id is a new outage (v0.82.0 review)', async () => {
+  const r = await blinkRig();
+  try {
+    for (let m = 0; m < 60; m++) await r.step(m, m < 6 ? 'alive' : 'dead');
+    assert.deepEqual(r.read(), GAVE_UP);
+    // Off the roster from a poll at 59:30, half a tick before the runner's
+    // first tick without it, so the runner's own dwell (timed from minute 60)
+    // has not run out at the tick after the eviction.
+    await r.pollAt(59.5, 'gone');
+    for (let m = 60; m <= 64; m++) assert.deepEqual(await r.step(m, 'gone'), GAVE_UP, `kept at minute ${m}`);
+    await r.pollAt(64.5, 'gone');
+    assert.equal(r.evicted(), false, 'off for exactly the dwell: kept');
+    await r.pollAt(64.5 + 3 / 60, 'gone');
+    assert.equal(r.evicted(), true, 'the first poll past it evicts the node');
+    assert.deepEqual(await r.step(65, 'gone'), FORGOTTEN, 'handed to auto-ping: gone at its next tick, though its own dwell runs to 65');
+    // A removal reported for an id the roster no longer lists marks nothing:
+    // the next device on the id is not handed over at its first blink.
+    r.zd.noteNodeRemoved(7);
+    // A device included on id 7 (the driver-WS flag dump sends its listening
+    // flag again) that goes Dead: a first sighting, with its own ladder.
+    r.relisten();
+    for (let m = 66; m < 72; m++) await r.step(m, 'alive');
+    let held = false;
+    for (let m = 72; m <= 130; m++) if ((await r.step(m, 'dead')).held.length === 1) held = true;
+    assert.equal(held, true, 'its node-down starts unlatched: held for its first attempt');
+    assert.deepEqual(r.read(), { ...GAVE_UP, deadSinceMin: 72 });
+    assert.deepEqual(r.pings(), ['1', '2', '3', '1', '2', '3']);
+    assert.equal(r.giveUps(), 2);
+    assert.deepEqual(r.misses(), [...LADDER, ...LADDER], 'the new device\'s misses are counted from its own first');
+    assert.deepEqual(await r.step(131, 'gone'), { ...GAVE_UP, deadSinceMin: 72 }, 'its blink is a blink');
+  } finally { r.done(); }
+});
+
+test('a device included on the freed id between the eviction and auto-ping\'s next tick is not counted on from the old device\'s misses (v0.82.0 review)', async () => {
+  const r = await blinkRig();
+  try {
+    for (let m = 0; m < 60; m++) await r.step(m, m < 6 ? 'alive' : 'dead');
+    for (let m = 60; m <= 65; m++) await r.step(m, 'gone');
+    assert.deepEqual(r.read(), GAVE_UP, 'off for exactly the dwell: kept');
+    await r.pollAt(65 + 3 / 60, 'gone');
+    assert.equal(r.evicted(), true);
+    r.relisten();                       // the new device's ready event carries its flags
+    await r.pollAt(65.5, 'alive');
+    assert.deepEqual(await r.step(66, 'alive'), FORGOTTEN, 'on the roster again, but another device');
+    assert.equal(r.streak(), 0);
+    for (let m = 67; m < 76; m++) await r.step(m, 'alive');
+    for (let m = 76; m <= 140; m++) await r.step(m, 'dead');
+    assert.deepEqual(r.read(), { ...GAVE_UP, deadSinceMin: 76 });
+    assert.deepEqual(r.misses(), [...LADDER, ...LADDER], 'through the design without the hand-over: 1st to 6th, the 4th at warn');
+  } finally { r.done(); }
+});
+
+test('a home-id change drops auto-ping\'s bookkeeping for every node of the old network at its next tick: no summons names a node of another network (v0.82.0 review)', async () => {
+  const r = await blinkRig();
+  try {
+    for (let m = 0; m < 60; m++) await r.step(m, m < 6 ? 'alive' : 'dead');
+    assert.deepEqual(r.read(), GAVE_UP);
+    homeOverride = HOME + 1;            // another network: node 8 only
+    const v = await r.step(60, 'gone');
+    assert.deepEqual([v.summons, v.summonsIds, v.attempts, v.gaveUp, v.deadSinceMin], ['0', [], 0, false, null]);
+    assert.match(v.reason, /^mesh identity changed/);
+  } finally { r.done(); }
+});
+
+test('a home-id change with the id on the new network too: the old device\'s bookkeeping goes, the new one\'s node is tracked afresh, and a removal noted on the old network does not outlive it (v0.82.0 review)', async () => {
+  const r = await blinkRig();
+  try {
+    for (let m = 0; m < 60; m++) await r.step(m, m < 6 ? 'alive' : 'dead');
+    r.zd.noteNodeRemoved(7);            // still listed when the network changes
+    homeOverride = HOME + 1;            // another network, with a node 7 that reads Dead
+    const v = await r.step(60, 'dead');
+    assert.deepEqual([v.summons, v.summonsIds, v.attempts, v.gaveUp, v.deadSinceMin], ['0', [], 0, false, null]);
+    r.relisten();                       // the new network's flag dump
+    for (let m = 61; m <= 70; m++) await r.step(m, 'dead');
+    const since = r.read().deadSinceMin;
+    assert.equal(since != null && since >= 60, true, 'the new network\'s node 7 is a first sighting');
+    await r.step(71, 'gone');
+    assert.equal((await r.step(72, 'dead')).deadSinceMin, since, 'its blink is a blink: the old network\'s removal was not handed over');
+  } finally { r.done(); }
+});
+
+test('the operator\'s own removal is handed to auto-ping at the first roster poll that no longer lists the node: the summons goes at the next tick, not at the eviction (v0.82.0 review)', async () => {
+  const r = await blinkRig();
+  try {
+    for (let m = 0; m < 60; m++) await r.step(m, m < 6 ? 'alive' : 'dead');
+    r.zd.noteNodeRemoved(7);            // remove_failed_node answered ok
+    assert.deepEqual(await r.step(60, 'dead'), GAVE_UP, 'a poll that still lists it: kept');
+    assert.deepEqual(await r.step(61, 'gone'), FORGOTTEN, 'the first poll without it: gone at this tick');
+    assert.equal(r.evicted(), false, 'five minutes before the eviction');
+    for (let m = 62; m <= 70; m++) assert.deepEqual(await r.step(m, 'gone'), FORGOTTEN, `minute ${m}`);
+    assert.equal(r.pings().length, 3);
+    // A blink of another node later on the id is a blink again: the removal
+    // was handed over once.
+    r.relisten();
+    for (let m = 71; m < 76; m++) await r.step(m, 'alive');
+    for (let m = 76; m < 130; m++) await r.step(m, 'dead');
+    assert.deepEqual(r.read(), { ...GAVE_UP, deadSinceMin: 76 });
+    assert.deepEqual(await r.step(130, 'gone'), { ...GAVE_UP, deadSinceMin: 76 }, 'a blink of the new device keeps its give-up');
+  } finally { r.done(); }
+});
+
+test('a device swap on the id starts afresh: the new device reads Alive, and its own death is a new outage with its own ladder, miss count, give-up and hold (v0.82.0 review)', async () => {
+  const r = await blinkRig();
+  try {
+    for (let m = 0; m < 60; m++) await r.step(m, m < 6 ? 'alive' : 'dead');
+    assert.deepEqual(r.read(), GAVE_UP);
+    // replace_failed_node: the id off the roster between "node removed" and
+    // "node added", then the new device, which Home Assistant files as
+    // another device (the registry load that shows it drops the old one).
+    await r.step(60, 'gone');
+    (r.zd as unknown as { forgetSwappedDevice: (id: number, now: number) => void }).forgetSwappedDevice(7, Date.now());
+    assert.deepEqual(await r.step(61, 'alive'), FORGOTTEN);
+    for (let m = 62; m <= 70; m++) await r.step(m, 'alive');
+    let held = false;
+    for (let m = 71; m <= 130; m++) if ((await r.step(m, 'dead')).held.length === 1) held = true;
+    assert.equal(held, true, 'the new node-down is held for its first attempt');
+    assert.deepEqual(r.read(), { ...GAVE_UP, deadSinceMin: 71 });
+    assert.deepEqual(r.pings(), ['1', '2', '3', '1', '2', '3']);
+    assert.equal(r.giveUps(), 2);
+    assert.deepEqual(r.misses(), [...LADDER, ...LADDER], 'the new device\'s misses are counted from its own first');
+  } finally { r.done(); }
+});
+
 test('an edge cluster whose head is off the roster is judged on its members: no line while they still degrade through it, and its end is logged on the tick they recover, not at the head\'s return (v0.82.0 review)', async () => {
   // The Log kept every off-roster node's keys unjudged, an edge cluster's too,
   // though its members are on the roster and judged: once the detector let a
@@ -5660,7 +6076,7 @@ test('before the engine\'s first tick since start no screen draws an all-clear m
   try {
     await waitFor(() => zd.snapshot().some((n: NodeSnapshot) => n.nodeId === 7), 4000);
     const nodes = zd.snapshot();
-    const render = (fn: (ctx: never) => string[], screen: string, cols: number, rows: number): string =>
+    const render = (fn: (ctx: never) => string[], screen: ScreenView, cols: number, rows: number): string =>
       fn({ view: mkView({ screen, cols, rows }), data: tdp.provider, visibleNodes: nodes, filtering: false, actionsEnabled: true } as never)
         .map((l) => l.replace(/\x1b\[[0-9;]*m/g, '')).join('\n');
     const screens = () => ({
@@ -5690,4 +6106,324 @@ test('before the engine\'s first tick since start no screen draws an all-clear m
     zd.stop();
     rmSync(dir, { recursive: true, force: true });
   }
+});
+
+/** Thirteen listening nodes, 2–14, through the real engine pass (v0.82.0
+ *  review): 2–4 route through repeater 10, the rest direct. Each `bad` node
+ *  runs at 40 % timeouts over a 12-minute ring and the rest at 0 %; `nak`
+ *  serial NAKs a minute (none at 0). `tick(m)` runs the engine at T0 + m min.
+ *  `lines()` is the Log's symptom lines, oldest first, an onset as `onset
+ *  <kind>`; `haState()` the symptoms sensor's state and kinds; `rec(m)` the
+ *  recommendation sensor at T0 + m min, its state and the attributes that
+ *  name the step, `since` in minutes from T0. */
+async function supersedeRig() {
+  const ha = fakeHa();
+  const dir = mkdtempSync(join(tmpdir(), 'zwtui-supersede-'));
+  const zd = await bootedZwaveData(ha, {
+    refreshMs: 60_000, routePollMs: 60_000, evidenceSampleMs: 60_000,
+    evidencePath: join(dir, 'evidence.json'), baselinesPath: join(dir, 'baselines.json'),
+    outcomesPath: join(dir, 'outcomes.json'), driverWsUrl: null, uptimeMs: () => 1e9,
+  });
+  const tdp = createTuiDataProvider({ zwaveData: buildZwaveDataSource(zd as never), refreshMs: 60_000, log: () => {} } as never);
+  const done = () => { tdp.stop(); zd.stop(); rmSync(dir, { recursive: true, force: true }); };
+  try {
+    await waitFor(() => zd.snapshot().some((n: NodeSnapshot) => n.nodeId === 7), 4000);
+  } catch (err) { done(); throw err; }
+  const priv = zd as unknown as { runEngine: (now: number) => void; lastNodes: NodeSnapshot[]; snapshot: () => NodeSnapshot[];
+    evidenceStore: { forNode: (id: number) => EvidenceSample[]; controllerSamples: () => ControllerSample[] } };
+  const n7 = zd.snapshot().find((n: NodeSnapshot) => n.nodeId === 7)!;
+  const link = (reps: number[], lastSeen: number | null = null) => ({ rtt: 30, rssi: -60, lwr: { repeaters: reps, protocolDataRate: 3, rssi: -60, repeaterRSSI: [], routeFailedBetween: null },
+    nlwr: null, commandsTX: 200, commandsRX: 198, commandsDroppedTX: 0, commandsDroppedRX: 1, timeoutResponse: 0, lastSeen });
+  const roster = new Map<number, NodeSnapshot>([2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14].map((id) => [id,
+    { ...n7, nodeId: id, name: `Node ${id}`, isListening: true, status: NodeStatus.Alive, ready: true, stats: link([2, 3, 4].includes(id) ? [10] : []) } as NodeSnapshot]));
+  priv.snapshot = () => [...roster.values()];
+  const bad = new Set<number>();
+  let nak = 0;
+  const T0 = Math.floor(Date.now() / 60_000) * 60_000;
+  let now = T0;
+  priv.evidenceStore.forNode = (id) => {
+    if (!roster.has(id)) return [];
+    const out: EvidenceSample[] = [];
+    for (let m = 11; m >= 0; m--) out.push({ t: now - m * 60_000, dTx: 100, dTimeout: bad.has(id) ? 40 : 0, dDropTx: 0, dRx: 5, dFlaps: 0, dRouteChanges: 0, dS2Resync: 0, fresh: true,
+      rtt: 30, rssi: -60, rateKbps: 100, routeKey: 'direct', status: NodeStatus.Alive, lastSeen: null, isListening: null, isFrequentListening: null } as EvidenceSample);
+    return out;
+  };
+  priv.evidenceStore.controllerSamples = () => (nak > 0 ? Array.from({ length: 10 }, (_, i) => ({ t: now - i * 60_000, dMsgTx: 100, dMsgDroppedTx: 0, dNak: nak, dCan: 0,
+    dTimeoutAck: 0, dTimeoutResponse: 0, fresh: true, bg0: null, bg1: null, bg2: null, bg3: null })) : []);
+  const tick = (m: number) => { now = T0 + m * 60_000; priv.lastNodes = [...roster.values()]; priv.runEngine(now); };
+  const lines = () => zd.events().filter((e) => e.kind === 'symptom').reverse()
+    .map((e) => `${e.nodeId ?? 'mesh'} ${/^[a-z-]+: /.test(e.text) ? `onset ${e.text.slice(0, e.text.indexOf(':'))}` : e.text}`);
+  const haState = () => {
+    const s = buildStates(tdp.provider, now, { writeActions: false, startedAt: T0 }).find((x) => x.entity === ENTITY_SYMPTOMS)!;
+    return `${s.state} ${(s.attrs.kinds as string[]).join(',')}`;
+  };
+  const episode = (key: string) => zd.openEpisodes()?.find((e) => e.key === key);
+  const shown = (kind: string) => zd.symptoms().find((s) => s.kind === kind);
+  const rec = (m: number) => {
+    const x = buildStates({ ...tdp.provider, nodeById: (id: number) => roster.get(id) } as DataProvider, T0 + m * 60_000, { writeActions: true, startedAt: T0 - 3 * 3_600_000 })
+      .find((y) => y.entity === ENTITY_RECOMMENDATION)!;
+    const since = x.attrs.since == null ? null : (Date.parse(String(x.attrs.since)) - T0) / 60_000;
+    return `${x.state} | ${x.attrs.symptom} | ${x.attrs.headline} | ${x.attrs.recommendation} | ${x.attrs.cost} | since ${since}`;
+  };
+  return { zd, tdp, roster, bad, setNak: (n: number) => { nak = n; }, tick, lines, haState, episode, shown, rec, link, T0, done };
+}
+
+test('through the real engine pass: an edge cluster under a mesh event, and the mesh event under a controller event, are neither logged cleared nor closed; each is shown again at once from its first since when the larger event ends, and its real end is logged cleared (v0.82.0 review)', async () => {
+  // Round 32: the Log said "edge-cluster cleared" on the tick mesh-interference
+  // matured and "mesh-interference cleared" on the tick controller-degraded
+  // did, while the same nodes ran at 40 %; the ledger closed the cluster's
+  // episode ten minutes later, and the symptom count read 0 for five minutes
+  // after the controller event while five nodes still breached.
+  const r = await supersedeRig();
+  try {
+    const MIN = 60_000;
+    [2, 3, 4].forEach((i) => r.bad.add(i));
+    for (let m = 0; m <= 6; m++) r.tick(m);
+    assert.deepEqual(r.lines(), ['10 onset edge-cluster'], 'fixture guard: the cluster is raised');
+    [5, 6].forEach((i) => r.bad.add(i));
+    for (let m = 7; m <= 11; m++) r.tick(m);
+    assert.equal(r.haState(), '1 edge-cluster', 'fixture guard: the mesh event still arming');
+    r.tick(12);
+    assert.deepEqual(r.lines(), ['10 onset edge-cluster', 'mesh onset mesh-interference'], 'the cluster is not logged cleared at the mesh event');
+    assert.equal(r.haState(), '1 mesh-interference');
+    r.setNak(2);
+    for (let m = 13; m <= 18; m++) {
+      r.tick(m);
+      const ep = r.episode('10:edge-cluster');
+      assert.ok(ep?.onsetMs === r.T0 + 5 * MIN && ep.confirming === false, `T0+${m}: the cluster's one episode stays open, not confirming an end`);
+    }
+    assert.deepEqual(r.lines().slice(2), ['mesh onset controller-degraded'], 'the mesh event is not logged cleared at the controller event');
+    assert.equal(r.haState(), '1 controller-degraded');
+    r.tick(19);
+    assert.equal(r.episode('mesh:mesh-interference')?.confirming, false, 'nor its episode confirming an end');
+    r.setNak(0);
+    r.tick(20);
+    assert.deepEqual(r.lines().slice(3), ['mesh controller-degraded cleared']);
+    assert.equal(r.haState(), '1 mesh-interference', 'the mesh event is shown on the tick the controller event ends, not five minutes later');
+    assert.equal(r.shown('mesh-interference')?.sinceMs, r.T0 + 7 * MIN, 'from its first since');
+    for (let m = 22; m <= 28; m++) r.tick(m);
+    assert.equal(r.lines().length, 4, 'nothing logged while it goes on');
+    // The mesh event ends with two of the cluster's members still breaching.
+    r.bad.clear();
+    [2, 3].forEach((i) => r.bad.add(i));
+    r.tick(29);
+    assert.deepEqual(r.lines().slice(4), ['mesh mesh-interference cleared'], 'a real end is logged cleared');
+    assert.equal(r.haState(), '1 edge-cluster', 'the cluster is shown on the tick the event ends');
+    assert.equal(r.shown('edge-cluster')?.sinceMs, r.T0, 'from its first since');
+    assert.deepEqual(r.shown('edge-cluster')?.members, [2, 3]);
+    assert.equal(r.episode('10:edge-cluster')?.onsetMs, r.T0 + 5 * MIN, 'still its first episode');
+    // Its members recover: a real end, logged cleared.
+    r.bad.clear();
+    r.tick(30);
+    assert.deepEqual(r.lines().filter((l) => l.startsWith('10 ')), ['10 onset edge-cluster', '10 edge-cluster cleared'], 'one onset, and its real end');
+  } finally { r.done(); }
+});
+
+test('through the real engine pass: a mesh event that matures while the cluster\'s head is off the roster logs no "edge-cluster cleared" at the head\'s return, and the cluster goes on from its first since once the event ends (v0.82.0 review)', async () => {
+  // Round 34: the key was dropped under the event though the head was not
+  // judged, so its return logged "edge-cluster cleared" and, five minutes
+  // later, a fresh onset.
+  const r = await supersedeRig();
+  try {
+    [2, 3, 4].forEach((i) => r.bad.add(i));
+    for (let m = 0; m <= 6; m++) r.tick(m);
+    assert.deepEqual(r.lines(), ['10 onset edge-cluster'], 'fixture guard: raised');
+    const head = r.roster.get(10)!;
+    r.roster.delete(10);
+    r.tick(7);
+    [5, 6].forEach((i) => r.bad.add(i));
+    for (let m = 8; m <= 13; m++) r.tick(m);
+    assert.equal(r.haState(), '1 mesh-interference', 'fixture guard: the event matured with the head away');
+    r.roster.set(10, head);
+    r.tick(14);
+    r.tick(15);
+    assert.deepEqual(r.lines(), ['10 onset edge-cluster', 'mesh onset mesh-interference'], 'the head is back under the event: nothing about the cluster');
+    r.bad.clear();
+    [2, 3].forEach((i) => r.bad.add(i));
+    r.tick(16);
+    assert.deepEqual(r.lines().slice(2), ['mesh mesh-interference cleared']);
+    assert.equal(r.shown('edge-cluster')?.sinceMs, r.T0, 'shown at once, from its first since');
+    for (let m = 17; m <= 22; m++) r.tick(m);
+    assert.equal(r.lines().filter((l) => l.startsWith('10 ')).length, 1, 'one onset, no end and no second onset');
+    // Away again, and its members recover meanwhile: a cluster is judged on
+    // its members, which are on the roster (round 34), so the end is logged
+    // on the tick they recover, and nothing more when the head is back.
+    r.roster.delete(10);
+    r.tick(23);
+    assert.equal(r.lines().length, 3, 'fixture guard: nothing at the head\'s departure');
+    r.bad.clear();
+    r.tick(24);
+    assert.deepEqual(r.lines().slice(3), ['10 edge-cluster cleared'], 'a real end, judged on its members');
+    r.roster.set(10, head);
+    r.tick(25);
+    assert.equal(r.lines().length, 4, 'nothing more at the head\'s return');
+  } finally { r.done(); }
+});
+
+test('through the real engine pass: a shown quiet-node whose node reads Dead stays shown while node-down arms, then is handed to node-down — never logged cleared, and the symptom count never reads 0 (v0.82.0 review)', async () => {
+  // Round 32: "quiet-node cleared" on the first Dead reading, and the
+  // symptoms sensor went 1 → 0 → 1 over node-down's five-minute dwell.
+  const r = await supersedeRig();
+  try {
+    const silent = r.T0 - 7 * 3_600_000;
+    const set = (status: NodeStatus) => { const n = r.roster.get(7)!; r.roster.set(7, { ...n, status, stats: r.link([], silent) } as NodeSnapshot); };
+    set(NodeStatus.Alive);
+    for (let m = 0; m <= 6; m++) r.tick(m);
+    assert.deepEqual(r.lines(), ['7 onset quiet-node'], 'fixture guard: raised');
+    set(NodeStatus.Dead);
+    for (let m = 7; m <= 11; m++) {
+      r.tick(m);
+      assert.equal(r.haState(), '1 quiet-node', `T0+${m}: still counted while node-down arms`);
+      assert.equal(r.episode('7:quiet-node')?.confirming, false, `T0+${m}: its episode is not confirming an end`);
+    }
+    assert.deepEqual(r.lines(), ['7 onset quiet-node'], 'nothing logged while node-down arms');
+    const card = renderRemedy({ view: mkView({ screen: 'remedy', cols: 160, rows: 40 }), data: { ...r.tdp.provider, nodeById: (id: number) => r.roster.get(id) } as DataProvider,
+      visibleNodes: [...r.roster.values()], filtering: false, actionsEnabled: true }).map((l) => l.replace(/\x1b\[[0-9;]*m/g, '')).join('\n');
+    assert.match(card, /Node 7 is now marked Dead by the driver — a transmission to it failed\./, card);
+    assert.match(card, /▎ Node is quiet and now marked Dead — the driver proved it, a ping often revives it/, card);
+    assert.match(card, /▸ Ping the node \[safe · source\]\n\s+The node hasn’t communicated in a while, and the driver now marks it Dead — a transmission to it failed and none has since succeeded\./, card);
+    assert.match(card, /· Power-cycle the device, then exclude\/re-include if it persists \[physical · lore\]/, card);
+    assert.doesNotMatch(card, /not marked Dead|has not marked it Dead|confirm reachability|consented|Check it is powered/, card);
+    r.tick(12);
+    assert.deepEqual(r.lines(), ['7 onset quiet-node', '7 onset node-down', '7 quiet-node handed to node-down — the problem did not end']);
+    assert.equal(r.haState(), '1 node-down', 'one card for one fault');
+    for (let m = 13; m <= 21; m++) r.tick(m);
+    assert.equal(r.lines().length, 3, 'no closure before its confirmation window');
+    r.tick(22);
+    assert.match(r.lines()[3], /^7 quiet-node closed /, 'the episode closes ten minutes after the hand-over');
+  } finally { r.done(); }
+});
+
+test('through the real engine pass: a held edge cluster whose head degrades too under the mesh event is not logged cleared; the event over, with the head healthy, it is shown from its first since, one episode throughout (v0.82.0 review)', async () => {
+  // The head-healthy gate dropped the held cluster on the head's first
+  // degrading tick: "edge-cluster cleared" while its three members still ran
+  // at 40 %, then "closed unverifiable" ten minutes later.
+  const r = await supersedeRig();
+  try {
+    const MIN = 60_000;
+    [2, 3, 4].forEach((i) => r.bad.add(i));
+    for (let m = 0; m <= 6; m++) r.tick(m);
+    [5, 6].forEach((i) => r.bad.add(i));
+    for (let m = 7; m <= 12; m++) r.tick(m);
+    assert.deepEqual(r.lines(), ['10 onset edge-cluster', 'mesh onset mesh-interference'], 'fixture guard: held under the event');
+    r.bad.add(10);
+    for (let m = 13; m <= 19; m++) {
+      r.tick(m);
+      const ep = r.episode('10:edge-cluster');
+      assert.ok(ep?.onsetMs === r.T0 + 5 * MIN && ep.confirming === false, `T0+${m}: its one episode stays open, not confirming an end`);
+    }
+    assert.deepEqual(r.lines(), ['10 onset edge-cluster', 'mesh onset mesh-interference'], 'no "edge-cluster cleared" while its head degrades under the event');
+    r.bad.clear();
+    [2, 3].forEach((i) => r.bad.add(i));
+    r.tick(20);
+    assert.deepEqual(r.lines().slice(2), ['mesh mesh-interference cleared']);
+    assert.equal(r.haState(), '1 edge-cluster');
+    assert.equal(r.shown('edge-cluster')?.sinceMs, r.T0, 'from its first since');
+    assert.equal(r.episode('10:edge-cluster')?.onsetMs, r.T0 + 5 * MIN, 'still its first episode');
+  } finally { r.done(); }
+});
+
+test('through the real engine pass: a mesh event held under controller-degraded whose breadth is under the raise line when the controller event ends is withdrawn unjudged, not shown again and not logged cleared (v0.82.0 review)', async () => {
+  // Judged at the release line, it was shown again at once from its first
+  // since at 3 of 13 (23 %), with a narrative ruling out a controller cause.
+  const r = await supersedeRig();
+  try {
+    [5, 6, 7, 8, 9].forEach((i) => r.bad.add(i));
+    for (let m = 0; m <= 6; m++) r.tick(m);
+    assert.equal(r.haState(), '1 mesh-interference', 'fixture guard: 5 of 13');
+    r.setNak(2);
+    for (let m = 7; m <= 14; m++) r.tick(m);
+    assert.equal(r.haState(), '1 controller-degraded', 'fixture guard: held under the controller event');
+    r.bad.clear();
+    [5, 6, 7].forEach((i) => r.bad.add(i));
+    for (let m = 15; m <= 18; m++) r.tick(m);
+    r.setNak(0);
+    r.tick(19);
+    assert.deepEqual(r.lines(), ['mesh onset mesh-interference', 'mesh onset controller-degraded', 'mesh controller-degraded cleared',
+      'mesh mesh-interference withdrawn unjudged — its hold ran out with no verdict']);
+    for (let m = 19; m <= 27; m++) {
+      if (m > 19) r.tick(m);
+      assert.equal(r.haState(), '0 ', `T0+${m}: nothing shown at 3 of 13`);
+    }
+    assert.equal(r.lines().length, 4, 'nothing re-arms under the raise line');
+  } finally { r.done(); }
+});
+
+test('through the real engine pass: after the hand-over, an Unknown reading for seven minutes and then Dead again raise no quiet-node beside node-down and log no second hand-over (v0.82.0 review)', async () => {
+  // Unknown is no reading, so node-down stays raised through it; quiet-node
+  // was raised beside it after its dwell, and the next Dead reading logged
+  // "handed to node-down" again on a tick node-down did not newly raise.
+  const r = await supersedeRig();
+  try {
+    const silent = r.T0 - 7 * 3_600_000;
+    const set = (status: NodeStatus) => { const n = r.roster.get(7)!; r.roster.set(7, { ...n, status, stats: r.link([], silent) } as NodeSnapshot); };
+    set(NodeStatus.Alive);
+    for (let m = 0; m <= 6; m++) r.tick(m);
+    set(NodeStatus.Dead);
+    for (let m = 7; m <= 12; m++) r.tick(m);
+    const handed = ['7 onset quiet-node', '7 onset node-down', '7 quiet-node handed to node-down — the problem did not end'];
+    assert.deepEqual(r.lines(), handed, 'fixture guard: handed over');
+    set(NodeStatus.Unknown);
+    for (let m = 13; m <= 19; m++) {
+      r.tick(m);
+      assert.equal(r.haState(), '1 node-down', `T0+${m}: one card for one fault`);
+    }
+    set(NodeStatus.Dead);
+    for (let m = 20; m <= 21; m++) {
+      r.tick(m);
+      assert.equal(r.haState(), '1 node-down', `T0+${m}`);
+    }
+    assert.deepEqual(r.lines(), handed, 'no quiet-node onset, no second hand-over');
+  } finally { r.done(); }
+});
+
+test('through the real engine pass: the recommendation for a quiet-node shown an hour names node-down\'s safe ping while it is held on a Dead node, and keeps its step and since across the hand-over (v0.82.0 review)', async () => {
+  // The held card kept the quiet headline and priced the ping `caution`, and
+  // at the hand-over the sensor fell to `none`: node-down, five minutes old,
+  // had not lasted the hour, though the node had been silent all along.
+  const r = await supersedeRig();
+  try {
+    const silent = r.T0 - 7 * 3_600_000;
+    const set = (status: NodeStatus) => { const n = r.roster.get(7)!; r.roster.set(7, { ...n, status, stats: r.link([], silent) } as NodeSnapshot); };
+    set(NodeStatus.Alive);
+    for (let m = 0; m <= 70; m++) r.tick(m);
+    assert.equal(r.rec(70), 'action | quiet-node | Node is quiet — confirm reachability before assuming a fault | Ping (consented reachability check) | caution | since 0', 'fixture guard');
+    set(NodeStatus.Dead);
+    for (let m = 71; m <= 75; m++) {
+      r.tick(m);
+      assert.equal(r.rec(m), 'action | quiet-node | Node is quiet and now marked Dead — the driver proved it, a ping often revives it | Ping the node | safe | since 0', `T0+${m}`);
+    }
+    for (let m = 76; m <= 78; m++) {
+      r.tick(m);
+      assert.equal(r.haState(), '1 node-down', `T0+${m}: fixture guard, handed over`);
+      assert.equal(r.rec(m), 'action | node-down | Node is DOWN — the driver proved it, a ping often revives it | Ping the node | safe | since 0', `T0+${m}`);
+    }
+  } finally { r.done(); }
+});
+
+test('through the real engine pass: a cluster still arming when its head leaves the roster is dropped when a mesh event matures, so the head\'s return after the event raises nothing at once (v0.82.0 review)', async () => {
+  // The off-roster exemption kept the arming key through the event, and on
+  // the head's return the cluster was raised at once, dated from before the
+  // event.
+  const r = await supersedeRig();
+  try {
+    [2, 3, 4].forEach((i) => r.bad.add(i));
+    for (let m = 0; m <= 2; m++) r.tick(m);
+    const head = r.roster.get(10)!;
+    r.roster.delete(10);
+    [5, 6].forEach((i) => r.bad.add(i));
+    for (let m = 3; m <= 9; m++) r.tick(m);
+    assert.equal(r.haState(), '1 mesh-interference', 'fixture guard: the event, with the head away');
+    r.bad.clear();
+    [2, 3].forEach((i) => r.bad.add(i));
+    for (let m = 10; m <= 11; m++) r.tick(m);
+    r.roster.set(10, head);
+    for (let m = 12; m <= 16; m++) {
+      r.tick(m);
+      assert.equal(r.haState(), '0 ', `T0+${m}: arming afresh from the head's return`);
+    }
+    r.tick(17);
+    assert.equal(r.shown('edge-cluster')?.sinceMs, r.T0 + 12 * 60_000, 'raised after its own dwell, from the return');
+    assert.deepEqual(r.lines(), ['mesh onset mesh-interference', 'mesh mesh-interference cleared', '10 onset edge-cluster']);
+  } finally { r.done(); }
 });

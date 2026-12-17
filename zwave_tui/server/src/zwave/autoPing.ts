@@ -324,6 +324,13 @@ export interface AutoPingState {
    * would otherwise stall the sweep for every other node.
    */
   readLaunchFailedAt: Map<number, number>;
+  /** The node ids on the previous tick's roster (v0.82.0), so the first tick
+   *  a node is missing from it is known. */
+  rosterIds: Set<number>;
+  /** nodeId → the first tick the node was missing from the roster (v0.82.0).
+   *  Its state is kept while it has been off for no longer than
+   *  `ROSTER_DEPART_MS`; see `trackEpisodes`. */
+  offRosterSince: Map<number, number>;
 }
 
 /** Which lane issued a probe (v0.40.2). Only the fixed-cadence SWEEP feeds the
@@ -531,8 +538,18 @@ export function readRevivalsWithin(state: AutoPingState, nodeId: number, now: nu
 }
 
 export function createAutoPingState(): AutoPingState {
-  return { attempts: new Map(), lastPingAt: new Map(), deadSince: new Map(), lastStaleAt: new Map(), awaitingAnswer: new Map(), lastProbeSeen: new Map(), gaveUpAnnounced: new Set(), missStreak: new Map(), lastVerifyAt: new Map(), launchFailures: new Map(), launchGaveUpAnnounced: new Set(), talkingAnnounced: new Set(), seenAlive: new Set(), probeDeath: new Map(), readOwed: new Set(), reads: new Map(), readRevivals: new Map(), readAfterOwnKill: new Set(), probeHoldFrom: new Map(), probeKills: new Map(), probeKillWarn: new Set(), readLaunchFailedAt: new Map() };
+  return { attempts: new Map(), lastPingAt: new Map(), deadSince: new Map(), lastStaleAt: new Map(), awaitingAnswer: new Map(), lastProbeSeen: new Map(), gaveUpAnnounced: new Set(), missStreak: new Map(), lastVerifyAt: new Map(), launchFailures: new Map(), launchGaveUpAnnounced: new Set(), talkingAnnounced: new Set(), seenAlive: new Set(), probeDeath: new Map(), readOwed: new Set(), reads: new Map(), readRevivals: new Map(), readAfterOwnKill: new Set(), probeHoldFrom: new Map(), probeKills: new Map(), probeKillWarn: new Set(), readLaunchFailedAt: new Map(), rosterIds: new Set(), offRosterSince: new Map() };
 }
+
+/**
+ * How long a node may be off the roster before auto-ping forgets it (v0.82.0).
+ * It is the data layer's departed-node eviction dwell, which zwaveData takes
+ * from here (`evictAfterMs`), so the two cannot drift apart. The eviction is
+ * handed to the runner (`departed`), which forgets the node at its next tick;
+ * this dwell, timed from the runner's own first tick without the node, is the
+ * fallback, one to two ticks later.
+ */
+export const ROSTER_DEPART_MS = 5 * 60_000;
 
 export interface AutoPingInput {
   now: number;
@@ -930,9 +947,11 @@ export function decideAutoPings(input: AutoPingInput): AutoPingDecision {
    * The outcome ledger asks for these when an episode opens and when its
    * symptom goes absent, because on a quiet node neither window can otherwise
    * reach the verifier's evidence floor and the verdict is `unverifiable`
-   * before it is computed. They arrive here rather than going straight out so
-   * they pass the SAME ladder as every other autonomous write: master gate,
-   * boot window, rebuild, storm — all already applied above.
+   * before it is computed. Since v0.82.0 an episode of a kind whose recovery
+   * metric is `none` asks for none: no reading can score it. The probes
+   * arrive here rather than going straight out so they pass the SAME ladder
+   * as every other autonomous write: master gate, boot window, rebuild,
+   * storm — all already applied above.
    *
    * Only nodes that are ping candidates and NOT Dead: a dead node's probes
    * belong to the remediation path above, with its own dwell and backoff.
@@ -1120,9 +1139,15 @@ function settleProbeDeath(state: AutoPingState, nodeId: number, lastHeard: numbe
  *
  * Returns the probes a node was watched going Dead on, already booked as misses
  * (v0.64.4). The runner reports them; nothing else needs to.
+ *
+ * `departed` (v0.82.0): nodes the data layer handed over as gone since the
+ * last tick (see the runner's `departed`). Their bookkeeping goes at this
+ * tick, on the roster or off it.
  */
-export function trackEpisodes(state: AutoPingState, nodes: NodeSnapshot[], now: number): ProbeDeathMiss[] {
+export function trackEpisodes(state: AutoPingState, nodes: NodeSnapshot[], now: number, departed: Iterable<number> = []): ProbeDeathMiss[] {
   const settled: ProbeDeathMiss[] = [];
+  /** The nodes whose bookkeeping is kept: the roster's ping candidates, and
+   *  (v0.82.0) a node off the roster for no longer than ROSTER_DEPART_MS. */
   const seen = new Set<number>();
   for (const n of nodes) {
     if (!isPingCandidate(n)) continue;
@@ -1174,7 +1199,32 @@ export function trackEpisodes(state: AutoPingState, nodes: NodeSnapshot[], now: 
       state.reads.delete(n.nodeId);
     }
   }
-  // A node that vanished from the roster (removed/excluded) must not leak its
+  // A ROSTER BLINK IS NOT A DEPARTURE (v0.82.0). Everything below was dropped
+  // for any node missing from one tick's roster, while the data layer waits
+  // out its eviction dwell before it calls a node gone: a Dead node the ladder
+  // had given up on, off the roster for one tick, lost its summons and came
+  // back with its node-down still raised and the ladder re-armed, which pinged
+  // it three more times and said "giving up" a second time for one outage. A
+  // node off the roster keeps its bookkeeping until it has been off for
+  // ROSTER_DEPART_MS, timed from the first tick it was missing, or until the
+  // data layer hands it over as departed, whichever comes first. A node on the
+  // roster that is not a ping candidate is still dropped at once.
+  const roster = new Set(nodes.map((n) => n.nodeId));
+  for (const id of roster) state.offRosterSince.delete(id);
+  for (const id of state.rosterIds) if (!roster.has(id)) state.offRosterSince.set(id, now);
+  state.rosterIds = roster;
+  for (const [id, since] of [...state.offRosterSince]) {
+    if (now - since > ROSTER_DEPART_MS) state.offRosterSince.delete(id);
+    else seen.add(id);
+  }
+  // A node the data layer handed over (v0.82.0): its eviction, a device swap,
+  // a home-id change or the operator's own removal. Its bookkeeping goes now,
+  // on the roster or off it: the data layer evicts a node one to two ticks
+  // before the dwell above runs out, and a device included on the freed id in
+  // between, or a replacement inside the dwell, would otherwise have its
+  // misses counted on from the old device's.
+  for (const id of departed) { seen.delete(id); state.offRosterSince.delete(id); }
+  // A node that left the network (removed/excluded) must not leak its
   // bookkeeping forever.
   for (const id of [...state.deadSince.keys()]) if (!seen.has(id)) state.deadSince.delete(id);
   for (const id of [...state.attempts.keys()]) if (!seen.has(id)) state.attempts.delete(id);
@@ -1311,6 +1361,12 @@ export interface AutoPingRunnerOptions {
    *  the level-sampled roster; see the runner. Optional: absent, only
    *  tick-visible deaths are attributed, as before. */
   deaths?: () => { nodeId: number; at: number; seen?: number | null; clearedAt?: number | null; feedLive?: boolean }[];
+  /** Drain the nodes the data layer has handed over as gone since the last
+   *  call (v0.82.0): evicted, swapped for another device, on another network,
+   *  or removed by the operator. What auto-ping holds for each goes at this
+   *  tick. Optional: absent, a node goes only once it has been off the roster
+   *  for longer than ROSTER_DEPART_MS. */
+  departed?: () => readonly number[];
   /** One routed read for a Dead node whose ladder ping went unanswered
    *  (v0.70.0): a single Get on the node's own switch/light value. Non-learning,
    *  read-only. Absent ⇒ no reads (the v0.69.0 ladder). */
@@ -1506,7 +1562,7 @@ export function startAutoPing(o: AutoPingRunnerOptions): {
     // Episode bookkeeping first. A node that went Dead on one of our own probes
     // comes back with that probe already booked as a MISS (v0.64.4), reported
     // here exactly as the judgment loop below reports any other miss.
-    for (const s of trackEpisodes(state, nodes, t)) {
+    for (const s of trackEpisodes(state, nodes, t, o.departed?.() ?? [])) {
       // Only the fixed-cadence sweep feeds the persisted reply rate (v0.40.2).
       if (s.lane === 'sweep') o.onProbeResult?.(s.nodeId, false, s.cls, s.frame);
       const m = `auto-ping: node ${s.nodeId} did NOT answer its probe ` +

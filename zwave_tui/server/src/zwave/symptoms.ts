@@ -126,6 +126,11 @@ export interface Symptom {
    *  sweeps). It keeps an episode that is already open alive and is shown, but
    *  never opens one: there is no new evidence to open it on. */
   held?: true;
+  /** A node-down that a shown quiet-node was handed to (v0.82.0 review): when
+   *  that quiet-node began. The same problem has lasted since then, so HA's
+   *  recommendation measures its persistence from it; `sinceMs` stays
+   *  node-down's own dwell start. */
+  problemSinceMs?: number;
 }
 
 /** Caller-owned dwell state — one entry per (nodeId,kind) currently breaching.
@@ -145,6 +150,9 @@ export interface DwellEntry {
   /** missed-replies (v0.82.0): matured once, so the hold rule judges it from
    *  then on and it is shown with its first `since`, whatever the clock does. */
   raised?: true;
+  /** node-down (v0.82.0 review): the `since` of the shown quiet-node handed
+   *  to it, carried onto the symptom as `problemSinceMs`. In memory only. */
+  handedSince?: number;
   /** rtt-degraded (v0.79.1): the newest fresh reading of a MATURED breach —
    *  the average, what was judged against the line after the restart
    *  allowance, its time, and the two newest raw round trips — kept so the
@@ -224,6 +232,11 @@ export interface DetectInput {
    *  dark lane, missed-replies a day unjudged). The Log calls it withdrawn,
    *  not cleared: nothing saw it end. */
   heldExpired?: (key: string) => void;
+  /** Told the key of a SHOWN symptom dropped because another kind on the same
+   *  node took it over this tick (v0.82.0 review): a quiet-node whose node
+   *  reads Dead, on the tick node-down is raised on it. The Log calls it
+   *  handed over, not cleared: the node did not come back. */
+  handedOver?: (key: string, to: SymptomKind) => void;
   /** The CONFIGURED liveness-sweep cadence in ms (v0.63.0), or undefined when
    *  the sweep is off. quiet-node's dwell is derived from this rather than from
    *  the default the constant was written against — on an install that
@@ -988,28 +1001,47 @@ export function detectSymptoms(input: DetectInput, state: SymptomState): Symptom
     // driver has not marked it Dead, because Dead is set only on a failed
     // transmission it actually attempted. With no sweep the bar is the
     // QUIET_MS floor alone.
+    // A shown quiet-node whose node now reads Dead, waiting for node-down.
+    let quietToDown: { key: string; sym: Symptom } | null = null;
     {
       const seen = node.stats?.lastSeen ?? null;
+      const qk = key(id, 'quiet-node');
+      const qe = state.get(qk);
       // Mains only, and never for a node already Dead — node-down owns that,
-      // and stacking both on one device would be two cards for one fault.
-      const eligible = node.isListening === true && node.status !== NS.Dead;
+      // and stacking both on one device would be two cards for one fault. One
+      // already SHOWN is held, still shown, while node-down arms on the node,
+      // and handed to it when it is raised (v0.82.0 review, below): dropped at
+      // the first Dead reading, it was logged "cleared" and the symptom count
+      // lost it for node-down's dwell, though the node had only got worse.
+      // Nor while node-down stays raised on the node through an Unknown
+      // reading (`latched`, v0.79.3): two cards for one fault again, and the
+      // next Dead reading would hand it over a second time (v0.82.0 review).
+      const dead = node.status === NS.Dead;
+      const shownQuiet = qe != null && qe.lastSeen - qe.since >= DWELL_MS;
+      const downRaised = state.get(key(id, 'node-down'))?.latched === true;
+      const eligible = node.isListening === true && !downRaised && (!dead || shownQuiet);
       // A node with NO lastSeen at all is not evidence of silence: it may
       // simply never have been heard from since a restart cleared the roster.
       // Fail closed rather than accuse on absence.
       const quietMs = Math.max(QUIET_MS, (input.sweepMs ?? 0) * QUIET_SWEEPS);
       const b = eligible && seen != null && now - seen >= quietMs;
-      const since = dwell(state, key(id, 'quiet-node'), b, now);
+      const since = dwell(state, qk, b, now);
       if (since != null) {
         breaching = true;
         const silentH = Math.round(((now - (seen as number)) / 3_600_000) * 10) / 10;
-        out.push({
+        const sweep = input.sweepMs ? ", far past the liveness sweep's cadence" : '';
+        const sym: Symptom = {
           kind: 'quiet-node', nodeId: id, severity: 'warn', sinceMs: since, basis: 'measured',
-          evidence: [{ label: 'last heard', value: `${silentH}h ago` }],
+          evidence: [{ label: 'last heard', value: `${silentH}h ago` }, ...(dead ? [{ label: 'driver status', value: 'Dead' }] : [])],
           // The sweep is named only when one runs (v0.79.9): with no sweep the
           // threshold is the bare QUIET_MS floor, and nothing asked the node.
           // "Not marked Dead", not "Alive": eligibility admits Unknown too.
-          narrative: `${node.name} is a mains node that has not been heard from in ${silentH}h${input.sweepMs ? ", far past the liveness sweep's cadence" : ''}. The driver has not marked it Dead, because it does so only when a transmission it attempted fails. Silence this long on a device that never sleeps is the earlier signal.`,
-        });
+          narrative: dead
+            ? `${node.name} is now marked Dead by the driver — a transmission to it failed. It is a mains node that has not been heard from in ${silentH}h${sweep}.`
+            : `${node.name} is a mains node that has not been heard from in ${silentH}h${sweep}. The driver has not marked it Dead, because it does so only when a transmission it attempted fails. Silence this long on a device that never sleeps is the earlier signal.`,
+        };
+        if (dead) quietToDown = { key: qk, sym };
+        else out.push(sym);
       }
     }
 
@@ -1105,13 +1137,25 @@ export function detectSymptoms(input: DetectInput, state: SymptomState): Symptom
         if (e != null && atStart) e.start = true;
         if (since == null && e?.latched === true) since = e.since;
       }
+      // The shown quiet-node held above is handed to node-down on the tick
+      // node-down is raised (v0.82.0 review): dropped then, and told, so the
+      // Log says so instead of "cleared". Until then it stays shown.
+      if (quietToDown != null) {
+        if (since != null) {
+          state.delete(quietToDown.key);
+          input.handedOver?.(quietToDown.key, 'node-down');
+          state.get(nk)!.handedSince = quietToDown.sym.sinceMs;
+        } else out.push(quietToDown.sym);
+      }
       if (since != null) {
         state.get(nk)!.latched = true;
         breaching = true;
         // Dead time only: an Unknown stretch is no reading (v0.79.3).
         const downFor = Math.max(0, Math.round(((noReading ? state.get(nk)!.lastSeen : now) - since) / 60_000));
+        const handedSince = state.get(nk)!.handedSince;
         out.push({
           kind: 'node-down', nodeId: id, severity: 'crit', sinceMs: since, basis: 'measured',
+          ...(handedSince != null ? { problemSinceMs: handedSince } : {}),
           evidence: [{ label: 'driver status', value: noReading ? `Unknown now; Dead for ${downFor}m before` : `Dead for ${downFor}m` }],
           narrative: noReading
             ? `${node.name} read Dead for ${downFor} min and its status is now Unknown, which is no reading: the node-down stays raised until the node reads Alive, Awake or Asleep.`
@@ -1657,7 +1701,34 @@ export function detectSymptoms(input: DetectInput, state: SymptomState): Symptom
   const threshold = wasMeshActive ? MESH_RELEASE_FRACTION : MESH_ACTIVE_FRACTION;
   const meshBreach =
     activeNodes.length >= MESH_MIN_ACTIVE && degradedActive >= MESH_MIN_DEGRADED && frac >= threshold;
-  const meshSince = dwell(state, meshKey, meshBreach && !controllerEvent, now);
+  // A SHOWN mesh-interference whose breach goes on while controller-degraded
+  // is matured is HELD (v0.82.0 review): not shown, as the ladder shows one
+  // mesh-scoped event at a time, but live for the Log and the episode, with
+  // its since kept. Its breach is still judged on every tick, against the
+  // release fraction; once it ends the key goes (a real end, logged cleared).
+  // Reset, it was logged "cleared" while the breadth that raised it went on,
+  // and raised afresh five minutes after the controller event. A dwell still
+  // arming is reset as before: no mesh event starts under one.
+  // On the tick the controller event ends, the breadth it held through is
+  // judged afresh: the serial fault outranks it as a cause, so the hold
+  // proves nothing about it. At the raise line it is shown again at once,
+  // from its first since. Under the raise line but over the release line it
+  // is neither raised nor ended: the key goes as withdrawn unjudged
+  // (`heldExpired`), not cleared. Under the release line it has ended.
+  const meshEntry = state.get(meshKey);
+  const meshShown = meshEntry != null && meshEntry.lastSeen - meshEntry.since >= DWELL_MS;
+  const meshRaise = meshBreach && frac >= MESH_ACTIVE_FRACTION;
+  let meshSince: number | null = null;
+  if (controllerEvent && meshBreach && meshShown) {
+    dwell(state, meshKey, true, now);
+    meshEntry.held = true;
+  } else if (!controllerEvent && meshEntry?.held === true && meshBreach && !meshRaise) {
+    state.delete(meshKey);
+    input.heldExpired?.(meshKey);
+  } else {
+    meshSince = dwell(state, meshKey, meshBreach && !controllerEvent, now);
+    if (meshSince != null) delete state.get(meshKey)!.held;
+  }
 
   let meshEventId: string | null = controllerEvent;
   if (meshSince != null) {
@@ -1686,10 +1757,23 @@ export function detectSymptoms(input: DetectInput, state: SymptomState): Symptom
   // single likely cause, not each node individually. Requiring the repeater to be
   // NON-degrading is the sharp signal: a repeater that is itself failing already
   // shows its own card, and the interesting case is the SILENT shared dependency.
-  // Suppressed entirely while a mesh/controller event owns the story.
-  const edgeReps = new Set<number>(); // repeater ids that head a matured cluster this tick
+  // Not shown while a mesh/controller event owns the story. A cluster already
+  // SHOWN is still judged then, and HELD while it keeps its quorum (v0.82.0
+  // review): live for the Log and its episode, its since kept, shown again at
+  // once when the event ends. Deleted, it was logged "cleared" though its
+  // members were unchanged and still breaching, and raised afresh five minutes
+  // after the event. No cluster starts or matures under an event: only the
+  // shown ones compete for members then, and an arming one is dropped. A held
+  // one is judged on its members alone: its head degrading too belongs to the
+  // event (in a mesh-wide RF event the head is as likely to degrade as any
+  // node), so the head-healthy gate applies again on the tick the event ends.
+  const edgeShown = (rep: number): boolean => {
+    const e = state.get(key(rep, 'edge-cluster'));
+    return e != null && e.lastSeen - e.since >= DWELL_MS;
+  };
+  const edgeReps = new Set<number>(); // repeater ids that head a cluster judged at quorum this tick
   const edgeClusters: { rep: number; repName: string; key: string; members: number[]; since: number }[] = [];
-  if (!meshEventId) {
+  {
     const nodeById = new Map(nodes.map((n) => [n.nodeId, n] as const));
     // repeater id → degrading downstream member node ids that route through it.
     const byRepeater = new Map<number, Set<number>>();
@@ -1703,7 +1787,7 @@ export function detectSymptoms(input: DetectInput, state: SymptomState): Symptom
       for (const r of reps) {
         if (r === node.nodeId) continue; // never cluster a node under itself
         if (!nodeById.has(r) || nodeById.get(r)!.isController) continue; // head must be a known, non-controller node
-        if (degradingNow.get(r)) continue; // ← the head repeater must itself look healthy
+        if (degradingNow.get(r) && !(meshEventId && edgeShown(r))) continue; // ← the head repeater must itself look healthy (a held cluster's head: the event's)
         (byRepeater.get(r) ?? byRepeater.set(r, new Set()).get(r)!).add(node.nodeId);
       }
     }
@@ -1711,7 +1795,7 @@ export function detectSymptoms(input: DetectInput, state: SymptomState): Symptom
     // a node routed through two shared repeaters is credited to exactly ONE
     // cluster — never double-counted, double-subsumed, or double-carded.
     const candidates = [...byRepeater.entries()]
-      .filter(([, m]) => m.size >= EDGE_MIN_MEMBERS)
+      .filter(([rep, m]) => m.size >= EDGE_MIN_MEMBERS && (!meshEventId || edgeShown(rep)))
       .sort((a, b) => b[1].size - a[1].size || a[0] - b[0]);
     const claimed = new Set<number>();
     for (const [rep, memberSet] of candidates) {
@@ -1721,19 +1805,25 @@ export function detectSymptoms(input: DetectInput, state: SymptomState): Symptom
       const k = key(rep, 'edge-cluster');
       const since = dwell(state, k, true, now);
       edgeReps.add(rep);
-      if (since != null) edgeClusters.push({ rep, repName: nodeById.get(rep)?.name ?? `#${rep}`, key: k, members, since });
+      const e = state.get(k)!;
+      if (meshEventId) e.held = true;
+      else {
+        delete e.held;
+        if (since != null) edgeClusters.push({ rep, repName: nodeById.get(rep)?.name ?? `#${rep}`, key: k, members, since });
+      }
     }
   }
-  // Clear the dwell for any edge-cluster key that lost quorum, vanished, or was
-  // superseded by a mesh event this tick — else a stale `since` would let a
-  // re-formed cluster mature instantly (and the map would leak keys). A head
-  // OFF the roster cannot be gated (v0.82.0 review), but its members are on
-  // the roster and judged: its dwell is kept while at least EDGE_MIN_MEMBERS
-  // degrading nodes still route through it, so a roster blink of the head
-  // neither ends a live cluster nor re-arms it on return, and a quorum lost
-  // meanwhile ends it as it would with the head present. The data layer's
-  // eviction drops the key if the head never comes back. A mesh event still
-  // supersedes it.
+  // Clear the dwell for any edge-cluster key that lost quorum or vanished this
+  // tick, or was still arming when a mesh event held the clusters — else a
+  // stale `since` would let a re-formed cluster mature instantly (and the map
+  // would leak keys). A head OFF the roster cannot be gated (v0.82.0 review),
+  // but its members are on the roster and judged: its dwell is kept while at
+  // least EDGE_MIN_MEMBERS degrading nodes still route through it, so a roster
+  // blink of the head neither ends a live cluster nor re-arms it on return,
+  // and a quorum lost meanwhile ends it as it would with the head present.
+  // Under a mesh event only a shown one is kept, as with the head present: an
+  // arming one is dropped, so none matures across the event (v0.82.0 review).
+  // The data layer's eviction drops the key if the head never comes back.
   {
     const onRoster = new Set(nodes.map((n) => n.nodeId));
     const offRosterQuorum = (rep: number): boolean => {
@@ -1749,7 +1839,7 @@ export function detectSymptoms(input: DetectInput, state: SymptomState): Symptom
       if (!k.endsWith(EDGE_SUFFIX)) continue;
       const rep = Number(k.slice(0, -EDGE_SUFFIX.length));
       if (edgeReps.has(rep)) continue;
-      if (!meshEventId && !onRoster.has(rep) && offRosterQuorum(rep)) continue; // head off the roster, members still a quorum through it
+      if (!onRoster.has(rep) && offRosterQuorum(rep) && (!meshEventId || edgeShown(rep))) continue; // head off the roster, members still a quorum through it
       stale.push(k);
     }
     for (const k of stale) state.delete(k);
@@ -1828,16 +1918,21 @@ export function symptomaticNodes(symptoms: Symptom[]): Set<number> {
  * detector that would catch it next time.
  */
 /** Symptoms HELD (v0.76.0: s2-desync through a dark lane; v0.82.0:
- *  missed-replies while its 24 h window cannot be judged): not emitted — there
- *  is nothing to show — but still live, so the episode lifecycle and the
- *  activity log neither close them during the gap nor reopen them after it. */
-export function heldSymptoms(state: SymptomState): { key: string; nodeId: number; kind: SymptomKind }[] {
-  const out: { key: string; nodeId: number; kind: SymptomKind }[] = [];
+ *  missed-replies while its 24 h window cannot be judged, and, under a larger
+ *  event, a shown edge-cluster that keeps its quorum or a shown
+ *  mesh-interference whose breach goes on): not emitted — there is nothing to
+ *  show, or a larger event owns the story — but still live, so the episode
+ *  lifecycle and the activity log neither close them during the gap nor
+ *  reopen them after it. A mesh-scoped key (`mesh:`) has no node (null). */
+export function heldSymptoms(state: SymptomState): { key: string; nodeId: number | null; kind: SymptomKind }[] {
+  const out: { key: string; nodeId: number | null; kind: SymptomKind }[] = [];
   for (const [k, e] of state) {
     if (e.held !== true) continue;
     const i = k.indexOf(':');
-    const id = Number(k.slice(0, i));
-    if (Number.isInteger(id) && id > 0) out.push({ key: k, nodeId: id, kind: k.slice(i + 1) as SymptomKind });
+    const head = k.slice(0, i);
+    const id = Number(head);
+    if (head === 'mesh') out.push({ key: k, nodeId: null, kind: k.slice(i + 1) as SymptomKind });
+    else if (Number.isInteger(id) && id > 0) out.push({ key: k, nodeId: id, kind: k.slice(i + 1) as SymptomKind });
   }
   return out;
 }

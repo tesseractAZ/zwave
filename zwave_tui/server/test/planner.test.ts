@@ -280,6 +280,41 @@ test('the quiet-node ping card says the node is not marked Dead, never that no t
   assert.match(ping!.rationale, /^The node hasn’t communicated in a while, yet it is not marked Dead — silence is not proof of failure\./);
 });
 
+test('the quiet-node card on a node that now reads Dead is node-down\'s card in waiting: the Dead headline, a safe ping, the physical step, no silence-is-benign line (v0.82.0 review)', () => {
+  // A shown quiet-node stays shown while node-down arms on its node. The card
+  // had kept the quiet headline, priced the ping `caution` with a warning that
+  // it could mark the node Dead, and said silence is often not a fault, while
+  // node-down's card, a few minutes later, prices the same ping `safe`.
+  for (const ctx of [ON, OFF]) {
+    const down = planFor(sym('node-down', { nodeId: 7, severity: 'crit' }), node(7, { status: NodeStatus.Dead }), ctx);
+    const p = planFor(sym('quiet-node', { nodeId: 7 }), node(7, { status: NodeStatus.Dead }), ctx);
+    assert.equal(p.headline, 'Node is quiet and now marked Dead — the driver proved it, a ping often revives it');
+    const ping = p.candidates.find((c) => c.action === 'ping');
+    assert.ok(ping, 'fixture guard: the plan offers a ping');
+    assert.equal(ping!.title, 'Ping the node');
+    assert.equal(ping!.cost, 'safe', 'priced as node-down prices it');
+    assert.match(ping!.rationale, /^The node hasn’t communicated in a while, and the driver now marks it Dead — a transmission to it failed and none has since succeeded\. That is a measured verdict, not an inference from silence\./);
+    assert.doesNotMatch(ping!.rationale, /not marked Dead|can itself mark the node Dead/);
+    assert.deepEqual(p.candidates.map((c) => c.title), ['Ping the node', 'Power-cycle the device, then exclude/re-include if it persists']);
+    assert.ok(p.candidates.every((c) => !/Silence is often not a fault/.test(c.rationale)), 'no silence-is-benign line');
+    assert.deepEqual(p.candidates[1], down.candidates[1], 'node-down\'s physical step, word for word');
+    assert.equal(ping!.blocked, down.candidates[0].blocked, 'gated as node-down\'s ping is');
+  }
+});
+
+test('the quiet-node card on a node that reads Unknown or Alive keeps the quiet card: not marked Dead, a consented ping (v0.82.0 review)', () => {
+  // Unknown is no reading: eligibility admits it, and the card must not say
+  // the driver marks the node Dead.
+  for (const status of [NodeStatus.Unknown, NodeStatus.Alive]) {
+    const p = planFor(sym('quiet-node', { nodeId: 7 }), node(7, { status }), ON);
+    assert.equal(p.headline, 'Node is quiet — confirm reachability before assuming a fault', String(status));
+    const ping = p.candidates.find((c) => c.action === 'ping');
+    assert.equal(ping?.cost, 'caution', String(status));
+    assert.match(ping!.rationale, /^The node hasn’t communicated in a while, yet it is not marked Dead — silence is not proof of failure\./, String(status));
+    assert.doesNotMatch(ping!.rationale, /now marks it Dead/, String(status));
+  }
+});
+
 test('missed-replies: power-cycle first (physical), the path second, re-interview blocked third, no ping, no rebuild (v0.82.0)', () => {
   for (const ctx of [ON, OFF]) {
     const p = planFor(sym('missed-replies', { nodeId: 7 }), node(7), ctx);
