@@ -53,8 +53,11 @@ instead.
   sends of each half-hour, or one whose every read misses after an earlier
   miss that day, raises only once its misses average 15 % per judged
   half-hour, which can take most of a day (in simulation, up to 19 to 22 hours
-  after the first miss with reads every 1 to 4 hours); and a node that only a
-  sweep of 8 hours or slower reads is never raised.
+  after the first miss with reads every 1 to 4 hours); a node that only a
+  sweep of 8 hours or slower reads is never raised; and a replacement the
+  add-on cannot tell from the old device (the same product, or one swapped
+  while the add-on was stopped) can show the old device's missed replies,
+  usually for 6 hours or more after the last one and for a day at most.
 - Severity warn. It opens no ledger episode of its own, so it queues no
   verification reads to a node whose replies to them go missing (another
   episode on the node can still owe some). It does not count toward a mesh
@@ -70,9 +73,11 @@ instead.
   counts those.
 - REMEDY shows three steps: a power-cycle, then the path, then a re-interview,
   blocked while replies go missing. The power-cycle step's first line is a
-  value refresh from the Actions menu, which shows at once whether replies
-  come back; on a read-only install it says the refresh needs write actions.
-  There is no ping and no rebuild.
+  value refresh from the Actions menu: its sends join the card's count at the
+  next engine tick, and the misses beside them rise only if replies still go
+  missing. The card itself stays until the evidence clears it. On a read-only
+  install the line says the refresh needs write actions. There is no ping and
+  no rebuild.
 - Its dwell state is not carried across a restart: after one, it comes back
   when the raise rule holds again.
 - The `missed-replies` share never rounds into a claim: `<1%` where a share
@@ -264,12 +269,20 @@ instead.
 - An open episode whose node is off the roster, or back on it and still being
   interviewed, stays open while the Log keeps its symptom, its ENGINE row
   reading `not judged — node off the roster` or `not judged — node being
-  interviewed`. Through 0.81.0 it entered its confirmation window, so a roster
-  blink read `confirming — symptom absent` with nothing having judged the
-  symptom ended.
+  interviewed` (`node just interviewed` until the registry load after its
+  ready has run), unless the symptom is still shown on the id. Through 0.81.0
+  it entered its confirmation window, so a roster blink read `confirming —
+  symptom absent` with nothing having judged the symptom ended.
+- That span counts neither as time the symptom was live nor for an action sent
+  in it. An episode open when its node comes back from a roster gap not ready
+  (a replacement) is `confounded`, credited to neither arm: it began on one
+  device and ends on another. Through 0.81.0 a ping of the healthy replacement
+  could be credited with ending the failed device's symptom, and with no
+  action its end counted as a self-heal.
 - ENGINE's LEDGER — LIVE calls an empty ledger the healthy steady state only
-  while no symptom is shown; otherwise it reads `○ no open episodes — no live
-  symptom has one; see REMEDY.`
+  while no symptom is shown and auto-ping has given up on no node; otherwise it
+  reads `○ no open episodes — no live symptom has one; see REMEDY.`, or `○ no
+  open episodes — see REMEDY.`
 
 ### Changed — DETAIL
 
@@ -355,13 +368,15 @@ instead.
   drops what it held for it (the episode, its attempts and give-up, the miss
   streak, the kill and revival history) at its next tick: an eviction, a
   device swap Home Assistant shows at a registry load, a replacement back on
-  the id not ready after a roster poll missed it, a home-id change (every
-  node of the old network) and a `removeFailed` from the TUI that succeeded,
-  once a roster poll no longer lists the node. Through 0.81.0 a swap reset
-  auto-ping only through the gap of the replacement, when the gap spanned an
-  auto-ping tick. A node excluded or removed outside the TUI keeps its summons
-  until the tick after its eviction, 5 to 6 minutes after it left the roster
-  while the roster polls succeed, where 0.81.0 dropped it at the next tick.
+  the id not ready after a roster poll missed it (one back Dead whose id was
+  not ready before the gap either may be the same device, never interviewed,
+  and keeps its outage and summons), a home-id change (every node of the old
+  network) and a `removeFailed` from the TUI that succeeded, once a roster
+  poll no longer lists the node. Through 0.81.0 a swap reset auto-ping only
+  through the gap of the replacement, when the gap spanned an auto-ping tick.
+  A node excluded or removed outside the TUI keeps its summons until the tick
+  after its eviction, 5 to 6 minutes after it left the roster while the roster
+  polls succeed, where 0.81.0 dropped it at the next tick.
 - The degraded alarm's node-down hold forgot a counted `node-down` on any
   engine tick that did not list it, and the engine does not judge a node off
   the roster. A blink during the first attempt after a pause on automatic

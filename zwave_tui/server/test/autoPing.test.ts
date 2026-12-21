@@ -479,7 +479,7 @@ test('with the data layer\'s departures wired, a node off the roster is kept unt
     r.depart(7);
     await r.at(242);
     assert.equal(r.n7(), undefined);
-    const said = 'auto-ping: node 7 forgotten — the data layer handed it over as gone (evicted, replaced or filed as another device, removed, or on another network); its summons ends';
+    const said = 'auto-ping: node 7 forgotten — the data layer handed it over as gone (evicted, replaced or filed as another device, back not ready after a poll missed it, removed, or on another network); its summons ends';
     assert.deepEqual(r.lines.filter((l) => /forgotten/.test(l)), [`242 info ${said}`]);
     assert.deepEqual(r.stdout.filter((l) => /forgotten/.test(l)), [`242 ${said}`], 'on the container log too');
   } finally { r.h.stop(); }
@@ -506,13 +506,13 @@ test('with no departures wired, the runner forgets a node off the roster past RO
     early.set(null);
     await early.at(4);
     assert.deepEqual(early.lines.filter((l) => /forgotten/.test(l)),
-      ['4 info auto-ping: node 7 forgotten — the data layer handed it over as gone (evicted, replaced or filed as another device, removed, or on another network); its Dead episode ends']);
+      ['4 info auto-ping: node 7 forgotten — the data layer handed it over as gone (evicted, replaced or filed as another device, back not ready after a poll missed it, removed, or on another network); its Dead episode ends']);
   } finally { early.h.stop(); }
   // A Dead episode with one attempt spent, handed over on the roster (a
   // device swap), and one that goes off the listening list. A reading other
   // than Dead ends it with no line: the node was not forgotten.
   for (const [how, want] of [
-    ['swap', '16 info auto-ping: node 7 forgotten — the data layer handed it over as gone (evicted, replaced or filed as another device, removed, or on another network); its Dead episode ends (attempt 1/3)'],
+    ['swap', '16 info auto-ping: node 7 forgotten — the data layer handed it over as gone (evicted, replaced or filed as another device, back not ready after a poll missed it, removed, or on another network); its Dead episode ends (attempt 1/3)'],
     ['flags', '16 info auto-ping: node 7 forgotten — it no longer reads as a listening node; its Dead episode ends (attempt 1/3)'],
     ['alive', null],
     ['unknown', null],

@@ -1260,8 +1260,9 @@ class ZwaveDataImpl implements ZwaveData {
    *  before the span, so that is where its live time ends, and an action sent
    *  since is not what ended it. Dropped when the symptom is live again. */
   private readonly unjudgedSince = new Map<string, { at: number; why: Unjudged }>();
-  /** nodeId → the start of the node-down the last engine tick no longer
-   *  raises, as it was served (v0.82.0 review). See `nodeDownSince`. */
+  /** nodeId → the start of each node-down raised before the last engine tick,
+   *  as it was served until then (v0.82.0 review), shown or its node off the
+   *  roster. See `nodeDownSince`. */
   private readonly endedDownSince = new Map<number, number>();
   /**
    * Nodes owed verification probes, and how many are still owed (v0.36).
@@ -1962,6 +1963,13 @@ class ZwaveDataImpl implements ZwaveData {
         }
       }
     }
+    // The raised node-downs as `nodeDownSince` served them until this tick. Read
+    // from the dwells, not from the symptoms shown (v0.82.0 review): one whose
+    // node is off the roster is kept, not shown.
+    this.endedDownSince.clear();
+    for (const [k, e] of this.symptomState) {
+      if (e.latched === true && k.endsWith(':node-down')) this.endedDownSince.set(Number(k.slice(0, k.indexOf(':'))), e.handedSince ?? e.since);
+    }
     const symptoms = detectSymptoms(
       {
         now,
@@ -2003,8 +2011,6 @@ class ZwaveDataImpl implements ZwaveData {
       },
       this.symptomState,
     );
-    this.endedDownSince.clear();
-    for (const s of this.lastSymptoms) if (s.kind === 'node-down' && s.nodeId != null) this.endedDownSince.set(s.nodeId, s.problemSinceMs ?? s.sinceMs);
     this.lastSymptoms = symptoms;
     this.missedReplyRatedIds = mrRated;
     this.lastNodeDownHeld = this.nodeDownHold.judge(symptoms, this.autoPingState(), now);
@@ -2060,9 +2066,11 @@ class ZwaveDataImpl implements ZwaveData {
     // had ended on a judged tick, so its window runs on.
     const waiting = (this.outcomes?.openEpisodes() ?? [])
       .filter((ep) => !this.pendingResolve.has(ep.key) && notJudged(ep.key, ep.nodeId, ep.kind));
-    // A symptom shown or held is live, judged or not (a replacement raises one
-    // of the failed device's keys itself), so its mark goes below.
-    const liveKeys = new Set([...held.map((h) => h.key), ...symptoms.map((s) => `${s.nodeId ?? 'mesh'}:${s.kind}`)]);
+    // A symptom shown on the id is live, so its mark goes below: the device on
+    // it raises it, or its detector still reads the failed device's samples. A
+    // HELD one is not: an edge cluster is never waiting, and s2-desync's flag,
+    // its node not judged, is what the last judged tick left.
+    const liveKeys = new Set(symptoms.map((s) => `${s.nodeId ?? 'mesh'}:${s.kind}`));
     for (const ep of waiting) {
       const n = this.lastNodes.find((x) => x.nodeId === ep.nodeId);
       this.unjudgedSince.set(ep.key, { at: this.unjudgedSince.get(ep.key)?.at ?? now, why: n == null ? 'off-roster' : n.ready ? 'registry' : 'interview' });
@@ -3687,13 +3695,14 @@ class ZwaveDataImpl implements ZwaveData {
         // object, or a node added on the id (a replacement), which is another.
         // Both are re-subscribed (rearmNodeFeeds); for the same object that is
         // one more subscribe and release.
-        if (readyWas === true && !n.ready) {
-          this.markFeedSuspect(n.nodeId);
-          // Removed by the operator, and no poll saw the id off the roster
-          // (v0.82.0 review): this is the device included on it since. The
-          // mark, left standing, made a departure of its first roster blink.
-          if (this.removedNodes.delete(n.nodeId)) this.departedNodes.add(n.nodeId);
-        }
+        if (readyWas === true && !n.ready) this.markFeedSuspect(n.nodeId);
+        // Removed by the operator, and no poll saw the id off the roster
+        // (v0.82.0 review). Only a failed node can be removed, so an id that
+        // reads anything but Dead is the device included on it since; handing
+        // the old one over is right on a reading older than the removal too.
+        // The mark, left standing, made a departure of the new device's first
+        // roster blink.
+        if (n.status !== NodeStatus.Dead && this.removedNodes.delete(n.nodeId)) this.departedNodes.add(n.nodeId);
         if (n.ready && this.prevReady.get(n.nodeId) === false) this.readyLoadHeld = true;
         this.prevReady.set(n.nodeId, n.ready);
       }
@@ -3735,7 +3744,14 @@ class ZwaveDataImpl implements ZwaveData {
             // the replacement's routed reads and headed its summons. A Dead
             // node that was not ready before the gap either may be the same
             // one, never interviewed, so it keeps its outage and its summons.
-            if (this.readyAtLoss.has(id) || this.prevStatus.get(id) !== NodeStatus.Dead) this.departedNodes.add(id);
+            if (this.readyAtLoss.has(id) || this.prevStatus.get(id) !== NodeStatus.Dead) {
+              this.departedNodes.add(id);
+              // Nor is an episode that began on one device and ends on another
+              // evidence for an action or for a self-heal (v0.82.0 review): a
+              // ping of the healthy replacement was credited with ending the
+              // failed device's symptom, its last samples still in the window.
+              for (const ep of this.outcomes?.openEpisodes() ?? []) if (ep.nodeId === id) this.outcomes?.markConfounded(id, ep.kind);
+            }
           }
           this.missingSince.delete(id);
           this.readyAtLoss.delete(id);

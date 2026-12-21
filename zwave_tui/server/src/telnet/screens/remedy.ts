@@ -518,8 +518,8 @@ function symptomBlock(sym: Symptom, now: number, W: number, nameOf: (id: number)
     const conf = ledger.confounded(sym.kind);
     if (conf > 0) {
       rows.push(tally([
-        `○ ${conf} confounded — credited to neither arm (a death, remediation or probe re-route during or just before the episode)`,
-        `○ ${conf} confounded — credited to neither arm (a death, remediation or probe re-route)`,
+        `○ ${conf} confounded — credited to neither arm (a death, replacement, remediation or probe re-route during or just before the episode)`,
+        `○ ${conf} confounded — credited to neither arm (a death, replacement, remediation or probe re-route)`,
         `○ ${conf} confounded — credited to neither arm`,
         `○ ${conf} confounded`,
       ]));
@@ -868,10 +868,10 @@ export function renderRemedy(ctx: ScreenCtx): string[] {
     const para = (lines: string[]): string[] => (lines.every((l) => visLen(l) <= W)
       ? lines
       : wrapWords(lines.map((l) => l.trim()).join(' '), Math.max(8, W - 4)).map((l) => '    ' + l));
-    // The ledger's open episodes belong to every no-symptom state that has
-    // judged symptoms or lists a summons, not just the green one (v0.46.0). An
-    // episode in its confirmation window has no live symptom by construction,
-    // so any empty state can be hiding one. (The learning state draws none.)
+    // The ledger's open episodes belong to every no-symptom state but three
+    // (engine disabled, no roster, learning, which draw none), not just the
+    // green one (v0.46.0). An episode in its confirmation window has no live
+    // symptom by construction, so any empty state can be hiding one.
     // Gating this on FULL coverage put it behind a gate this mesh cannot
     // pass — see the partial-coverage branch below. Defined here, above the
     // branches, so the controller-only state draws it too (v0.82.0 review: a

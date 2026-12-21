@@ -1693,7 +1693,7 @@ export function startAutoPing(o: AutoPingRunnerOptions): {
       // On the roster as a ping candidate and not handed over: it no longer
       // reads Dead, which ends an outage as it always has.
       if (!handed.has(id) && n != null && isPingCandidate(n)) continue;
-      const why = handed.has(id) ? 'the data layer handed it over as gone (evicted, replaced or filed as another device, removed, or on another network)'
+      const why = handed.has(id) ? 'the data layer handed it over as gone (evicted, replaced or filed as another device, back not ready after a poll missed it, removed, or on another network)'
         // Off the roster, only a runner with no departures wired gets here: an
         // id `handedOver` times out lost its outage at the hand-over.
         : n == null ? `off the roster for over ${Math.round(ROSTER_DEPART_MS / 60_000)}m`

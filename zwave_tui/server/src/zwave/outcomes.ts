@@ -368,7 +368,8 @@ export interface OutcomeStore {
   /** Scoreable no-action closures whose node died or was remediated
    *  mid-episode (v0.40) — credited to neither arm. */
   confounded(kind: SymptomKind): number;
-  /** Mark the open episode confounded: its node went Dead while the episode
+  /** Mark the open episode confounded: its node went Dead, or came back from a
+   *  roster gap as another node object (v0.82.0 review), while the episode
    *  was open (v0.40). The data layer owns node status; the ledger cannot see
    *  it. The unattributed-action path marks itself inside recordAction. */
   markConfounded(nodeId: number | null, kind: SymptomKind): void;
@@ -1328,7 +1329,7 @@ export function createOutcomeStore(opts: OutcomeStoreOptions = {}): OutcomeStore
         : ep.transient
         ? ' (transient — degraded state ended before its evidence floor)'
         : ep.confounded && ep.verdict !== 'unverifiable' && ep.verdict !== 'refused-misdiagnosis'
-          ? ' (confounded — the node died, was remediated, was re-routed by our own probe, or the checks were paused mid-episode; credited to neither arm)'
+          ? ' (confounded — the node died, was remediated, was re-routed by our own probe or may have been replaced, or the checks were paused mid-episode; credited to neither arm)'
           : '';
       const liveM = Math.round(((resolveOpts?.absentSinceMs ?? resolvedMs) - (ep.dwellStartMs ?? ep.onsetMs - DWELL_MS)) / 60_000);
       const who = ep.trial != null

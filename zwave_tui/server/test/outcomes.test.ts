@@ -1073,7 +1073,7 @@ test('a skipped (confirmation-window) action CONFOUNDS the episode — no contro
   assert.equal(o.confounded('rtt-degraded'), 1, 'counted as confounded');
   assert.equal(o.baseRate('rtt-degraded'), null, 'and the control arm gained nothing');
   const line = logged.find((l) => /episode 57:rtt-degraded/.test(l));
-  assert.match(line!, /\(confounded — the node died, was remediated, was re-routed by our own probe, or the checks were paused mid-episode; credited to neither arm\)/,
+  assert.match(line!, /\(confounded — the node died, was remediated, was re-routed by our own probe or may have been replaced, or the checks were paused mid-episode; credited to neither arm\)/,
     `the closure names the confound: ${line}`);
 });
 
