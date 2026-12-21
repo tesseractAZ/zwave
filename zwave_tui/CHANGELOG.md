@@ -286,8 +286,8 @@ instead.
   unfinished`, `node just interviewed` (until the registry load after its ready
   has run) or `node back on the roster` (until the next engine tick), unless
   the symptom is still shown on the id, was held by its own detector at the
-  last engine tick (until the next), or is an edge cluster the node heads,
-  which is judged on its members. Through 0.81.0 it entered its confirmation
+  last engine tick on a node that tick judged (until the next), or is an edge
+  cluster the node heads, which is judged on its members. Through 0.81.0 it entered its confirmation
   window, so a roster blink read `confirming — symptom absent` with nothing
   having judged the symptom ended.
 - That span counts neither as time the symptom was live nor for an action sent
