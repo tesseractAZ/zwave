@@ -513,12 +513,13 @@ export function renderEngine(ctx: ScreenCtx): string[] {
       '○ no open episodes — no engine tick since start.',
       '○ no open episodes.',
     ])));
-  } else if (open.length === 0 && (data.symptoms().length > 0 || (ap?.nodes ?? []).some((n) => n.gaveUp || n.launchGaveUp))) {
+  } else if (open.length === 0 && (data.symptoms().length > 0 || (ap?.nodes ?? []).some((n) => n.gaveUp || n.launchGaveUp) || (data.unshownSymptoms?.() ?? []).length > 0)) {
     // Not the healthy steady state while a symptom is shown (v0.82.0 review):
     // node-down, missed-report, repeated-frames and missed-replies open no
     // episode, nor does any kind on a node no lane may probe. Nor while
     // auto-ping holds a summons, which it keeps for a node off the roster, no
-    // symptom of which is shown.
+    // symptom of which is shown; nor while the Log holds a symptom open that
+    // is not shown.
     push('  ' + c.grey(pick(view.cols - 2, [
       ...(data.symptoms().length > 0 ? ['○ no open episodes — no live symptom has one; see REMEDY.'] : []),
       '○ no open episodes — see REMEDY.',

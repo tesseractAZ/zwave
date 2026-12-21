@@ -15,6 +15,7 @@ import { frame, fieldStrip, shedLine, wrapWords } from '../chrome';
 import { planFor, type PlanCandidate } from '../../zwave/planner';
 import { summonsHeadline } from '../../zwave/recommendation';
 import type { AutoPingNodeState } from '../../zwave/autoPing';
+import type { UnshownSymptom } from '../../zwave/zwaveData';
 import { wilsonLower, metricOf } from '../../zwave/outcomes';
 import { RTT_CEILING_MS } from '../../zwave/symptoms';
 
@@ -301,6 +302,8 @@ interface Ledger {
   laneLive: boolean;
   /** The dead-node ladder's per-node state; empty with no runner (v0.79.9). */
   apNodes: () => readonly AutoPingNodeState[];
+  /** A missed-replies card is shown on this node (v0.82.0 review). */
+  repliesMissing: (nodeId: number | null) => boolean;
 }
 
 /**
@@ -604,7 +607,7 @@ function symptomBlock(sym: Symptom, now: number, W: number, nameOf: (id: number)
   // inline (⊘). Only the top candidate carries a rationale line, so a screenful of
   // symptoms stays readable without scrolling.
   if (sym.subsumedBy == null) {
-    const plan = planFor(sym, sym.nodeId != null ? nodeOf(sym.nodeId) : undefined, { writeActions, efficacyFor });
+    const plan = planFor(sym, sym.nodeId != null ? nodeOf(sym.nodeId) : undefined, { writeActions, efficacyFor, repliesMissing: ledger.repliesMissing(sym.nodeId) });
     // A LADDER THAT SPENT ITS ATTEMPTS (v0.79.9). The planner's node-down
     // headline says a ping often revives the node: true before the ladder
     // runs, false once it gave up. The HA sensor's summons says what the
@@ -773,9 +776,19 @@ function bandLabel(eng: { band: number; bands: number }, compact = false): strin
   return compact ? `${from}–${from + width}h` : `the ${hh(from)}–${hh(from + width)} band`;
 }
 
-/** Which of REMEDY's eight no-symptom states the body rendered (v0.52.0;
- *  not-judged, controller-only and summons v0.82.0). */
-type EmptyState = 'disabled' | 'no-nodes' | 'controller-only' | 'not-judged' | 'summons' | 'learning' | 'partial' | 'clear';
+/** Why a symptom the Log holds open is not shown, in REMEDY's words. */
+const UNSHOWN_TEXT: Record<UnshownSymptom['why'], string> = {
+  'off-roster': 'off the roster',
+  interview: 'being interviewed',
+  registry: 'just interviewed',
+  held: 'cannot be judged now',
+};
+/** Rows of them REMEDY draws before it counts the rest. */
+const UNSHOWN_ROWS = 8;
+
+/** Which of REMEDY's nine no-symptom states the body rendered (v0.52.0;
+ *  not-judged, controller-only, summons and unended v0.82.0). */
+type EmptyState = 'disabled' | 'no-nodes' | 'controller-only' | 'not-judged' | 'summons' | 'unended' | 'learning' | 'partial' | 'clear';
 
 /** Total by construction: a new EmptyState fails the typecheck until it is
  *  given a token, rather than quietly inheriting "all clear". */
@@ -786,6 +799,7 @@ const EMPTY_TOKEN: Record<EmptyState, string> = {
   'no-nodes': 'no roster',
   'not-judged': 'not judged yet',
   summons: 'needs a human',
+  unended: 'not seen to end',
   learning: 'learning',
   partial: 'no symptoms · partial coverage',
 };
@@ -820,6 +834,7 @@ export function renderRemedy(ctx: ScreenCtx): string[] {
     verifyHeld: (nodeId) => data.verifyHeld?.(nodeId) ?? false,
     laneLive: autonomous,
     apNodes: () => data.autoPingState?.()?.nodes ?? [],
+    repliesMissing: (nodeId) => nodeId != null && symptoms.some((s) => s.kind === 'missed-replies' && s.nodeId === nodeId),
   };
   // Summons no card shows (v0.82.0 review), as the sensor names them: `kept`
   // stand. `back` are nodes the roster reads Alive, Awake or Asleep, the
@@ -828,7 +843,7 @@ export function renderRemedy(ctx: ScreenCtx): string[] {
   // needs no human.
   const downCards = new Set(symptoms.filter((s) => s.kind === 'node-down').map((s) => s.nodeId));
   const uncarded = ledger.apNodes().filter((n) => (n.gaveUp || n.launchGaveUp) && !downCards.has(n.nodeId));
-  const answers = (n: AutoPingNodeState): boolean => {
+  const answers = (n: { nodeId: number }): boolean => {
     const st = nodeOf(n.nodeId)?.status;
     return st === NodeStatus.Alive || st === NodeStatus.Awake || st === NodeStatus.Asleep;
   };
@@ -836,6 +851,25 @@ export function renderRemedy(ctx: ScreenCtx): string[] {
   const kept = uncarded.filter((n) => !answers(n));
   const keptRows = (n: AutoPingNodeState, lead: string): string[] =>
     keptSummonsRows(n, nodeOf(n.nodeId)?.name ?? data.nodeName?.(n.nodeId) ?? `Node ${n.nodeId}`, nodeOf(n.nodeId) != null, now, W, lead, '      ');
+
+  // Symptoms the Log holds open that no card shows (v0.82.0 review): held, or
+  // on a node the engine did not judge. The list is the last tick's, so a
+  // node-down whose node answers now is left out, as its summons is above; a
+  // kept summons' own rows stand for its node-down.
+  const unshown = (data.unshownSymptoms?.() ?? [])
+    .filter((u) => u.kind !== 'node-down' || u.nodeId == null || !(answers({ nodeId: u.nodeId }) || kept.some((n) => n.nodeId === u.nodeId)))
+    .sort((a, b) => (a.nodeId ?? 0) - (b.nodeId ?? 0) || a.kind.localeCompare(b.kind));
+  const unshownRows = (): string[] => {
+    const rows = unshown.slice(0, UNSHOWN_ROWS).map((u) => {
+      const why = u.why === 'off-roster' && u.nodeId != null && nodeOf(u.nodeId) != null ? 'back, not judged yet' : UNSHOWN_TEXT[u.why];
+      const id = u.nodeId == null ? 'MESH' : `#${u.nodeId}`;
+      const name = u.nodeId == null ? '' : ` ${nodeOf(u.nodeId)?.name ?? data.nodeName?.(u.nodeId) ?? `Node ${u.nodeId}`}`;
+      const forms = [`    ${id}${name} — ${u.kind} (${why})`, `    ${id} — ${u.kind} (${why})`, `    ${id} — ${u.kind}`];
+      return clipWords(forms.find((f) => visLen(f) <= W) ?? forms[forms.length - 1], W);
+    });
+    if (unshown.length > UNSHOWN_ROWS) rows.push(clipWords(`    … and ${unshown.length - UNSHOWN_ROWS} more`, W));
+    return rows;
+  };
 
   /**
    * Which empty state the body actually rendered — so the title rule agrees
@@ -862,8 +896,8 @@ export function renderRemedy(ctx: ScreenCtx): string[] {
     // than the terminal (v0.80.0): kept line for line where every line fits,
     // so the familiar text is unchanged, and word-wrapped otherwise — at 40
     // columns the all-clear's first line was cut blind, and at 60 the
-    // disabled and no-nodes paragraphs were. Each of the seven empty states'
-    // paragraphs goes through it, and the two-line ceiling note; the one-line
+    // disabled and no-nodes paragraphs were. Every empty state's
+    // paragraphs go through it, and the two-line ceiling note; the one-line
     // notes pick from ladders of their own.
     const para = (lines: string[]): string[] => (lines.every((l) => visLen(l) <= W)
       ? lines
@@ -884,9 +918,9 @@ export function renderRemedy(ctx: ScreenCtx): string[] {
       const n = openEps.length;
       const plural = n === 1 ? '' : 's';
       // Nor "scoring" an episode nothing is judging (v0.82.0 review): its node
-      // is off the roster or being interviewed, ENGINE's row reads "not
-      // judged", and it is in no confirmation window, so this line called it
-      // scored and gave no reason for the one it left out of the count.
+      // is off the roster, or not judged since it came back; ENGINE's row reads
+      // "not judged", and it is in no confirmation window, so this line called
+      // it scored and gave no reason for the one it left out of the count.
       const idle = openEps.filter((e) => e.unjudged != null).length;
       const held = (window: string): string => {
         const parts = [...(confirming > 0 ? [`${confirming} ${window}`] : []), ...(idle > 0 ? [`${idle} not judged`] : [])];
@@ -894,7 +928,6 @@ export function renderRemedy(ctx: ScreenCtx): string[] {
       };
       const long = held('in the confirmation window');
       const short = held('confirming');
-      const least = `    ◷ ${n} open, ${idle > 0 ? `${idle} not judged` : `${confirming} confirming`} — ENGINE.`;
       // SHEDS PROSE, NEVER THE TWO LOAD-BEARING TOKENS (v0.55.0): the
       // confirming count, and the pointer to the screen that holds the
       // episodes. Built at 120 columns and never rendered at the modal 80,
@@ -916,19 +949,20 @@ export function renderRemedy(ctx: ScreenCtx): string[] {
         `    ◷ ${n} open episode${plural}${short}; ${un} — see ENGINE.`,
         `    ◷ ${n} open episode${plural}${short}, ${unscored} unscoreable — see ENGINE.`,
         `    ◷ ${n} open${short}, ${unscored} unscoreable — ENGINE.`,
-        least,
+        ...(idle > 0 ? [`    ◷ ${n} open${short} — ENGINE.`] : []),
+        `    ◷ ${n} open, ${confirming} confirming — ENGINE.`,
       ] : idle > 0 ? [
         `    ◷ The ledger has ${n} open episode${plural}${long} — see ENGINE.`,
         `    ◷ The ledger has ${n} open episode${plural}${short} — see ENGINE.`,
         `    ◷ ${n} open episode${plural}${short} — see ENGINE.`,
         `    ◷ ${n} open${short} — ENGINE.`,
-        least,
+        `    ◷ ${n} open, ${confirming} confirming — ENGINE.`,
       ] : [
         `    ◷ The ledger is still scoring ${n} episode${plural}${long} — see ENGINE.`,
         `    ◷ The ledger is still scoring ${n} episode${plural}${short} — see ENGINE.`,
         `    ◷ Ledger scoring ${n} episode${plural}${short} — see ENGINE.`,
         `    ◷ Scoring ${n} episode${plural}${short} — ENGINE.`,
-        least,
+        `    ◷ ${n} open, ${confirming} confirming — ENGINE.`,
       ];
       return [c.grey(clipWords(forms.find((f) => f.length <= W) ?? forms[forms.length - 1], W))];
     };
@@ -940,7 +974,7 @@ export function renderRemedy(ctx: ScreenCtx): string[] {
         '    The symptom engine is not running on this install (no baselines',
         '    store configured), so nothing is being diagnosed.',
       ]).map((l) => c.grey(l)));
-    } else if (eng.total === 0 && kept.length === 0) {
+    } else if (eng.total === 0 && kept.length === 0 && unshown.length === 0) {
       // The engine is on and has nothing to be on ABOUT (v0.43.1). Every count
       // below is 0/0, which passes all three "fully graduated" comparisons —
       // so this used to render the green all-clear, asserting three graduated
@@ -1112,8 +1146,9 @@ export function renderRemedy(ctx: ScreenCtx): string[] {
         const k = kept.length;
         const needs = k === 1 ? 'needs' : 'need';
         // With no learned yardstick at all, "no symptoms" would describe the
-        // instrument, as the learning state below says of itself.
-        const but = eng.timeoutReady === 0 && eng.rttReady === 0 ? '' : 'No symptoms, but ';
+        // instrument, as the learning state below says of itself; and with one
+        // not seen to end it would be false.
+        const but = unshown.length > 0 || (eng.timeoutReady === 0 && eng.rttReady === 0) ? '' : 'No symptoms, but ';
         body.push(c.red(clipWords(pickHead([
           `    ✗ ${but}${k} node${k === 1 ? '' : 's'} ${needs} a human — no card shows ${k === 1 ? 'it' : 'them'}:`,
           `    ✗ ${but}${k} ${needs} a human:`,
@@ -1121,6 +1156,31 @@ export function renderRemedy(ctx: ScreenCtx): string[] {
         ]), W)));
         body.push('');
         for (const n of kept) body.push(...keptRows(n, '    '));
+        if (unshown.length > 0) body.push(c.grey('    Not shown, and not seen to end:'), ...unshownRows());
+        body.push(...backNote());
+        body.push(...episodeLine());
+      } else if (unshown.length > 0) {
+        empty = 'unended';
+        // A SYMPTOM NO CARD SHOWS THAT HAS NOT ENDED (v0.82.0 review). An empty
+        // list took a coverage state: `✓ All clear`, `no symptom is firing`,
+        // beside an onset with no end in the Log and ENGINE's `degraded —
+        // symptom live` or `not judged`, for as long as a hold lasts (a day for
+        // missed-replies). The counts stay: they are true of every state.
+        const k = unshown.length;
+        body.push(c.cyan(clipWords(pickHead([
+          `    ◷ No symptom is shown, but ${k} ${k === 1 ? 'has' : 'have'} not been seen to end:`,
+          `    ◷ None shown, but ${k} not seen to end:`,
+          `    ◷ ${k} not seen to end:`,
+        ]), W)));
+        body.push('');
+        body.push(...unshownRows());
+        body.push('');
+        body.push(...para([
+          `    ${k === 1 ? 'It was' : 'They were'} raised earlier and no end has been logged, so this is not`,
+          '    an all-clear.',
+        ]).map((l) => c.grey(l)));
+        if (eng.total > 0) body.push(fieldStrip(view, counts()));
+        body.push(...unmeasuredNote());
         body.push(...backNote());
         body.push(...episodeLine());
       } else if (eng.timeoutReady === 0 && eng.rttReady === 0) {

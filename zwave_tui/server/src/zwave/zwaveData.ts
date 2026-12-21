@@ -95,6 +95,10 @@ export interface OpenEpisodeSummary extends OpenEpisodeView {
  *  roster poll missed it and the device now on the id is being interviewed, or
  *  is, but the registry load that shows a swap has yet to run. */
 export type Unjudged = 'off-roster' | 'interview' | 'registry';
+
+/** A symptom the Log holds open that the last engine tick did not show, and
+ *  why: its node was not judged, or the detector holds it (v0.82.0 review). */
+export interface UnshownSymptom { nodeId: number | null; kind: SymptomKind; why: Unjudged | 'held' }
 import { computeInterference } from './interference';
 
 /**
@@ -583,6 +587,9 @@ export interface ZwaveData {
    *  holds its dwell, off the roster too (v0.82.0 review); null when none is
    *  raised. */
   nodeDownSince(nodeId: number): number | null;
+  /** The symptoms the Log holds open that the last engine tick did not show
+   *  (v0.82.0 review), each with why. */
+  unshownSymptoms(): UnshownSymptom[];
   /** A node's name: the roster's; else, for a node the data layer still holds
    *  off the roster, its own registry device's, or the one the roster last gave
    *  it when Home Assistant lists none (v0.82.0 review); null otherwise. */
@@ -1254,6 +1261,8 @@ class ZwaveDataImpl implements ZwaveData {
    *  because a Set cannot tell a `watch` that became `crit` from one that never
    *  moved, and cannot name the node when the symptom later clears. */
   private loggedSymptomKeys = new Map<string, LoggedSymptom>();
+  /** See unshownSymptoms. */
+  private lastUnshown: UnshownSymptom[] = [];
   /** M5 outcome LEDGER (learned efficacy vs the no-action control arm). */
   private readonly outcomes: OutcomeStore | null;
   /** Symptom key → first tick it went absent, for the confirmation-window before
@@ -2072,6 +2081,15 @@ class ZwaveDataImpl implements ZwaveData {
     const { next, events } = diffSymptomLog(this.loggedSymptomKeys, symptoms, unjudged, expired, handed);
     this.loggedSymptomKeys = next;
     for (const e of events) this.pushEvent('net', e.severity, 'symptom', e.nodeId, e.text);
+    // Why no judged tick shows a node's key: it is off the roster, or back and
+    // not judged yet.
+    const unjudgedWhy = (nodeId: number | null): Unjudged => {
+      const n = this.lastNodes.find((x) => x.nodeId === nodeId);
+      return n == null ? 'off-roster' : n.ready ? 'registry' : 'interview';
+    };
+    const shownKeys = new Set(symptoms.map((s) => `${s.nodeId ?? 'mesh'}:${s.kind}`));
+    this.lastUnshown = [...next].filter(([k]) => !shownKeys.has(k)).map(([k, was]) => ({ nodeId: was.nodeId, kind: was.kind,
+      why: notJudged(k, was.nodeId, was.kind) || (was.nodeId != null && !onRoster.has(was.nodeId)) ? unjudgedWhy(was.nodeId) : 'held' }));
     // M5: advance the outcome ledger's episode lifecycle off the same signal.
     // The ledger follows the Log (v0.82.0 review): an open episode whose symptom
     // is not judged this tick goes on, held. It entered its confirmation window
@@ -2083,14 +2101,10 @@ class ZwaveDataImpl implements ZwaveData {
     // it raises it, or its detector still reads the failed device's samples. A
     // HELD one is not: an edge cluster is never waiting, and s2-desync's flag,
     // its node not judged, is what the last judged tick left.
-    const liveKeys = new Set(symptoms.map((s) => `${s.nodeId ?? 'mesh'}:${s.kind}`));
-    for (const ep of waiting) {
-      const n = this.lastNodes.find((x) => x.nodeId === ep.nodeId);
-      this.unjudgedSince.set(ep.key, { at: this.unjudgedSince.get(ep.key)?.at ?? now, why: n == null ? 'off-roster' : n.ready ? 'registry' : 'interview' });
-    }
+    for (const ep of waiting) this.unjudgedSince.set(ep.key, { at: this.unjudgedSince.get(ep.key)?.at ?? now, why: unjudgedWhy(ep.nodeId) });
     this.updateEpisodes(symptoms, now, [...held, ...waiting]);
     const waitingKeys = new Set(waiting.map((ep) => ep.key));
-    for (const k of [...this.unjudgedSince.keys()]) if (liveKeys.has(k) || !(waitingKeys.has(k) || this.pendingResolve.has(k))) this.unjudgedSince.delete(k);
+    for (const k of [...this.unjudgedSince.keys()]) if (shownKeys.has(k) || !(waitingKeys.has(k) || this.pendingResolve.has(k))) this.unjudgedSince.delete(k);
     // Consumed by the confound guard inside updateEpisodes; one pass only.
     this.flapsThisTick.clear();
     this.measurementReroutes.clear();
@@ -3093,6 +3107,15 @@ class ZwaveDataImpl implements ZwaveData {
     return this.lastNodeDownHeld;
   }
 
+  /** The symptoms the Log holds open, an onset and no end, that the last engine
+   *  tick did not show (v0.82.0 review): held, or on a node it did not judge.
+   *  With one of these an empty symptom list is no all-clear. An eviction, a
+   *  device swap or a home-id change since the tick takes the Log's keys, and
+   *  these with them. */
+  unshownSymptoms(): UnshownSymptom[] {
+    return this.lastUnshown.filter((u) => this.loggedSymptomKeys.has(`${u.nodeId ?? 'mesh'}:${u.kind}`));
+  }
+
   /** When the problem behind a node's RAISED node-down began (v0.82.0
    *  review): the start of the shown quiet-node handed to it, else its own
    *  dwell start, as `problemSinceMs ?? sinceMs` of the symptom reads. Read
@@ -3643,7 +3666,6 @@ class ZwaveDataImpl implements ZwaveData {
       // statusSubbed gets none: it has no feed for the judge to read.
       if (this.statusSubbed.has(n.nodeId) && !heardSince) this.subStatus.set(n.nodeId, n.status);
       this.prevStatus.set(n.nodeId, n.status);
-      this.rosterName.set(n.nodeId, n.name);
     }
     this.rosterSentSeq = rosterSent;
     // Departed-node eviction (review): a node absent from the roster for 5+
@@ -3933,6 +3955,8 @@ class ZwaveDataImpl implements ZwaveData {
       nodes = ctrl.nodes.map((n) => this.buildNode(n)).sort((a, b) => a.nodeId - b.nodeId);
     }
     this.lastNodes = nodes;
+    // From the roster as published (v0.82.0 review): the load above can rename.
+    for (const n of nodes) this.rosterName.set(n.nodeId, n.name);
     this.lastController = this.buildController(ctrl);
     // Network-identity guard: the per-node stats + sparkline history are keyed
     // by numeric node id. If the controller's home_id changes, those ids now

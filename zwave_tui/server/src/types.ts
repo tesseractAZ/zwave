@@ -208,7 +208,7 @@ import type { DriverWsState, S2LaneFault, DriverLogWatch } from './zwave/driverW
 export type { DriverWsState } from './zwave/driverWsClient';
 import type { CoarseBucket } from './zwave/evidenceStore';
 export type { CoarseBucket } from './zwave/evidenceStore';
-import type { OpenEpisodeSummary } from './zwave/zwaveData';
+import type { OpenEpisodeSummary, UnshownSymptom } from './zwave/zwaveData';
 export type { AutoPingSnapshot, AutoPingNodeState } from './zwave/autoPing';
 export type { OpenEpisodeSummary } from './zwave/zwaveData';
 export type { Symptom, SymptomKind, Severity } from './zwave/symptoms';
@@ -577,6 +577,9 @@ export interface DataProvider {
    *  the engine keeps off the roster too (v0.82.0 review), or null. Optional
    *  so the screen fixtures need not grow it; absent, none is known. */
   nodeDownSince?(nodeId: number): number | null;
+  /** The symptoms the Log holds open that the last engine tick did not show
+   *  (v0.82.0 review). Optional, as nodeDownSince. */
+  unshownSymptoms?(): UnshownSymptom[];
   /** A node's name, off the roster too while the data layer still holds the
    *  node (v0.82.0 review), or null. Optional, as nodeDownSince. */
   nodeName?(nodeId: number): string | null;

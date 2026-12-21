@@ -187,7 +187,7 @@ function sevColor(ev: LogEvent): (s: string) => string {
 function nodeRef(nodeId: number | null, data: DataProvider): string {
   if (nodeId == null) return c.grey('— network');
   const n = data.nodeById(nodeId);
-  const name = n ? n.name : `node ${nodeId}`;
+  const name = n?.name ?? data.nodeName?.(nodeId) ?? `node ${nodeId}`;
   return c.cyan(`#${nodeId}`) + ' ' + c.white(name);
 }
 
@@ -292,7 +292,7 @@ function field(label: string, value: string, W: number): string {
 function deviceLine(nodeId: number | null, data: DataProvider): string {
   if (nodeId == null) return c.grey('network-wide (no associated node)');
   const n = data.nodeById(nodeId);
-  const name = n ? n.name : `node ${nodeId}`;
+  const name = n?.name ?? data.nodeName?.(nodeId) ?? `node ${nodeId}`;
   const area = n?.area ? c.grey(' · area ' + n.area) : '';
   const status = n ? c.grey(' · ' + n.statusLabel) : '';
   return c.cyan(`#${nodeId}`) + ' ' + c.white(name) + area + status;

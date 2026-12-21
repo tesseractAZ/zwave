@@ -69,7 +69,12 @@ export interface PlanContext {
   /** M5: learned efficacy lookup (from the outcome ledger). Optional — when
    *  absent, candidates carry no efficacy note (advisory reads as before). */
   efficacyFor?: (kind: SymptomKind, action: ActionKind) => Efficacy | null;
+  /** A missed-replies card is shown on the symptom's node (v0.82.0 review): it
+   *  blocks a re-interview, a fact about the node, so every card on it does. */
+  repliesMissing?: boolean;
 }
+
+const REPLIES_LOST = 'replies lost — an interview needs them';
 
 const REPEATER_RATIONALE =
   'A device far from the controller or behind an RF-hostile wall (metal, foil, stucco-over-lath) is an RF edge node. A mains-powered repeater on an interior path — or relocating the controller — is the physically correct fix. A route rebuild cannot repair a marginal link and can make it worse by discarding a working route.';
@@ -278,7 +283,7 @@ export function planFor(symptom: Symptom, node: NodeSnapshot | undefined, ctx: P
       candidates.push(mrLR
         ? { action: null, title: 'Close the distance or clear the obstruction (Long-Range is a direct link)', short: 'Close the distance or clear the obstruction', rationale: 'If a power-cycle does not bring the replies back, the link may be dropping them. A Long-Range node talks to the controller directly, so only distance, obstruction or the antenna placement can change that: move the device or the controller, or clear what sits between them.', basis: 'lore', cost: 'physical', blocked: null }
         : { action: null, title: 'If replies stay missing, check what sits between it and the controller', short: 'Then check what sits between it and the controller', rationale: 'If a power-cycle does not bring the replies back, check the link: a repeater on the way that is switched off or failing, a metal box, or distance can make a link fail one way. A mains device placed between this node and the controller strengthens it.', basis: 'lore', cost: 'physical', blocked: null });
-      candidates.push({ action: 'reInterview', title: 'Re-interview — not while replies go missing', rationale: 'An interview is a long run of requests that each need a reply. While replies go missing it stalls or ends with the device half-known, which is worse than now. Re-interview only after replies come back, and only if its values are wrong.', basis: 'source', cost: 'caution', blocked: 'replies lost — an interview needs them' });
+      candidates.push({ action: 'reInterview', title: 'Re-interview — not while replies go missing', rationale: 'An interview is a long run of requests that each need a reply. While replies go missing it stalls or ends with the device half-known, which is worse than now. Re-interview only after replies come back, and only if its values are wrong.', basis: 'source', cost: 'caution', blocked: REPLIES_LOST });
       break;
     }
 
@@ -292,7 +297,7 @@ export function planFor(symptom: Symptom, node: NodeSnapshot | undefined, ctx: P
     case 'chatty-device': {
       headline = 'Tune the device’s reporting — it is flooding the mesh';
       candidates.push({ action: null, title: 'Reduce its reporting (change-based, not timed) or re-include without S0', short: 'Reduce its reporting or re-include without S0', rationale: 'A device sending orders of magnitude more reports than the mesh median degrades everyone. Fix the cause: raise its reporting thresholds, prefer change-based over timed reports, and avoid S0 security on sensors (it triples the airtime). These are device-config changes, done in the Z-Wave JS UI.', basis: 'source', cost: 'physical', blocked: null });
-      candidates.push({ action: 'reInterview', title: 'Re-interview (after changing its config)', rationale: 'Re-reads the device’s capabilities and config — useful after you change its reporting parameters, not a fix on its own.', basis: 'source', cost: 'caution', blocked: gateExecutable(node, ctx) });
+      candidates.push({ action: 'reInterview', title: 'Re-interview (after changing its config)', rationale: 'Re-reads the device’s capabilities and config — useful after you change its reporting parameters, not a fix on its own.', basis: 'source', cost: 'caution', blocked: gateExecutable(node, ctx) ?? (ctx.repliesMissing === true ? REPLIES_LOST : null) });
       break;
     }
 

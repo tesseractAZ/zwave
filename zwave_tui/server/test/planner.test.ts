@@ -446,3 +446,12 @@ test('the ping of a quiet-node judged Dead is withheld where no probe may go: it
   assert.equal(ping(node(7, { battery: { level: 80, isLow: false } }))?.blocked, 'battery/FLiRS — probe skipped');
   assert.equal(ping(node(7, { status: NodeStatus.Dead }))?.blocked, null, 'control');
 });
+
+test('a chatty device\'s re-interview is blocked while its replies go missing, after the gates that always apply (v0.82.0 review)', () => {
+  const at = (ctx: Parameters<typeof planFor>[2], n: NodeSnapshot | undefined = node(7)) =>
+    planFor(sym('chatty-device', { nodeId: 7 }), n, ctx).candidates.find((c) => c.action === 'reInterview')!.blocked;
+  assert.equal(at(ON), null);
+  assert.equal(at({ ...ON, repliesMissing: false }), null);
+  assert.equal(at({ ...ON, repliesMissing: true }), 'replies lost — an interview needs them');
+  assert.equal(at({ ...OFF, repliesMissing: true }), at(OFF));
+});

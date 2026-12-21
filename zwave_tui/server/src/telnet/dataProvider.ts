@@ -37,6 +37,7 @@ import type {
   EngineStatus,
 } from '../types';
 import type { TrialView } from '../zwave/refreshTrial';
+import type { UnshownSymptom } from '../zwave/zwaveData';
 import type { CoarseBucket } from '../zwave/evidenceStore';
 import type { DriverWsState, S2LaneFault, DriverLogWatch } from '../zwave/driverWsClient';
 import type { SleeperWatch } from '../zwave/missedReport';
@@ -186,6 +187,10 @@ export interface ZwaveDataSource {
    *  (v0.82.0 review). REQUIRED, for the same reason: omitted, Home
    *  Assistant's recommendation would move `since` for a roster blink. */
   nodeDownSince(nodeId: number): number | null;
+  /** The symptoms the Log holds open that the last engine tick did not show
+   *  (v0.82.0 review). REQUIRED: omitted, REMEDY would draw an
+   *  all-clear over a problem that has not ended. */
+  unshownSymptoms(): UnshownSymptom[];
   /** A node's name, off the roster too while the data layer holds it (v0.82.0
    *  review). REQUIRED, as nodeDownSince. */
   nodeName(nodeId: number): string | null;
@@ -259,6 +264,7 @@ export function buildZwaveDataSource(zd: ZwaveDataSource): ZwaveDataSource {
     symptoms: () => zd.symptoms?.() ?? [],
     nodeDownHeld: () => zd.nodeDownHeld?.() ?? [],
     nodeDownSince: (n) => zd.nodeDownSince?.(n) ?? null,
+    unshownSymptoms: () => zd.unshownSymptoms?.() ?? [],
     nodeName: (n) => zd.nodeName?.(n) ?? null,
     engineStatus: () => zd.engineStatus?.() ?? { enabled: false, ready: 0, total: 0, timeoutReady: 0, rttReady: 0, rttCeiling: 0, rssiReady: 0, band: 0, bands: 0 },
     efficacyFor: (k, a) => zd.efficacyFor?.(k, a) ?? null,
@@ -459,6 +465,7 @@ export function createTuiDataProvider(opts: CreateTuiDataProviderOptions): {
     nodeDownHeld: () => zwaveData.nodeDownHeld?.() ?? [],
     // Read LIVE (v0.82.0 review): what the engine and the registry hold now.
     nodeDownSince: (nodeId) => zwaveData.nodeDownSince?.(nodeId) ?? null,
+    unshownSymptoms: () => zwaveData.unshownSymptoms?.() ?? [],
     nodeName: (nodeId) => zwaveData.nodeName?.(nodeId) ?? null,
     engineStatus: () => zwaveData.engineStatus?.() ?? { enabled: false, ready: 0, total: 0, timeoutReady: 0, rttReady: 0, rttCeiling: 0, rssiReady: 0, band: 0, bands: 0 },
     efficacyFor: (kind, action) => zwaveData.efficacyFor?.(kind, action) ?? null,

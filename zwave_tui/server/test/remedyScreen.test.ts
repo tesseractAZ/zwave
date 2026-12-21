@@ -477,10 +477,13 @@ test('the open-episode line does not say the ledger is scoring an episode of a k
   assert.match(at(80, beside), /\n {4}◷ The ledger has 3 open episodes \(1 confirming, 1 not judged\) — see ENGINE\.\n/);
   assert.match(at(65, beside), /\n {4}◷ 3 open episodes \(1 confirming, 1 not judged\) — see ENGINE\.\n/);
   assert.match(at(55, beside), /\n {4}◷ 3 open \(1 confirming, 1 not judged\) — ENGINE\.\n/);
-  assert.match(at(40, beside), /\n {4}◷ 3 open, 1 not judged — ENGINE\.\n/);
+  // The shortest form keeps the confirming count, as it always has.
+  assert.match(at(40, beside), /\n {4}◷ 3 open, 1 confirming — ENGINE\.\n/);
   const both = [idle('7:ghost-suspect', 'ghost-suspect'), e('8:rtt-degraded', 'rtt-degraded', true)];
   assert.match(at(120, both), /\n {4}◷ The ledger has 2 open episodes \(1 in the confirmation window, 1 not judged\); 1 cannot be scored — see ENGINE\.\n/);
-  assert.match(at(40, both), /\n {4}◷ 2 open, 1 not judged — ENGINE\.\n/);
+  assert.match(at(40, both), /\n {4}◷ 2 open, 1 confirming — ENGINE\.\n/);
+  assert.match(at(60, both), /\n {4}◷ 2 open \(1 confirming, 1 not judged\) — ENGINE\.\n/);
+  assert.match(at(40, [idle('7:ghost-suspect', 'ghost-suspect')]), /\n {4}◷ 1 open \(1 not judged\) — ENGINE\.\n/);
   assert.match(at(40, mixed), /\n {4}◷ 3 open, 2 confirming — ENGINE\.\n/);
   // Control: scored kinds alone keep "still scoring".
   assert.match(at(120, [e('7:rtt-degraded', 'rtt-degraded', true)]), /◷ The ledger is still scoring 1 episode \(1 in the confirmation window\) — see ENGINE\./);
@@ -2124,4 +2127,85 @@ test('before the engine\'s first tick since start, REMEDY reads "not judged yet"
   assert.match(plain(renderRemedy(engCtx(80, 30, { ...ENG, enabled: false, ran: false } as never))), /● Engine disabled\./);
   assert.match(plain(renderRemedy(noRosterCtx(80, 30, { ...ENG, total: 0, ran: false }))), /◷ No nodes yet\./);
   assert.match(plain(renderRemedy(engCtx(80, 30, { ...ENG, total: 0, ran: false }))), /○ No devices besides the controller\./);
+});
+
+test('a symptom the Log holds open that no card shows gives REMEDY a state of its own, ahead of the coverage states, at every width (v0.82.0 review)', () => {
+  type Open = ReturnType<NonNullable<DataProvider['unshownSymptoms']>>;
+  const render = (cols: number, open: Open, over: Partial<typeof ENG> = {}, more: Partial<DataProvider> = {}, syms: Symptom[] = []): string[] => {
+    const lines = renderRemedy(ctxWith(cols, 30, syms, { engineStatus: () => ({ ...ENG, ...over }), unshownSymptoms: () => open,
+      nodeById: (id) => (id >= 10 ? undefined : { ...node(id), status: NodeStatus.Alive, statusLabel: 'alive' }), nodeName: (id) => (id === 10 ? 'Hall Repeater' : null), ...more }));
+    fits(lines, cols, `${cols}`);
+    return lines.map((l) => l.replace(/\x1b\[[0-9;]*m/g, ''));
+  };
+  const at = (cols: number, open: Open, over: Partial<typeof ENG> = {}, more: Partial<DataProvider> = {}) => {
+    const ls = render(cols, open, over, more);
+    return ls.slice(3, ls.findIndex((l, i) => i > 3 && /^ *$/.test(l) && /^ *$/.test(ls[i + 1] ?? ''))).filter((l) => l.trim() !== '');
+  };
+  const head: Open[number] = { nodeId: 10, kind: 'edge-cluster', why: 'off-roster' };
+  // Whatever the coverage: clear, partial and learning.
+  for (const [what, over, counts] of [['clear', {}, 'timeouts 3/3'], ['partial', { rttReady: 1 }, 'rtt 1/3'], ['learning', { timeoutReady: 0, rttReady: 0 }, 'timeouts 0/3']] as const) {
+    const r = render(80, [head], over);
+    assert.ok(r[1].endsWith('  not seen to end'), `${what}: ${r[1]}`);
+    const b = at(80, [head], over);
+    assert.deepEqual(b.slice(0, 4), ['    ◷ No symptom is shown, but 1 has not been seen to end:', '    #10 Hall Repeater — edge-cluster (off the roster)',
+      '    It was raised earlier and no end has been logged, so this is not', '    an all-clear.'], what);
+    assert.ok(b[4].includes(counts), `${what}: ${b[4]}`);
+    assert.doesNotMatch(r.join('\n'), /All clear|No symptoms|Learning|firing/, what);
+  }
+  assert.deepEqual([40, 50, 60].map((cols) => at(cols, [head])[0]), ['    ◷ None shown, but 1 not seen to end:', '    ◷ None shown, but 1 not seen to end:', '    ◷ No symptom is shown, but 1 has not been seen to end:']);
+  assert.equal(at(38, Array.from({ length: 10 }, (_, i) => ({ ...head, nodeId: 10 + i })))[0], '    ◷ 10 not seen to end:');
+  // In node order, then by kind; the reason outlasts the name, the kind the reason.
+  const two: Open = [{ nodeId: 11, kind: 's2-desync', why: 'held' }, { nodeId: 10, kind: 'return-path-degraded', why: 'off-roster' }, head, { nodeId: null, kind: 'mesh-interference', why: 'held' }];
+  assert.deepEqual(at(80, two).slice(0, 7), ['    ◷ No symptom is shown, but 4 have not been seen to end:', '    MESH — mesh-interference (cannot be judged now)', '    #10 Hall Repeater — edge-cluster (off the roster)',
+    '    #10 Hall Repeater — return-path-degraded (off the roster)', '    #11 Node 11 — s2-desync (cannot be judged now)', '    They were raised earlier and no end has been logged, so this is not', '    an all-clear.']);
+  assert.deepEqual(at(50, two).slice(1, 5), ['    MESH — mesh-interference', '    #10 — edge-cluster (off the roster)', '    #10 — return-path-degraded (off the roster)', '    #11 Node 11 — s2-desync (cannot be judged now)']);
+  // Eight rows, then a count.
+  const many = (k: number): Open => Array.from({ length: k }, (_, i) => ({ nodeId: 20 + i, kind: 'rtt-degraded', why: 'off-roster' }));
+  assert.deepEqual([at(80, many(8)).filter((l) => /rtt-degraded/.test(l)).length, at(80, many(8)).some((l) => /more/.test(l))], [8, false]);
+  assert.deepEqual([at(80, many(10)).filter((l) => /rtt-degraded/.test(l)).length, at(80, many(10)).filter((l) => /more/.test(l))], [8, ['    … and 2 more']]);
+  // The notes the coverage states carry, and the ledger's line.
+  const eps = [{ key: '10:edge-cluster', nodeId: 10, kind: 'edge-cluster', onsetMs: now - 300_000, actionKind: null, confounded: false, beforeFreshN: null, confirming: false }];
+  const full = at(80, [head], { timeoutWindowBlind: 2 }, { openEpisodes: () => eps as never, autoPingState: () => apSnap([apNode({ nodeId: 7, gaveUp: true, attempts: 3 })]) });
+  assert.deepEqual(full.slice(5).map((l) => l.trimEnd()), ['    timeout: 2 too quiet, asleep or Dead — timeout detectors skip them.',
+    '    (auto-ping\'s summons of #7 is from its last pass; it reads alive now.)', '    ◷ The ledger has 1 open episode; it cannot be scored — see ENGINE.']);
+  // The only device off the roster: not "No devices besides the controller",
+  // and no count of a series over no node.
+  const none = render(80, [head], { total: 0, timeoutReady: 0, rttReady: 0, rssiReady: 0 });
+  assert.ok(none[1].endsWith('  not seen to end'));
+  assert.doesNotMatch(none.join('\n'), /No devices|0\/0/);
+  // A node-down whose node answers now ends at the engine's next tick.
+  const down = (nodeId: number): Open[number] => ({ nodeId, kind: 'node-down', why: 'off-roster' });
+  assert.ok(render(80, [down(7)])[1].endsWith('  all clear'));
+  assert.ok(render(80, [down(10)])[1].endsWith('  not seen to end'));
+  // Another kind on a node back on the roster waits for that tick.
+  assert.equal(at(80, [{ nodeId: 7, kind: 'rtt-degraded', why: 'off-roster' }])[1], '    #7 Node 7 Longish Name — rtt-degraded (back, not judged yet)');
+  // Under a kept summons: its own node-down is not listed twice, and the
+  // heading does not say there are no symptoms.
+  const gave: Partial<DataProvider> = { autoPingState: () => apSnap([apNode({ nodeId: 10, deadSinceMs: now - 90 * 60_000, attempts: 3, gaveUp: true, offRosterSinceMs: now - 2 * 60_000 })]) };
+  const s = render(80, [down(10), { nodeId: 11, kind: 'rtt-degraded', why: 'off-roster' }], {}, gave);
+  assert.ok(s[1].endsWith('  needs a human'));
+  assert.equal(s[3], '    ✗ 1 node needs a human — no card shows it:');
+  const i = s.indexOf('    Not shown, and not seen to end:');
+  assert.ok(i > 5, s.join('\n'));
+  assert.deepEqual(s.slice(i + 1, i + 3).map((l) => l.trimEnd()), ['    #11 Node 11 — rtt-degraded (off the roster)', '']);
+  const alone = render(80, [down(10)], {}, gave);
+  assert.equal(alone[3], '    ✗ No symptoms, but 1 node needs a human — no card shows it:');
+  assert.doesNotMatch(alone.join('\n'), /seen to end/);
+  // Beside a card, which makes no claim of health, nothing is added.
+  assert.doesNotMatch(render(80, [head], {}, {}, [sym()]).join('\n'), /seen to end/);
+});
+
+test('a re-interview is blocked on every card of a node whose replies go missing, not on another node\'s (v0.82.0 review)', () => {
+  // The missed-replies card said an interview needs the replies that go
+  // missing; the chatty-device card under it offered the interview.
+  const chatty = (nodeId: number) => sym({ kind: 'chatty-device', nodeId, narrative: 'Chatty.' });
+  const row = (syms: Symptom[]): string => {
+    const lines = plain(renderRemedy(ctxWith(100, 60, syms))).split('\n');
+    const i = lines.findIndex((l) => /Re-interview \(after/.test(l));
+    return lines.slice(i, i + 2).join(' ');
+  };
+  const missed = sym({ kind: 'missed-replies', nodeId: 6, narrative: 'Missed.' });
+  assert.match(row([chatty(6), missed]), /⊘ replies lost — an interview needs them/);
+  assert.doesNotMatch(row([chatty(7), missed]), /⊘/);
+  assert.doesNotMatch(row([chatty(6)]), /⊘/);
 });

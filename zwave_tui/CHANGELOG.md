@@ -72,12 +72,12 @@ instead.
   half-hours that held traffic, so for a day after the upgrade the span counts
   those.
 - REMEDY shows three steps: a power-cycle, then the path, then a re-interview,
-  blocked while replies go missing. The power-cycle step's first line is a
-  value refresh from the Actions menu: its sends join the card's count at the
-  next engine tick, and the misses beside them rise only if replies still go
-  missing. The card itself stays until the evidence clears it. On a read-only
-  install the line says the refresh needs write actions. There is no ping and
-  no rebuild.
+  blocked while replies go missing (on a `chatty-device` card of the same node
+  too). The power-cycle step's first line is a value refresh from the Actions
+  menu: its sends join the card's count at the next engine tick, and the
+  misses beside them rise only if replies still go missing. The card itself
+  stays until the evidence clears it. On a read-only install the line says the
+  refresh needs write actions. There is no ping and no rebuild.
 - Its dwell state is not carried across a restart: after one, it comes back
   when the raise rule holds again.
 - The `missed-replies` share never rounds into a claim: `<1%` where a share
@@ -202,6 +202,12 @@ instead.
   0.81.0 the all-clear and partial-coverage states said no symptom was firing
   while a `node-down` raised before the restart came back a tick later. Home
   Assistant already waited for the tick.
+- While the Log holds a symptom open that no card shows, REMEDY reads `◷ No
+  symptom is shown, but 1 has not been seen to end:` (title `not seen to end`)
+  and lists each with its reason: its node is off the roster or being
+  interviewed, or it cannot be judged now. ENGINE's empty ledger then points
+  to REMEDY. Through 0.81.0 a faulty node that dropped off the roster for a
+  moment read `✓ All clear`.
 - A card of a kind the ledger never scores (`node-down`, `missed-report`,
   `repeated-frames`, `missed-replies`) no longer says its node's owed
   verification probes leave a score pending. Those probes belong to another
@@ -283,9 +289,9 @@ instead.
   replacement could be credited with ending the failed device's symptom, and
   with no action its end counted as a self-heal.
 - ENGINE's LEDGER — LIVE calls an empty ledger the healthy steady state only
-  while no symptom is shown and auto-ping has given up on no node; otherwise it
-  reads `○ no open episodes — no live symptom has one; see REMEDY.`, or `○ no
-  open episodes — see REMEDY.`
+  while no symptom is shown, none is open in the Log without a card, and
+  auto-ping has given up on no node; otherwise it reads `○ no open episodes —
+  no live symptom has one; see REMEDY.`, or `○ no open episodes — see REMEDY.`
 
 ### Changed — DETAIL
 
@@ -344,7 +350,8 @@ instead.
   step on the engine tick that changes REMEDY's card, not on the roster
   refresh before it.
 - A node that has just left the roster keeps its `node_name`, where it read
-  null until the engine's next tick.
+  null until the engine's next tick, and its name in the Log, which read
+  `node 7`.
 
 ### Changed — `/api/health`
 

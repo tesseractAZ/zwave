@@ -3012,8 +3012,9 @@ test('a raised missed-replies held while its node reads not listening pauses lea
     const paused = (nodes: NodeSnapshot[]): string[] => strip(renderDetail({ view: mkView({ screen: 'detail', cols: 140, rows: 300, selected: nodes.findIndex((n) => n.nodeId === 7) }),
       data: { ...tdp.provider, evidenceCoverage: () => cov as never } as DataProvider, visibleNodes: nodes, filtering: false, actionsEnabled: true }))
       .split('\n').filter((l) => /Learning is PAUSED/.test(l)).map((l) => l.trim());
-    const card = (nodes: NodeSnapshot[]): boolean => /missed-replies/.test(strip(renderRemedy({ view: mkView({ screen: 'remedy', cols: 160, rows: 60 }), data: tdp.provider,
-      visibleNodes: nodes, filtering: false, actionsEnabled: true })));
+    const remedy = (nodes: NodeSnapshot[]): string => strip(renderRemedy({ view: mkView({ screen: 'remedy', cols: 160, rows: 60 }), data: tdp.provider,
+      visibleNodes: nodes, filtering: false, actionsEnabled: true }));
+    const card = (nodes: NodeSnapshot[]): boolean => /its replies go missing/.test(remedy(nodes));
     priv.lastNodes = listening;
     priv.runEngine(t0);
     assert.equal(zd.baselineHold(7), 'arming', 'fixture guard: the dwell runs');
@@ -3027,6 +3028,7 @@ test('a raised missed-replies held while its node reads not listening pauses lea
     assert.equal(zd.baselineHold(7), 'held');
     assert.deepEqual(paused(deaf), ['Learning is PAUSED — a held symptom (live, not shown) holds the baseline']);
     assert.equal(card(deaf), false, 'and REMEDY shows no card on the same tick');
+    assert.match(remedy(deaf), /\n {4}#7 .* — missed-replies \(cannot be judged now\)\n/, 'but says it has not been seen to end');
     // At exactly the dwell since it was last judged, still counted, and held.
     priv.runEngine(e!.lastSeen + 5 * M);
     assert.equal(zd.baselineHold(7), 'held', 'at exactly the dwell');
@@ -8438,11 +8440,17 @@ test('ENGINE does not call an empty ledger healthy while auto-ping holds a summo
     assert.deepEqual(r.zd.symptoms(), [], 'fixture guard');
     assert.ok(blinkScreen(r, 'engine', 120).some((l) => /GAVE UP — needs a human/.test(l)));
     assert.deepEqual(rows(r.d), plain);
-    // The other give-up, on launches that never left, is one too; a kept
-    // outage auto-ping still works is not: REMEDY lists no such node.
+    // The other give-up, on launches that never left, is one too, and so is a
+    // kept outage auto-ping still works: the Log holds its node-down open, and
+    // REMEDY lists it. The summons alone is enough, and so is the open Log.
     const as = (over: object) => ({ ...r.d, autoPingState: () => { const s = r.d.autoPingState()!; return { ...s, nodes: s.nodes.map((n) => ({ ...n, gaveUp: false, ...over })) }; } }) as DataProvider;
     assert.deepEqual(rows(as({ launchGaveUp: true })), plain);
-    assert.match(rows(as({}))[2]!, /healthy steady state/);
+    assert.deepEqual(rows(as({})), plain);
+    assert.match(blinkScreen({ ...r, d: as({}) }, 'remedy', 80).join('\n'), /◷ No symptom is shown, but 1 has not been seen to end:\n\n {4}#7 Node Seven — node-down \(off the roster\)/);
+    const shut = (d: DataProvider): DataProvider => ({ ...d, unshownSymptoms: () => [] });
+    assert.deepEqual(rows(shut(r.d)), plain);
+    assert.deepEqual(rows(shut(as({ launchGaveUp: true }))), plain);
+    assert.match(rows(shut(as({})))[2]!, /healthy steady state/);
   } finally { r.done(); }
 });
 
@@ -8797,6 +8805,29 @@ test('a kept summons names its node as the roster last did when Home Assistant n
     await s.step(62, 'gone');
     assert.deepEqual([s.rec().state, s.rec().node_name], ['summons', 'Hall Seven']);
   } finally { s.done(); }
+  // Renamed by the load a poll itself runs, and gone from the next poll: the
+  // name the roster was published with, not the one it was built with.
+  deviceRegistry = [own7('Hall Plug')];
+  const t = await blinkRig();
+  try {
+    const own = t.zd as unknown as { deviceByNodeId: Map<number, { name: string }> };
+    for (let m = 0; m < 60; m++) await t.step(m, m < 6 ? 'alive' : 'dead');
+    deviceRegistry = [own7('Hall Seven'), nine];
+    t.joinNine();
+    await t.step(60, 'dead');
+    assert.equal(t.zd.snapshot().find((n) => n.nodeId === 7)?.name, 'Hall Seven', 'fixture guard: the load ran in the poll');
+    deviceRegistry = [nine];
+    t.ha.fireReady();
+    await waitFor(() => !own.deviceByNodeId.has(7));
+    await t.step(61, 'gone');
+    assert.deepEqual([t.rec().state, t.rec().node_name], ['summons', 'Hall Seven']);
+    // The Log names it so too, in its rows and in the detail pane.
+    const { renderLog } = await import('../src/telnet/screens/log');
+    const log = renderLog({ view: mkView({ screen: 'log', cols: 120, rows: 40, logAnchorSeq: t.d.events().find((x) => x.nodeId === 7)!.seq }), data: t.d, visibleNodes: t.d.nodes(), filtering: false, actionsEnabled: true }).map((l) => l.replace(/\x1b\[[0-9;]*m/g, '')).join('\n');
+    assert.match(log, /\d\d:\d\d.*#7 Hall Seven/);
+    assert.match(log, /\n {2}Device {2}#7 Hall Seven *\n/);
+    assert.doesNotMatch(log, /#7 node 7/);
+  } finally { t.done(); }
   // A home-id change: node 7 of the old network is no node of the new one.
   const r = await blinkRig();
   try {
@@ -8890,4 +8921,97 @@ test('REMEDY\'s open-episode line does not say the ledger is scoring an episode 
       assert.deepEqual(line(), m < 25 ? IDLE : ['    ◷ The ledger is still scoring 1 episode (1 confirming) — see ENGINE.'], `minute ${m}`);
     }
   } finally { r.done(); }
+});
+
+/* ── v0.82.0 review, round 41 ─────────────────────────────────────────── */
+
+test('REMEDY draws no all-clear, and ENGINE no healthy steady state, while the Log holds a symptom open that no card shows; the coverage state is back on the tick its end is logged (v0.82.0 review)', async () => {
+  // `✓ All clear … no symptom is firing` stood beside an onset with no end in
+  // the Log and ENGINE's `degraded — symptom live` or `not judged`: five
+  // minutes for an edge cluster whose head left the roster or a node that
+  // blinked off it, up to a day for a missed-replies nothing can judge.
+  type Rig = Awaited<ReturnType<typeof supersedeRig>>;
+  const own = (r: Rig) => r.zd as unknown as { baselines: object; evidenceStore: { coarseForNode: (id: number) => CoarseBucket[]; forNode: (id: number) => EvidenceSample[] } };
+  const set = (r: Rig, id: number, over: Partial<NodeSnapshot>) => { r.roster.set(id, { ...r.roster.get(id)!, ...over } as NodeSnapshot); };
+  const cases: { what: string; key: string; row: string; raise: (r: Rig) => void; hide: (r: Rig) => void; end: (r: Rig) => void }[] = [
+    { what: 'an edge cluster whose head is off the roster', key: '10 edge-cluster', row: '#10 Node 10 — edge-cluster (off the roster)',
+      // The members run at 16 % against their own 6 %: no card of their own.
+      raise: (r) => {
+        const o = own(r);
+        o.baselines = Object.assign(Object.create(Object.getPrototypeOf(o.baselines)), o.baselines, { timeoutNormal: () => ({ rate: 0.06, trials: 500, ready: true, days: 5 }) });
+        const all = o.evidenceStore.forNode;
+        o.evidenceStore.forNode = (id) => all(id).map((s) => ({ ...s, dTimeout: s.dTimeout ? 16 : 0 }));
+        [2, 3, 4].forEach((i) => r.bad.add(i));
+      },
+      hide: (r) => { r.roster.delete(10); }, end: (r) => { r.bad.clear(); } },
+    { what: 'a missed-replies on a node that reads Dead', key: '5 missed-replies', row: '#5 Node 5 — missed-replies (cannot be judged now)',
+      raise: (r) => { own(r).evidenceStore.coarseForNode = (id) => (id === 5 ? missedReplyRing(r.T0) : []); },
+      hide: (r) => set(r, 5, { status: NodeStatus.Dead }),
+      end: (r) => { set(r, 5, { status: NodeStatus.Alive }); own(r).evidenceStore.coarseForNode = (id) => (id === 5 ? missedReplyRing(r.T0).map((b) => ({ ...b, dTimeout: 0 })) : []); } },
+    { what: 'a symptom on a node off the roster', key: '5 return-path-degraded', row: '#5 Node 5 — return-path-degraded (off the roster)',
+      raise: (r) => {
+        const o = own(r);
+        o.baselines = Object.assign(Object.create(Object.getPrototypeOf(o.baselines)), o.baselines, { timeoutNormal: () => ({ rate: 0.02, trials: 500, ready: true, days: 5 }) });
+        r.bad.add(5);
+      },
+      hide: (r) => { r.roster.delete(5); }, end: (r) => { r.bad.delete(5); r.roster.set(5, { ...r.roster.get(6)!, nodeId: 5, name: 'Node 5' } as NodeSnapshot); } },
+  ];
+  for (const x of cases) {
+    const r = await supersedeRig();
+    try {
+      const remedy = (cols: number) => rigScreen(r, renderRemedy as never, 'remedy', cols, 30);
+      const engine = () => rigScreen(r, renderEngine as never, 'engine', 120, 60);
+      x.raise(r);
+      for (let m = 0; m <= 6; m++) r.tick(m);
+      assert.deepEqual(r.lines(), [x.key.replace(' ', ' onset ')], `${x.what}: fixture guard, raised`);
+      assert.deepEqual(r.zd.unshownSymptoms(), [], `${x.what}: shown`);
+      x.hide(r);
+      for (let m = 7; m <= 10; m++) {
+        r.tick(m);
+        assert.deepEqual(r.zd.symptoms(), [], `${x.what}: fixture guard, minute ${m}`);
+        for (const cols of [40, 80, 120]) assert.doesNotMatch(remedy(cols), /All clear|all clear|No symptoms|no symptom is firing|Learning/, `${x.what} at ${cols}, minute ${m}`);
+        assert.ok(remedy(80).includes(`\n    ◷ No symptom is shown, but 1 has not been seen to end:\n\n    ${x.row}\n\n`), `${x.what}: ${remedy(80)}`);
+        assert.match(remedy(80).split('\n')[1], / not seen to end$/, x.what);
+        assert.doesNotMatch(engine(), /healthy steady state/, x.what);
+      }
+      x.end(r);
+      r.tick(11);
+      assert.deepEqual(r.lines(), [x.key.replace(' ', ' onset '), `${x.key} cleared`], `${x.what}: its end is logged`);
+      assert.deepEqual(r.zd.unshownSymptoms(), [], x.what);
+      assert.match(remedy(80), /All clear|No symptoms|Learning/, x.what);
+    } finally { r.done(); }
+  }
+});
+
+test('a symptom not seen to end says why by where its node stands, and goes with its node at the eviction, before the next engine tick (v0.82.0 review)', async () => {
+  const r = await unjudgedRig();
+  try {
+    const why = () => r.zd.unshownSymptoms().map((u) => `${u.nodeId} ${u.kind} ${u.why}`);
+    r.leave();
+    r.bad.delete(5);
+    r.tick(9);
+    assert.deepEqual(why(), ['5 return-path-degraded off-roster']);
+    // Back on the roster between two ticks: the tick's reason is stale.
+    r.back(false);
+    assert.match(rigScreen(r, renderRemedy, 'remedy', 80, 30), /\n {4}#5 Node 5 — return-path-degraded \(back, not judged yet\)\n/);
+    r.tick(10);
+    assert.deepEqual(why(), ['5 return-path-degraded interview']);
+    assert.match(rigScreen(r, renderRemedy, 'remedy', 80, 30), /\n {4}#5 Node 5 — return-path-degraded \(being interviewed\)\n/);
+    r.back(true, true);
+    r.tick(11);
+    assert.deepEqual(why(), ['5 return-path-degraded registry']);
+    assert.match(rigScreen(r, renderRemedy, 'remedy', 80, 30), /\n {4}#5 Node 5 — return-path-degraded \(just interviewed\)\n/);
+    r.back(true);
+    r.tick(12);
+    assert.deepEqual([why(), r.lines().at(-1)], [[], '5 return-path-degraded cleared'], 'judged again, and seen to end');
+  } finally { r.done(); }
+  const q = await blinkRig();
+  try {
+    for (let m = 0; m < 20; m++) await q.step(m, m < 6 ? 'alive' : 'dead');
+    for (let m = 20; m <= 24; m++) await q.step(m, 'gone');
+    assert.deepEqual(q.zd.unshownSymptoms(), [{ nodeId: 7, kind: 'node-down', why: 'off-roster' }]);
+    await q.pollAt(26, 'gone');
+    assert.deepEqual(q.zd.unshownSymptoms(), [], 'evicted by the poll');
+    assert.doesNotMatch(blinkScreen(q, 'remedy', 80).join('\n'), /seen to end|#7/);
+  } finally { q.done(); }
 });
