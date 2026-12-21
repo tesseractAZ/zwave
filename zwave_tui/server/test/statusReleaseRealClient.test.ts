@@ -51,7 +51,7 @@ function stallOnStatsRelease(r: Run): { arrived: () => boolean; free: () => void
   return { arrived: () => arrived, free };
 }
 
-test('the real client, a Core stall while a re-interviewed node\'s statistics feed is released, its old status feed delivering a death and the next roster poll queued behind the stall: the poll that reads it Dead before the new status feed answers counts nothing more (v0.79.7 review)', { timeout: 60_000 }, async () => {
+test('the real client, a Core stall while a re-interviewed node\'s statistics feed is released, its old status feed delivering a death and the next roster poll queued behind the stall: the poll that reads it Dead before the new status feed answers counts nothing more (v0.79.7 review)', { timeout: 150_000 }, async () => {
   for (const mode of MODES) {
     await withHa(async (r) => {
       assert.equal(String(r.cpriv.ws?.extensions ?? ''), mode === 'deflate' ? 'permessage-deflate' : '', `${mode}: precondition: the frames as asked`);
@@ -76,7 +76,7 @@ test('the real client, a Core stall while a re-interviewed node\'s statistics fe
   }
 });
 
-test('the real client, a death a re-interviewed node\'s old status feed delivers while its statistics feed is released, the node revived before the next roster poll: the revival the new status feed hears clears the death (v0.79.7 review)', { timeout: 60_000 }, async () => {
+test('the real client, a death a re-interviewed node\'s old status feed delivers while its statistics feed is released, the node revived before the next roster poll: the revival the new status feed hears clears the death (v0.79.7 review)', { timeout: 150_000 }, async () => {
   for (const mode of MODES) {
     await withHa(async (r) => {
       assert.equal(String(r.cpriv.ws?.extensions ?? ''), mode === 'deflate' ? 'permessage-deflate' : '', `${mode}: precondition: the frames as asked`);

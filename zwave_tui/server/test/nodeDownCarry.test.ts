@@ -59,7 +59,7 @@ function input(now: number, nodes: NodeSnapshot[], driverStarts: DriverStart[]):
     controllerSamples: () => [], coverage: () => null, rateRun: () => null, rttSeed: () => null,
     driverStarts,
     recordingSince: () => now - 30 * DAY,
-    sleeperWatch: () => null, duplicateBursts: () => [],
+    sleeperWatch: () => null, duplicateBursts: () => [], coarse: () => [],
   };
 }
 const flirs = (status = NodeStatus.Dead) => () => node(60, { status, isListening: false, isFrequentListening: true } as never);

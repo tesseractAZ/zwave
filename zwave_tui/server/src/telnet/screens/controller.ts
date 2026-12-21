@@ -652,7 +652,12 @@ function meshSymptomBlock(ctx: ScreenCtx, W: number): string[] {
   const mesh = ctx.data.symptoms().filter((s) => s.nodeId == null);
   const out = [head('ACTIVE MESH EVENTS', W)];
   if (mesh.length === 0) {
-    out.push('  ' + c.green('✓ ') + c.grey('no mesh-scoped symptoms open'));
+    // Before the engine's first tick since start the list is empty because
+    // nothing has been judged, not because nothing is open (v0.82.0 review):
+    // no all-clear mark then, as on REMEDY.
+    out.push(ctx.data.engineStatus().ran === false
+      ? '  ' + c.cyan('◷ ') + c.grey('not judged yet — no engine tick since start')
+      : '  ' + c.green('✓ ') + c.grey('no mesh-scoped symptoms open'));
     return out;
   }
   for (const sym of mesh.slice(0, 4)) {

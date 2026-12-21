@@ -2,10 +2,11 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { renderRemedy } from '../src/telnet/screens/remedy';
 import { visLen } from '../src/telnet/ansi';
-import { NodeStatus } from '../src/types';
+import { NodeStatus, NODE_STATUS_LABEL } from '../src/types';
 import type { DataProvider, NodeSnapshot, ControllerSnapshot, ScreenCtx, ViewState, Symptom, SymptomKind } from '../src/types';
 import type { AutoPingSnapshot, AutoPingNodeState } from '../src/zwave/autoPing';
 import { buildRecommendation } from '../src/zwave/recommendation';
+import { metricOf } from '../src/zwave/outcomes';
 
 const now = Date.now();
 function node(id: number): NodeSnapshot {
@@ -45,6 +46,13 @@ const ctx = (cols: number, rows: number, symptoms: Symptom[], eff?: DataProvider
 /** Same ctx with the engine's learned-baseline counts overridden (v0.43.1). */
 const engCtx = (cols: number, rows: number, eng: ReturnType<DataProvider['engineStatus']>): ScreenCtx =>
   ({ view: mkView(cols, rows), data: { ...data([]), engineStatus: () => eng }, visibleNodes: nodes, filtering: false, actionsEnabled: true });
+/** The same ctx before the first roster load: not ready, no nodes (v0.82.0
+ *  review). engCtx's provider is ready with a roster, so a total of 0 there is
+ *  a roster that holds only the controller. */
+const noRosterCtx = (cols: number, rows: number, eng: ReturnType<DataProvider['engineStatus']>): ScreenCtx => {
+  const cx = engCtx(cols, rows, eng);
+  return { ...cx, data: { ...cx.data, ready: () => false, nodes: () => [], nodeById: () => undefined }, visibleNodes: [] };
+};
 /** ctx with an arbitrary symptom list at an arbitrary size. */
 const engCtx2 = (cols: number, rows: number, syms: Symptom[]): ScreenCtx =>
   ({ view: mkView(cols, rows), data: data(syms), visibleNodes: nodes, filtering: false, actionsEnabled: true });
@@ -147,6 +155,38 @@ test('M4: the overflow footer survives even when one oversized block fills a tin
   const plain = renderRemedy(ctx(100, rows, syms)).map((l) => l.replace(/\x1b\[[0-9;]*m/g, ''));
   assert.equal(plain.length, rows, 'exact-rows contract holds');
   assert.ok(plain.some((l) => /▾ \d+ more symptom/.test(l)), 'footer present despite an oversized first block');
+});
+
+test('M4: the overflow footer is a whole form at every width, and never counts zero above or below (v0.82.0)', () => {
+  // The full footer was cut off, often mid-word, wherever it was wider than the
+  // screen; with nothing below it read "▾0 more" (review).
+  const many = (n: number): Symptom[] => Array.from({ length: n }, (_, i) => sym({ kind: 'weak-signal', severity: 'watch', nodeId: 100 + i }));
+  const FULL = ' — actionable first, then worst; ↑↓ to reach them';
+  const SHORT = '; ↑↓ to reach them';
+  const FORM = /^ {2}(?:▾ (\d+)|▴(\d+)|▴(\d+) ▾(\d+)) more symptoms? not shown(.*)$/;
+  for (const [n, cursor, rows] of [[12, 11, 24], [15, 3, 24], [40, 20, 24], [120, 110, 24], [120, 0, 24], [2, 1, 16], [12, 10, 24]] as const) {
+    for (const cols of [40, 60, 80, 120]) {
+      const cx = ctx(cols, rows, many(n));
+      cx.view.remedyCursor = cursor;
+      const lines = renderRemedy(cx).map((l) => l.replace(/\x1b\[[0-9;]*m/g, ''));
+      const at = `${n} symptoms, cursor ${cursor}, ${cols} cols`;
+      const footer = lines.find((l) => /more symptoms? not shown/.test(l))?.trimEnd();
+      assert.ok(footer, `${at}: footer present`);
+      assert.ok(visLen(footer) <= cols, `${at}: fits: "${footer}"`);
+      const m = footer.match(FORM);
+      assert.ok(m, `${at}: a whole form: "${footer}"`);
+      assert.ok([FULL, SHORT, ''].includes(m[5]), `${at}: the guidance is whole or gone: "${m[5]}"`);
+      const full = `${footer.slice(0, footer.length - m[5].length)}${FULL}`;
+      if (visLen(full) <= cols) assert.equal(m[5], FULL, `${at}: the richest form that fits`);
+      else if (visLen(footer) - m[5].length + SHORT.length <= cols) assert.equal(m[5], SHORT, `${at}: the next whole form`);
+      assert.doesNotMatch(footer, /[▴▾] ?0\b/, `${at}: no zero count`);
+      const above = Number(m[2] ?? m[3] ?? 0);
+      const below = Number(m[1] ?? m[4] ?? 0);
+      const shown = lines.filter((l) => /^\s*(?:▶\s*)?WATCH\b/.test(l)).length;
+      assert.equal(shown + above + below, n, `${at}: honest: ${shown} shown + ${above} above + ${below} below`);
+      assert.equal(/symptoms not/.test(footer), above + below !== 1, `${at}: singular only for one hidden: "${footer}"`);
+    }
+  }
 });
 
 test('M5: a learned "beat self-healing" efficacy renders a green note on the executable candidate', () => {
@@ -365,7 +405,7 @@ test('the transient-blink line is silent at zero (v0.39)', () => {
 test('a confounded closure renders its own credited-to-neither-arm row (v0.40)', () => {
   const cx = ctx(140, 40, [sym()]);
   (cx.data as { confoundedCount?: (k: SymptomKind) => number }).confoundedCount = () => 2;
-  assert.match(plain(renderRemedy(cx)), /2 confounded — credited to neither arm \(a death, remediation or probe re-route during or just before the episode\)/);
+  assert.match(plain(renderRemedy(cx)), /2 confounded — credited to neither arm \(a death, replacement, remediation or probe re-route during or just before the episode\)/);
   // The verdict leads (v0.78.0): a narrower terminal cuts the causes, not it.
   const narrow = ctx(60, 40, [sym()]);
   (narrow.data as { confoundedCount?: (k: SymptomKind) => number }).confoundedCount = () => 2;
@@ -391,6 +431,62 @@ test('"All clear" does not claim the engine is idle while the ledger is still sc
   assert.match(joined, /All clear/, 'the symptom claim itself is still true');
   assert.match(joined, /still scoring 2 episodes \(1 in the confirmation window\)/,
     `the ledger's live workload must be disclosed: ${joined.slice(-500)}`);
+});
+
+test('the open-episode line does not say the ledger is scoring an episode of a kind with no recovery metric, nor how it will close (v0.82.0 review)', () => {
+  // A metric-none kind closes unverifiable, or refused-misdiagnosis after a
+  // refused removal: no reading scores it. The line states that property, not
+  // a close: a refused removal closes as a misdiagnosis, which REMEDY's card
+  // keeps apart from "closed unscored", and an eviction discards an episode
+  // with no verdict at all.
+  const at = (cols: number, eps: unknown[]): string => {
+    const cx = ctx(cols, 30, []);
+    (cx.data as { openEpisodes?: () => unknown[] }).openEpisodes = () => eps;
+    const out = plain(renderRemedy(cx));
+    for (const l of out.split('\n')) assert.ok(visLen(l) <= cols, `fits ${cols}: "${l}"`);
+    return out;
+  };
+  const e = (key: string, kind: string, confirming: boolean) =>
+    ({ key, nodeId: key.startsWith('mesh') ? null : Number(key.split(':')[0]), kind, onsetMs: now - 300_000, actionKind: null, confounded: false, beforeFreshN: null, confirming });
+  const one = [e('8:chatty-device', 'chatty-device', true)];
+  assert.match(at(120, one), /\n {4}◷ The ledger has 1 open episode \(1 in the confirmation window\); it cannot be scored — see ENGINE\.\n/);
+  assert.match(at(80, one), /\n {4}◷ 1 open episode \(1 confirming\); it cannot be scored — see ENGINE\.\n/);
+  // A ghost-suspect whose removal the driver refused is unscoreable too: it
+  // closes as a misdiagnosis, never "unscored".
+  const refused = [{ ...e('7:ghost-suspect', 'ghost-suspect', true), actionKind: 'removeFailed', actionRefused: true, confounded: true }];
+  assert.match(at(120, refused), /\n {4}◷ The ledger has 1 open episode \(1 in the confirmation window\); it cannot be scored — see ENGINE\.\n/);
+  // Beside a scored episode, the count of the unscoreable ones.
+  const mixed = [e('7:rtt-degraded', 'rtt-degraded', true), e('mesh:mesh-interference', 'mesh-interference', false), e('10:edge-cluster', 'edge-cluster', true)];
+  assert.match(at(120, mixed), /\n {4}◷ The ledger has 3 open episodes \(2 in the confirmation window\); 2 cannot be scored — see ENGINE\.\n/);
+  assert.match(at(80, mixed), /\n {4}◷ 3 open episodes \(2 confirming\); 2 cannot be scored — see ENGINE\.\n/);
+  // Where the sentence no longer fits, `episodes` and the pointer stay before the count is cut short.
+  assert.match(at(65, mixed), /\n {4}◷ 3 open episodes \(2 confirming\), 2 unscoreable — see ENGINE\.\n/);
+  assert.match(at(60, mixed), /\n {4}◷ 3 open \(2 confirming\), 2 unscoreable — ENGINE\.\n/);
+  for (const cols of [60, 65, 80, 120]) assert.doesNotMatch(at(cols, mixed), /scoring|clos/, `${cols}`);
+  assert.match(at(120, mixed.slice(1)), /\n {4}◷ The ledger has 2 open episodes \(1 in the confirmation window\); none can be scored — see ENGINE\.\n/);
+  assert.match(at(120, mixed.slice(0, 2)), /\n {4}◷ The ledger has 2 open episodes \(1 in the confirmation window\); 1 cannot be scored — see ENGINE\.\n/);
+  // An episode nothing is judging is not being scored either: counted, by the
+  // word ENGINE's row uses, at every width.
+  const idle = (key: string, kind: string) => ({ ...e(key, kind, false), unjudged: 'interview' });
+  const alone = [idle('7:rtt-degraded', 'rtt-degraded')];
+  assert.match(at(120, alone), /\n {4}◷ The ledger has 1 open episode \(1 not judged\) — see ENGINE\.\n/);
+  assert.match(at(60, alone), /\n {4}◷ 1 open episode \(1 not judged\) — see ENGINE\.\n/);
+  assert.match(at(40, alone), /\n {4}◷ 1 open \(1 not judged\) — ENGINE\.\n/);
+  const beside = [...alone, e('8:rtt-degraded', 'rtt-degraded', true), e('9:rtt-degraded', 'rtt-degraded', false)];
+  assert.match(at(120, beside), /\n {4}◷ The ledger has 3 open episodes \(1 in the confirmation window, 1 not judged\) — see ENGINE\.\n/);
+  assert.match(at(80, beside), /\n {4}◷ The ledger has 3 open episodes \(1 confirming, 1 not judged\) — see ENGINE\.\n/);
+  assert.match(at(65, beside), /\n {4}◷ 3 open episodes \(1 confirming, 1 not judged\) — see ENGINE\.\n/);
+  assert.match(at(55, beside), /\n {4}◷ 3 open \(1 confirming, 1 not judged\) — ENGINE\.\n/);
+  // The shortest form keeps the confirming count, as it always has.
+  assert.match(at(40, beside), /\n {4}◷ 3 open, 1 confirming — ENGINE\.\n/);
+  const both = [idle('7:ghost-suspect', 'ghost-suspect'), e('8:rtt-degraded', 'rtt-degraded', true)];
+  assert.match(at(120, both), /\n {4}◷ The ledger has 2 open episodes \(1 in the confirmation window, 1 not judged\); 1 cannot be scored — see ENGINE\.\n/);
+  assert.match(at(40, both), /\n {4}◷ 2 open, 1 confirming — ENGINE\.\n/);
+  assert.match(at(60, both), /\n {4}◷ 2 open \(1 confirming, 1 not judged\) — ENGINE\.\n/);
+  assert.match(at(40, [idle('7:ghost-suspect', 'ghost-suspect')]), /\n {4}◷ 1 open \(1 not judged\) — ENGINE\.\n/);
+  assert.match(at(40, mixed), /\n {4}◷ 3 open, 2 confirming — ENGINE\.\n/);
+  // Control: scored kinds alone keep "still scoring".
+  assert.match(at(120, [e('7:rtt-degraded', 'rtt-degraded', true)]), /◷ The ledger is still scoring 1 episode \(1 in the confirmation window\) — see ENGINE\./);
 });
 
 test('with no open episodes the all-clear reads exactly as before (v0.43.1)', () => {
@@ -535,17 +631,110 @@ test('an engine with an EMPTY roster does not render an all-clear (v0.43.1)', ()
   // false), so the green branch asserted three graduated series and a
   // measurement band from zero observations — the state at boot, before the
   // first roster poll returns.
-  const joined = plain(renderRemedy(engCtx(120, 30,
-    { enabled: true, ready: 0, total: 0, timeoutReady: 0, timeoutWindowBlind: 0, rttReady: 0, rttCeiling: 0, rssiReady: 0, band: 2, bands: 6 })));
-  assert.doesNotMatch(joined, /All clear/, 'nothing measured cannot be cleared');
-  assert.doesNotMatch(joined, /graduated timeout, rtt and rssi/, 'nor claimed as graduated');
-  assert.match(joined, /No nodes yet/);
-  for (const [cols, rows] of [[40, 12], [200, 50]] as const) {
-    const lines = renderRemedy(engCtx(cols, rows,
-      { enabled: true, ready: 0, total: 0, timeoutReady: 0, timeoutWindowBlind: 0, rttReady: 0, rttCeiling: 0, rssiReady: 0, band: 2, bands: 6 }));
-    assert.equal(lines.length, rows, `${cols}x${rows}: exact rows`);
-    for (const l of lines) assert.ok(plain([l]).length <= cols, `${cols}x${rows}: fits`);
+  // Both causes of a zero total (v0.82.0 review): no roster yet, and a roster
+  // that holds only the controller.
+  const ZERO = { enabled: true as const, ready: 0, total: 0, timeoutReady: 0, timeoutWindowBlind: 0, rttReady: 0, rttCeiling: 0, rssiReady: 0, band: 2, bands: 6 };
+  for (const [label, mk, guard] of [['no roster', noRosterCtx, /No nodes yet/], ['controller only', engCtx, /No devices besides the controller/]] as const) {
+    const joined = plain(renderRemedy(mk(120, 30, ZERO)));
+    assert.doesNotMatch(joined, /All clear/, `${label}: nothing measured cannot be cleared`);
+    assert.doesNotMatch(joined, /graduated timeout and rtt/, `${label}: nor claimed as graduated`);
+    assert.match(joined, guard, label);
+    for (const [cols, rows] of [[40, 12], [200, 50]] as const) {
+      const lines = renderRemedy(mk(cols, rows, ZERO));
+      assert.equal(lines.length, rows, `${label} ${cols}x${rows}: exact rows`);
+      for (const l of lines) assert.ok(plain([l]).length <= cols, `${label} ${cols}x${rows}: fits`);
+    }
   }
+});
+
+test('the empty-roster state claims no running engine and no normal timing, and names Home Assistant\'s last error when there is one (v0.82.0 review)', () => {
+  // It said "The engine is running but the roster is empty … This is normal for
+  // the first seconds after a restart." The engine has not ticked before a
+  // roster, the next frame said it had not run since start, and a roster poll
+  // failing with not_loaded held the paragraph for minutes.
+  const NONE = { enabled: true as const, ready: 0, total: 0, timeoutReady: 0, timeoutWindowBlind: 0, rttReady: 0, rttCeiling: 0, rssiReady: 0, band: 2, bands: 6, ran: false };
+  const at = (cols: number, err: string | null): string[] => {
+    const ctx = noRosterCtx(cols, 30, NONE);
+    return renderRemedy({ ...ctx, data: { ...ctx.data, lastError: () => err } });
+  };
+  for (const cols of [60, 80, 120]) {
+    const quiet = plain(at(cols, null)).replace(/\s+/g, ' ');
+    assert.match(quiet, /◷ No nodes yet\. No roster has loaded yet, so nothing has been measured, diagnosed or cleared\./, `${cols}`);
+    const rows = plain(at(cols, null)).split('\n');
+    assert.equal(rows[rows.indexOf('    ◷ No nodes yet.') + 1]?.trim(), '', `${cols}: a blank row under the headline, as in every empty state`);
+    assert.doesNotMatch(quiet, /is running|first seconds|Last error|controller/, `${cols}: no running engine, no timing, no error line without an error, and no roster to name the controller of`);
+    const failing = at(cols, 'not_loaded');
+    assert.match(plain(failing).replace(/\s+/g, ' '), /cleared\. Last error: not_loaded/, `${cols}: the last error follows`);
+    for (const l of failing) assert.ok(plain([l]).length <= cols, `${cols}: fits`);
+    // A long one is wrapped to the width, not cut and not to a narrow column.
+    const words = Array.from({ length: 24 }, (_, i) => `word${i}`).join(' ');
+    const long = at(cols, words);
+    for (const l of long) assert.ok(plain([l]).length <= cols, `${cols}: a long error fits`);
+    assert.ok(plain(long).replace(/\s+/g, ' ').includes(`Last error: ${words}`), `${cols}: whole`);
+    const used = plain(long).split('\n').filter((l) => /word\d/.test(l));
+    assert.ok(used.length <= Math.ceil((12 + words.length) / (cols - 4 - 8)), `${cols}: in ${used.length} rows`);
+  }
+});
+
+test('a roster that holds only the controller is not "no roster": its own state, title and paragraph, which claim nothing the engine did not do (v0.82.0 review)', () => {
+  // With the controller alone on the roster, REMEDY read `◷ No nodes yet.` and
+  // "No roster has loaded yet, or it holds only the controller, so nothing has
+  // been measured, diagnosed or cleared." under the title `no roster`: the
+  // roster had loaded, and the engine samples the controller and judges its
+  // serial link (controller-degraded) on every tick. An install with no device
+  // included stays in this state, so it is no boot state either.
+  const ZERO = { ...ENG, total: 0, ready: 0, timeoutReady: 0, rttReady: 0, rssiReady: 0 };
+  const PARA = 'The roster holds no node besides the controller, so no other device is measured or diagnosed. Its serial link is shown on INTERFERENCE.';
+  for (const eng of [ZERO, { ...ZERO, ran: true }, { ...ZERO, ran: false }] as ReturnType<DataProvider['engineStatus']>[]) {
+    for (const cols of [60, 80, 120]) {
+      const lines = plain(renderRemedy(engCtx(cols, 30, eng))).split('\n');
+      const all = lines.join('\n');
+      const rule = lines.find((l) => l.includes('REMEDY')) ?? '';
+      assert.ok(rule.trimEnd().endsWith('controller only'), `${cols} ran ${String(eng.ran)}: title token: ${rule}`);
+      assert.ok(lines.includes('    ○ No devices besides the controller.'), `${cols}: ${all}`);
+      const head = lines.indexOf('    ○ No devices besides the controller.');
+      assert.equal(lines[head + 1]?.trim(), '', `${cols}: a blank row under the headline, as in every empty state`);
+      assert.equal(lines.slice(head + 1).map((l) => l.trim()).filter(Boolean).join(' ').slice(0, PARA.length), PARA, `${cols}: ${all}`);
+      assert.doesNotMatch(all, /No nodes yet|No roster has loaded|no roster|nothing has been measured|Not judged yet|All clear|Learning/, `${cols} ran ${String(eng.ran)}: ${all}`);
+      for (const l of lines) assert.ok(visLen(l) <= cols, `${cols}: ${l}`);
+    }
+  }
+  // Kept line for line where it fits.
+  assert.match(plain(renderRemedy(engCtx(80, 30, ZERO))),
+    /\n {4}The roster holds no node besides the controller, so no other device\n {4}is measured or diagnosed\. Its serial link is shown on INTERFERENCE\.\n/);
+  // The roster the not-judged state counts leaves the controller out, and says so
+  // (review: "holds 3 nodes" beside /api/health's 4 for the same roster).
+  assert.match(plain(renderRemedy(engCtx(120, 30, { ...ENG, ran: false }))),
+    /\n {4}The roster holds 3 nodes besides the controller, but the engine has not\n {4}judged them since the add-on started, so nothing here is diagnosed or\n {4}cleared — not even a node-down raised before the restart\.\n/);
+});
+
+test('the controller-only state names the ledger\'s open episodes, as the all-clear, partial, not-judged and summons states do (v0.82.0 review)', () => {
+  // A controller-degraded episode confirms its end with no live symptom, and
+  // with no device on the roster REMEDY drew the controller-only state alone:
+  // the episode ENGINE lists went unmentioned (v0.46.0: any empty state can be
+  // hiding one).
+  const ZERO = { ...ENG, total: 0, ready: 0, timeoutReady: 0, rttReady: 0, rssiReady: 0 };
+  const EP = { key: 'mesh:controller-degraded', nodeId: null, kind: 'controller-degraded', onsetMs: now - 600_000, actionKind: null, confounded: false, beforeFreshN: 0, confirming: true };
+  const LEDGER: Record<number, string> = {
+    40: '    ◷ 1 open, 1 confirming — ENGINE.',
+    60: '    ◷ 1 open (1 confirming), 1 unscoreable — ENGINE.',
+    80: '    ◷ 1 open episode (1 confirming); it cannot be scored — see ENGINE.',
+    120: '    ◷ The ledger has 1 open episode (1 in the confirmation window); it cannot be scored — see ENGINE.',
+  };
+  for (const eng of [ZERO, { ...ZERO, ran: true }, { ...ZERO, ran: false }] as ReturnType<DataProvider['engineStatus']>[]) {
+    for (const cols of [40, 60, 80, 120]) {
+      const cx = engCtx(cols, 30, eng);
+      (cx.data as { openEpisodes?: () => unknown[] }).openEpisodes = () => [EP];
+      const lines = plain(renderRemedy(cx)).split('\n');
+      const all = lines.join('\n');
+      assert.ok((lines.find((l) => l.includes('REMEDY')) ?? '').trimEnd().endsWith('controller only'), `${cols} ran ${String(eng.ran)}: ${all}`);
+      assert.ok(lines.includes(LEDGER[cols]), `${cols} ran ${String(eng.ran)}: ${all}`);
+      assert.ok(lines.indexOf(LEDGER[cols]) > lines.findIndex((l) => /INTERFERENCE\.$/.test(l)), `${cols}: after the paragraph: ${all}`);
+      for (const l of lines) assert.ok(visLen(l) <= cols, `${cols}: ${l}`);
+    }
+  }
+  // No open episode, no line.
+  assert.doesNotMatch(plain(renderRemedy(engCtx(80, 30, ZERO))), /\d+ open|scoring \d+ episode|confirming — ENGINE/);
 });
 
 test('the self-heal rate carries its OWN n and node count (v0.44.0)', () => {
@@ -829,6 +1018,7 @@ test('EVERY symptom kind holds the width contract at the narrowest terminal (v0.
     'return-path-degraded', 'chronic-return-path', 'dead-flap', 'node-down', 'quiet-node',
     'rate-fallback', 'route-churn', 'rtt-degraded', 'weak-signal', 'chatty-device',
     'ghost-suspect', 'controller-degraded', 'edge-cluster', 'mesh-interference', 's2-desync',
+    'missed-report', 'repeated-frames', 'missed-replies',
   ];
   for (const kind of KINDS) {
     const nodeId = kind === 'controller-degraded' || kind === 'mesh-interference' ? null : 6;
@@ -969,11 +1159,15 @@ test('a node with probes OWED says the score is pending, not absent (v0.47.0)', 
 });
 
 test('a probeable node with nothing owed says NOTHING extra (v0.47.0)', () => {
-  const ctxQ: ScreenCtx = { view: mkView(200, 40),
-    data: { ...data([sym()]), probeable: () => true, verifyOwedFor: () => 0 },
-    visibleNodes: nodes, filtering: false, actionsEnabled: true };
-  const joined = plain(renderRemedy(ctxQ));
-  assert.doesNotMatch(joined, /cannot be probed|still owed/, 'no news is no line');
+  // With a runner (v0.82.0 review): without one the card takes the auto-ping
+  // off branch and never reaches the owed check this test is named for.
+  for (const kind of ['return-path-degraded', 'rtt-degraded', 'weak-signal'] as const) {
+    const at = (owed: number): string => plain(renderRemedy({ view: mkView(200, 40),
+      data: { ...data([sym({ kind })]), probeable: () => true, verifyOwedFor: () => owed, autoPingState: () => ({ suppressed: 'none', nodes: [] }) as never },
+      visibleNodes: nodes, filtering: false, actionsEnabled: true }));
+    assert.match(at(3), /3 verification probes still owed/, `${kind}: fixture guard, the owed branch is reached`);
+    assert.doesNotMatch(at(0), /cannot be probed|still owed|score pending|owed — pending|auto-ping is off/, `${kind}: no news is no line`);
+  }
 });
 
 test('a provider that predates probeability claims nothing about it (v0.47.0)', () => {
@@ -1012,15 +1206,18 @@ test('the REMEDY title rule never contradicts the empty state its own body rende
   // `◑ No symptoms — partial detector coverage for the 16:00-20:00 band`.
   const E = (over: Partial<ReturnType<DataProvider['engineStatus']>>) =>
     ({ enabled: true, ready: 3, total: 3, timeoutReady: 3, timeoutWindowBlind: 0, rttReady: 3, rttCeiling: 0, rssiReady: 3, band: 0, bands: 6, ...over });
+  const ZERO = E({ total: 0, ready: 0, timeoutReady: 0, timeoutWindowBlind: 0, rttReady: 0, rttCeiling: 0, rssiReady: 0 });
   const CASES: Array<[string, ReturnType<DataProvider['engineStatus']>, RegExp, RegExp]> = [
     ['engine off',  E({ enabled: false }),                              /engine off/,      /Engine disabled/],
-    ['no roster',   E({ total: 0, ready: 0, timeoutReady: 0, timeoutWindowBlind: 0, rttReady: 0, rttCeiling: 0, rssiReady: 0 }), /no roster/, /No nodes yet/],
+    ['no roster',   ZERO,                                               /no roster/,       /No nodes yet/],
+    // A roster that holds only the controller is not "no roster" (v0.82.0 review).
+    ['controller only', ZERO,                                           /controller only/, /No devices besides the controller/],
     ['learning',    E({ timeoutReady: 0, timeoutWindowBlind: 0, rttReady: 0, rttCeiling: 0, rssiReady: 0 }),  /learning/,        /Learning/],
     ['partial',     E({ timeoutReady: 3, timeoutWindowBlind: 0, rttReady: 1, rttCeiling: 0, rssiReady: 1 }),  /partial coverage/, /partial detector coverage/],
     ['all clear',   E({}),                                              /all clear/,       /All clear/],
   ];
   for (const [label, eng, titleRe, bodyRe] of CASES) {
-    const lines = renderRemedy(engCtx(120, 30, eng)).map((l) => l.replace(/\x1b\[[0-9;]*m/g, ''));
+    const lines = renderRemedy((label === 'no roster' ? noRosterCtx : engCtx)(120, 30, eng)).map((l) => l.replace(/\x1b\[[0-9;]*m/g, ''));
     const rule = lines.find((l) => /REMEDY/.test(l)) ?? '';
     const joined = lines.join('\n');
     assert.match(rule, titleRe, `${label}: the rule must name THIS state, not inherit one: "${rule}"`);
@@ -1133,6 +1330,41 @@ test('with no auto-ping runner a card says no verification probe is sent, never 
   }
 });
 
+test('a missed-replies card draws its blocked re-interview, and no owed probes under "not measured" (v0.82.0 review)', () => {
+  // The plan's re-interview row is the one that prevents harm: the Actions
+  // menu offers a re-interview with only its generic caution note. As a fourth candidate it was
+  // never drawn. The node may owe probes to ANOTHER episode (return-path on a
+  // busy window); "the score is pending" would sit right above "not measured
+  // by the ledger" on this card.
+  const mr = sym({ kind: 'missed-replies', nodeId: 6,
+    evidence: [{ label: 'missed replies (24h)', value: '48 of 72 acknowledged sends (67%)' }],
+    narrative: 'Node 6 acknowledged 72 of the controller\'s transmissions in the last 24 hours, but 48 times the reply did not come in time.' });
+  for (const cols of [80, 120, 200]) {
+    const j = plain(renderRemedy(ctxWith(cols, 40, [mr], { probeable: () => true, verifyOwedFor: () => 3, autoPingState: () => apSnap() })));
+    assert.match(j, /Power-cycle the device/, `${cols}: fixture guard`);
+    assert.match(j, /Then refresh its values \(Actions menu\) to see if replies come back\./, `${cols}: the value refresh is on screen, whole`);
+    assert.match(j, /Re-interview/, `${cols}: the third row is drawn`);
+    assert.match(j, /replies lost — an interview needs them/, `${cols}: with its whole blocked chip`);
+    assert.doesNotMatch(j, /still owed|score pending|owed — pending/, `${cols}: no owed line`);
+  }
+  // Control: a scored kind on the same node still says its probes are owed.
+  const rp = plain(renderRemedy(ctxWith(200, 40, [sym()], { probeable: () => true, verifyOwedFor: () => 3, autoPingState: () => apSnap() })));
+  assert.match(rp, /3 verification probes still owed — the score is pending, not absent/);
+  // Every kind the ledger never scores, not only this one (review: the CHANGELOG names them all).
+  // missed-report's node is not probeable, so it never reaches the owed branch.
+  for (const kind of ['node-down', 'repeated-frames'] as const) {
+    const j = plain(renderRemedy(ctxWith(200, 40, [sym({ kind, severity: kind === 'node-down' ? 'crit' : 'warn' })], { probeable: () => true, verifyOwedFor: () => 3, autoPingState: () => apSnap() })));
+    assert.match(j, /not measured by the ledger/, `${kind}: fixture guard`);
+    assert.doesNotMatch(j, /still owed|score pending|owed — pending/, `${kind}: no owed line`);
+  }
+  // At 80 columns each row keeps its [cost · basis] tag through its short title (review).
+  const at80 = plain(renderRemedy(ctxWith(80, 40, [mr])));
+  assert.match(at80, /· Power-cycle the device \[physical · lore\]/, at80);
+  assert.match(at80, /· Then check what sits between it and the controller \[physical · lore\]/, at80);
+  const lr80 = plain(renderRemedy(ctxWith(80, 40, [{ ...mr, nodeId: 300 }])));
+  assert.match(lr80, /· Close the distance or clear the obstruction \[physical · lore\]/, lr80);
+});
+
 test('with no auto-ping runner only a card of a kind with a recovery metric says auto-ping is off (v0.79.9)', () => {
   // ghost-suspect, chatty-device and edge-cluster have metric 'none': no
   // traffic scores their recovery, so "any score must come from the node's
@@ -1202,15 +1434,17 @@ test('with a runner the summary line says the engine can also write on its own, 
 test('the all-clear claims what its branch checked: no symptom firing, thin timeout windows counted, and no "nothing is acted on" under a runner (v0.79.9)', () => {
   // The branch tests `symptoms.length === 0`. "None is currently anomalous" was
   // a judgment no detector made on a node whose 10-minute window held fewer
-  // than MIN_WINDOW_TX sends: both return-path detectors skip it.
+  // than MIN_WINDOW_TX sends (v0.82.0: and that gets no 24 h missed-replies
+  // verdict either: too few sends, asleep or Dead, listening flag unknown, or
+  // a clock stepped back).
   const blind = plain(renderRemedy(engCtx(80, 30, { ...ENG, timeoutWindowBlind: 2 })));
   assert.match(blind, /✓ All clear — 3 nodes learned, no symptoms detected\./, 'fixture guard: the green branch');
   assert.doesNotMatch(blind, /anomalous/);
   assert.match(blind, /for the 12:00–16:00 band, and no symptom is firing\./);
-  assert.match(blind, /\(2 of 3: too little traffic in 10 min to rate timeouts\.\)/, 'a count, no verdict word');
+  assert.match(blind, /\(2 of 3: not rated on timeouts — too quiet, asleep or Dead\.\)/, 'a count, no verdict word');
   assert.doesNotMatch(blind, /not clear/);
   // Control: no thin window, no note.
-  assert.doesNotMatch(plain(renderRemedy(engCtx(80, 30, ENG))), /too little traffic|too quiet/);
+  assert.doesNotMatch(plain(renderRemedy(engCtx(80, 30, ENG))), /not rated|too quiet/);
   // Under a runner "nothing is acted on" is false; without one it stays.
   const clear = (cols: number, over: Partial<DataProvider>): string[] =>
     renderRemedy({ view: mkView(cols, 30), data: { ...data([]), engineStatus: () => ENG, ...over }, visibleNodes: nodes, filtering: false, actionsEnabled: true });
@@ -1225,7 +1459,7 @@ test('the all-clear claims what its branch checked: no symptom firing, thin time
     fits(lines, cols, `${cols}`);
     const txt = plain(lines);
     assert.doesNotMatch(txt, /…/, `${cols}: nothing clipped mid-claim`);
-    assert.match(txt, /\(38(?: of |\/)38:? too (?:little traffic in 10 min|quiet in 10 min|quiet) to rate timeouts\.\)/, `${cols}`);
+    assert.match(txt, /\(38(?: of |\/)38:? (?:not rated on timeouts(?: — too quiet, asleep or Dead)?|too quiet, asleep or Dead to rate timeouts)\.\)/, `${cols}`);
     assert.match(txt, /(?:the )?engine can (?:also )?write on its own/i, `${cols}`);
   }
 });
@@ -1292,6 +1526,174 @@ test('a node-down card whose ladder gave up says what the ladder did, in the HA 
   }
 });
 
+test('a summons no card shows takes the no-symptom state from every coverage verdict: REMEDY names the node, why no card shows it, and its spent ladder, at every width (v0.82.0 review)', () => {
+  // Round 35: auto-ping keeps a node it gave up on through a roster blink, and
+  // the engine does not judge a node off the roster, so with no symptom REMEDY
+  // read "✓ All clear — … no symptoms detected." beside Home Assistant's
+  // summons for the same node.
+  const off = apNode({ nodeId: 7, deadSinceMs: now - 90 * 60_000, attempts: 3, gaveUp: true, offRosterSinceMs: now - 2 * 60_000 });
+  const on = apNode({ nodeId: 7, deadSinceMs: now - 90 * 60_000, attempts: 0, launchGaveUp: true });
+  // Off the roster the snapshot has no node 7; the registry still names it.
+  const over = (ns: AutoPingNodeState[], seven?: NodeSnapshot, eng: Partial<typeof ENG> = {}): Partial<DataProvider> => ({
+    engineStatus: () => ({ ...ENG, ...eng }), autoPingState: () => apSnap(ns),
+    nodeById: (id) => (id === 7 ? seven : nodes.find((n) => n.nodeId === id)), nodeName: (id) => (id === 7 ? 'Kitchen Switch' : null) });
+  const rows = (cols: number, syms: Symptom[], ns: AutoPingNodeState[], seven?: NodeSnapshot, eng?: Partial<typeof ENG>, height = 16): string[] => {
+    const lines = renderRemedy(ctxWith(cols, height, syms, over(ns, seven, eng)));
+    fits(lines, cols, `${cols}`);
+    return lines.map((l) => l.replace(/\x1b\[[0-9;]*m/g, ''));
+  };
+  const want: Record<number, string[]> = {
+    40: ['    ✗ No symptoms, but 1 needs a human:', '', '    #7 — off the roster 2m', '      DOWN — auto-ping gave up (3 tries)'],
+    60: ['    ✗ No symptoms, but 1 needs a human:', '', '    #7 Kitchen Switch — off the roster 2m', '      Node is DOWN — auto-ping gave up after 3 attempts'],
+    80: ['    ✗ No symptoms, but 1 node needs a human — no card shows it:', '',
+      '    #7 Kitchen Switch — off the roster 2m; the engine does not judge it there', '      Node is DOWN — auto-ping gave up after 3 unanswered attempts'],
+  };
+  for (const cols of [40, 60, 80, 120]) {
+    const r = rows(cols, [], [off]);
+    assert.match(r[1], /  needs a human$/, `${cols}: the title`);
+    assert.doesNotMatch(r.join('\n'), /All clear|no symptoms detected/, `${cols}`);
+    assert.deepEqual(r.slice(3, 7), want[cols] ?? want[80], `${cols}`);
+  }
+  // Gone since auto-ping's last pass, which has not dated it yet; and on the
+  // roster Dead, or Unknown, which is no reading, with no node-down (back since
+  // the engine's last tick, say). `on` is a ladder whose pings never left.
+  const unsent = '      Node is DOWN — auto-ping could not send its pings; node not tested';
+  assert.deepEqual(rows(80, [], [on]).slice(5, 7), ['    #7 Kitchen Switch — off the roster; the engine does not judge it there', unsent]);
+  const seven = (status: NodeStatus): NodeSnapshot => ({ ...node(7), name: 'Kitchen Switch', status, statusLabel: NODE_STATUS_LABEL[status] });
+  for (const st of [NodeStatus.Dead, NodeStatus.Unknown]) {
+    for (const n of [on, { ...on, offRosterSinceMs: now - 2 * 60_000 }]) {
+      assert.deepEqual(rows(80, [], [n], seven(st)).slice(5, 7), ['    #7 Kitchen Switch — no node-down at the engine\'s last tick', unsent], NODE_STATUS_LABEL[st]);
+    }
+  }
+  // Two of them; and on a roster that holds only the controller, where "No
+  // nodes yet" said nothing had been diagnosed.
+  const two = [off, apNode({ nodeId: 9, attempts: 3, gaveUp: true })];
+  const heads: Record<number, string> = { 40: '    ✗ No symptoms, but 2 need a human:', 60: '    ✗ No symptoms, but 2 need a human:',
+    80: '    ✗ No symptoms, but 2 nodes need a human — no card shows them:' };
+  for (const cols of [40, 60, 80]) assert.equal(rows(cols, [], two)[3], heads[cols]);
+  assert.deepEqual(rows(80, [], two).slice(5, 9).map((l) => l.slice(0, 26)), ['    #7 Kitchen Switch — off', '      Node is DOWN — auto-p', '    #9 Node 9 — off the ro', '      Node is DOWN — auto-p'].map((l) => l.slice(0, 26)));
+  const alone = rows(80, [], [off], undefined, { ready: 0, total: 0, timeoutReady: 0, rttReady: 0, rssiReady: 0 });
+  assert.match(alone[1], /  needs a human$/);
+  // With no learned yardstick "No symptoms" would describe the instrument, as
+  // the learning state says of itself: there too, and in a band where nothing
+  // has graduated.
+  assert.equal(alone[3], '    ✗ 1 node needs a human — no card shows it:');
+  const learning = (cols: number, ns: AutoPingNodeState[]) => rows(cols, [], ns, undefined, { timeoutReady: 0, rttReady: 0 })[3];
+  assert.deepEqual([40, 60, 80, 120].map((cols) => learning(cols, [off])),
+    ['    ✗ 1 needs a human:', ...Array.from({ length: 3 }, () => '    ✗ 1 node needs a human — no card shows it:')]);
+  assert.equal(learning(80, two), '    ✗ 2 nodes need a human — no card shows them:');
+  assert.equal(rows(80, [], [off], undefined, { rttReady: 0 })[3], '    ✗ No symptoms, but 1 node needs a human — no card shows it:', 'one series learned: a detector can fire');
+  assert.match(rows(80, [], [], undefined, { ready: 0, total: 0, timeoutReady: 0, rttReady: 0, rssiReady: 0 })[1], /  controller only$/, 'control: no summons');
+  // Beside other symptoms: under the summary line, before the first card.
+  const r = rows(80, [sym()], [off, apNode({ nodeId: 5, attempts: 3, gaveUp: true })], undefined, undefined, 30);
+  assert.match(r[1], /  1 symptom$/);
+  assert.deepEqual(r.slice(3, 5), [
+    '  ✗ #7 Kitchen Switch — off the roster 2m; the engine does not judge it there',
+    '      Node is DOWN — auto-ping gave up after 3 unanswered attempts',
+  ]);
+  assert.equal(r.filter((l) => /^ {2}✗ #5/.test(l)).length, 1, 'a give-up whose node-down is not among the symptoms has a row, by any id');
+  // A card of another kind on its node is not its summons: the engine read the
+  // node alive for a tick, so its node-down arms again beside a dead-flap.
+  assert.ok(rows(80, [sym({ kind: 'dead-flap', severity: 'crit', nodeId: 7 })], [on], seven(NodeStatus.Dead), undefined, 30)
+    .includes('  ✗ #7 Kitchen Switch — no node-down at the engine\'s last tick'));
+  // An episode still open is on the summons state as on every other.
+  const open = { ...over([off]), openEpisodes: () => [{ key: '9:dead-flap', nodeId: 9, kind: 'dead-flap' as SymptomKind, onsetMs: now - 60_000, actionKind: null, confounded: false, beforeFreshN: 2, confirming: false }] } as Partial<DataProvider>;
+  assert.match(plain(renderRemedy(ctxWith(80, 24, [], open))), /needs a human[\s\S]*1 episode[\s\S]*ENGINE/);
+  // Controls: a node-down card carries its own give-up, and a ladder still
+  // working is no summons.
+  const down = sym({ kind: 'node-down', severity: 'crit', nodeId: 7 });
+  assert.doesNotMatch(rows(80, [down], [off], undefined, undefined, 30).join('\n'), /✗ #7|no card shows|needs a human/);
+  assert.match(rows(80, [], [apNode({ nodeId: 7, deadSinceMs: now - 20 * 60_000, attempts: 1 })])[1], /  all clear$/);
+});
+
+test('a given-up node that reads Alive, Awake or Asleep needs no human: REMEDY keeps its coverage state and says the summons is from auto-ping\'s last pass, at every width (v0.82.0 review)', () => {
+  // The engine ends the node-down at its own tick and auto-ping the summons at
+  // its next, up to a tick later. In between REMEDY read "1 node needs a human"
+  // over "Node is DOWN" for a node the roster read alive, on every ordinary
+  // recovery, and "off the roster" for one back on it from a blink.
+  const seven = (status: NodeStatus): NodeSnapshot => ({ ...node(7), status, statusLabel: NODE_STATUS_LABEL[status] });
+  const gave = (id: number) => apNode({ nodeId: id, deadSinceMs: now - 90 * 60_000, attempts: 3, gaveUp: true, offRosterSinceMs: now - 2 * 60_000 });
+  const render = (cols: number, status: NodeStatus, ids: number[], eng: Partial<typeof ENG> = {}, syms: Symptom[] = []): string[] => {
+    const lines = renderRemedy(ctxWith(cols, 24, syms, { engineStatus: () => ({ ...ENG, ...eng }), autoPingState: () => apSnap(ids.map(gave)),
+      nodeById: (id) => (id === 9 ? undefined : { ...seven(status), nodeId: id }) }));
+    fits(lines, cols, `${cols}`);
+    return lines.map((l) => l.replace(/\x1b\[[0-9;]*m/g, ''));
+  };
+  const note = (ls: string[]): string[] => ls.filter((l) => /last pass/.test(l));
+  for (const [st, word] of [[NodeStatus.Alive, 'alive'], [NodeStatus.Awake, 'awake'], [NodeStatus.Asleep, 'asleep']] as const) {
+    for (const [what, eng, title] of [['clear', {}, 'all clear'], ['partial', { rttReady: 1 }, 'no symptoms · partial coverage'], ['learning', { timeoutReady: 0, rttReady: 0 }, 'learning']] as const) {
+      const r = render(80, st, [7], eng);
+      assert.ok(r[1].endsWith(`  ${title}`), `${what}: ${r[1]}`);
+      assert.deepEqual(note(r), [`    (auto-ping's summons of #7 is from its last pass; it reads ${word} now.)`], what);
+      assert.doesNotMatch(r.join('\n'), /DOWN|needs? a human|off the roster/, what);
+    }
+  }
+  const at = (cols: number, ids: number[]): string[] => note(render(cols, NodeStatus.Alive, ids));
+  assert.deepEqual([40, 60, 80, 120].map((cols) => at(cols, [7])[0]), [
+    '    (last pass\'s summons: #7.)', '    (auto-ping\'s summons of #7 is from its last pass.)',
+    '    (auto-ping\'s summons of #7 is from its last pass; it reads alive now.)', '    (auto-ping\'s summons of #7 is from its last pass; it reads alive now.)']);
+  assert.deepEqual([40, 60, 80].map((cols) => at(cols, [6, 7, 8])[0]), [
+    '    (last pass\'s summons: 3 nodes.)', '    (auto-ping\'s summons of 3 nodes is from its last pass.)',
+    '    (auto-ping\'s summons of 3 nodes is from its last pass; none reads dead now.)']);
+  // Beside one that does need a human (node 9, off the roster) it is a note
+  // under that node's rows; beside a symptom, which makes no claim of health,
+  // it is nothing.
+  const both = render(80, NodeStatus.Alive, [7, 9]);
+  assert.match(both[1], /  needs a human$/);
+  assert.equal(both[3], '    ✗ No symptoms, but 1 node needs a human — no card shows it:');
+  assert.equal(both[7], '    (auto-ping\'s summons of #7 is from its last pass; it reads alive now.)');
+  // The note counts the nodes that are back, not the one with rows above it.
+  assert.equal(render(80, NodeStatus.Alive, [7, 8, 9])[7], '    (auto-ping\'s summons of 2 nodes is from its last pass; none reads dead now.)');
+  assert.doesNotMatch(render(80, NodeStatus.Alive, [7], {}, [sym()]).join('\n'), /✗ #7|last pass|need/);
+});
+
+test('summons no card shows never push the card the cursor acts on off the screen: two nodes\' rows, or one line, under the summary (v0.82.0 review)', () => {
+  // Uncapped, ten given-up nodes hid the card `p` acts on, with no CONFIRM box,
+  // at 80x24, and six hid its plan.
+  const gave = (k: number) => Array.from({ length: k }, (_, i) => apNode({ nodeId: 20 + i, deadSinceMs: now - 90 * 60_000, attempts: 3, gaveUp: true }));
+  const render = (k: number, rows: number, syms: Symptom[], cursor = 0) => {
+    const cx = ctxWith(80, rows, syms, { autoPingState: () => apSnap(gave(k)) });
+    cx.view.remedyCursor = cursor;
+    const lines = renderRemedy(cx);
+    fits(lines, 80, `${k}`);
+    return { ls: lines.map((l) => l.replace(/\x1b\[[0-9;]*m/g, '')), anchor: cx.view.remedyAnchorId };
+  };
+  const down = sym({ kind: 'node-down', severity: 'crit', nodeId: 6 });
+  const card = (ls: string[], from: RegExp): string[] => { const a = ls.findIndex((l) => from.test(l)); return a < 0 ? [] : ls.slice(a, ls.findIndex((l, i) => i > a && l.trim() === '')); };
+  const whole = card(render(0, 60, [down]).ls, /node-down {2}#6/);
+  assert.ok(whole.length > 4, 'the card has its plan');
+  const kept = (ls: string[]): string[] => ls.filter((l) => /^ {2}✗ /.test(l)).map((l) => l.replace(/ — .*/, ''));
+  for (const [k, want] of [[1, ['  ✗ #20 Node 20']], [2, ['  ✗ #20 Node 20', '  ✗ #21 Node 21']], [3, ['  ✗ #20 Node 20', '  ✗ #21 Node 21', '  ✗ 1 more needs a human']],
+    [12, ['  ✗ #20 Node 20', '  ✗ #21 Node 21', '  ✗ 10 more need a human']]] as const) {
+    const r = render(k, 24, [down]);
+    assert.equal(r.anchor, '6:node-down');
+    assert.deepEqual(card(r.ls, /node-down {2}#6/), whole, `${k} kept: the card and its plan, whole`);
+    assert.deepEqual(kept(r.ls), want, `${k}`);
+  }
+  assert.ok(render(3, 24, [down]).ls.includes('  ✗ 1 more needs a human — see ENGINE'));
+  // Where the rows would cut it, one line with the count: at the exact height,
+  // and one row under it; a second card's footer counts as a row.
+  const tall = 3 + 1 + 2 + 1 + whole.length + 1; // frame, summary, one node's rows, spacer, the card and its blank
+  for (const [syms, extra] of [[[down], 0], [[down, sym({ nodeId: 7 })], 1]] as const) {
+    assert.deepEqual(kept(render(1, tall + extra, [...syms]).ls), ['  ✗ #20 Node 20'], `${syms.length} card(s): fits exactly`);
+    const r = render(1, tall + extra - 1, [...syms]);
+    assert.deepEqual(kept(r.ls), ['  ✗ 1 node needs a human'], `${syms.length} card(s): one row short`);
+    assert.deepEqual(card(r.ls, /node-down {2}#6/), whole);
+  }
+  assert.deepEqual(kept(render(3, tall - 1, [down]).ls), ['  ✗ 3 nodes need a human']);
+  // The card measured is the CURSOR's, not the first: here the second and
+  // last, a card of another height.
+  const both = [down, sym({ nodeId: 7, kind: 'chatty-device' })];
+  const last = card(render(0, 60, both, 1).ls, /chatty-device {2}#7/);
+  assert.ok(last.length > 4 && last.length !== whole.length, `heights ${last.length} and ${whole.length}`);
+  const fit = 3 + 1 + 2 + 1 + last.length + 1 + 1; // as above, with the footer
+  for (const [h, want] of [[fit, '  ✗ #20 Node 20'], [fit - 1, '  ✗ 1 node needs a human']] as const) {
+    const r = render(1, h, both, 1);
+    assert.equal(r.anchor, '7:chatty-device');
+    assert.deepEqual([kept(r.ls), card(r.ls, /chatty-device {2}#7/)], [[want], last], `${h} rows`);
+  }
+});
+
 test('with no runner the all-clear ends on one whole form at every width, never cut blind (v0.79.9)', () => {
   // Pushed unfitted, the frame cut it to "— adv" at 40 columns and to
   // "nothing" at 60, as it cut the summary's tail to "you run the acti".
@@ -1332,11 +1734,14 @@ const PARTIAL = { enabled: true as const, ready: 33, total: 39, timeoutReady: 33
 test('partial coverage counts the nodes too quiet to rate timeouts, beside the timeout count (v0.80.0)', () => {
   // `timeouts 33/39` read as 33 nodes judged while the two return-path
   // detectors skip every node whose 10-minute window holds under 20 sends —
-  // and the output was byte-identical for timeoutWindowBlind 0 and 39.
+  // and the output was byte-identical for timeoutWindowBlind 0 and 39. Since
+  // v0.82.0 the count is the nodes NO timeout detector rates.
   const quiet = plain(renderRemedy(engCtx(80, 24, { ...PARTIAL, timeoutWindowBlind: 38 })));
   assert.match(quiet, /timeouts 33\/39\s+unmeasured 38\s+rtt 23\/39/, `the token follows the series it qualifies: ${quiet}`);
-  assert.match(quiet, /timeout: 38 too quiet in 10 min to rate — return-path detectors skip them\./, quiet);
-  assert.match(plain(renderRemedy(engCtx(120, 24, { ...PARTIAL, timeoutWindowBlind: 38 }))), /— the return-path detectors skip them\./);
+  assert.match(quiet, /timeout: 38 too quiet, asleep or Dead — timeout detectors skip them\./, quiet);
+  assert.match(plain(renderRemedy(engCtx(120, 24, { ...PARTIAL, timeoutWindowBlind: 38 }))), /timeout: 38 not rated — too quiet, asleep or Dead; no timeout detector judges them\./);
+  assert.match(plain(renderRemedy(engCtx(60, 24, { ...PARTIAL, timeoutWindowBlind: 38 }))), /timeout: 38 too quiet, asleep or Dead to rate\./, '60 columns');
+  assert.match(plain(renderRemedy(engCtx(40, 24, { ...PARTIAL, timeoutWindowBlind: 38 }))), /timeout: 38 not rated\./, '40 columns');
   const none = plain(renderRemedy(engCtx(80, 24, PARTIAL)));
   assert.doesNotMatch(none, /unmeasured|too quiet/, 'no thin window ⇒ neither the token nor the line');
   assert.notEqual(quiet, none, 'the screen changes with timeoutWindowBlind');
@@ -1403,8 +1808,8 @@ test('every empty state, its ceiling note and the all-clear headline are whole a
   // lines was cut blind, and the rssi note likewise. The disabled and no-nodes
   // paragraphs were cut at 60, the session's minimum, the ceiling note's second
   // line ended `slowdown is …`, and the ✓ headline stopped mid-word at 40.
-  const words = (W: number, eng: ReturnType<DataProvider['engineStatus']>): { lines: string[]; text: string } => {
-    const lines = renderRemedy(engCtx(W, 30, eng)).map((l) => l.replace(/\x1b\[[0-9;]*m/g, ''));
+  const words = (W: number, eng: ReturnType<DataProvider['engineStatus']>, mk = engCtx): { lines: string[]; text: string } => {
+    const lines = renderRemedy(mk(W, 30, eng)).map((l) => l.replace(/\x1b\[[0-9;]*m/g, ''));
     fits(lines, W, `${W}`);
     for (const l of lines) assert.doesNotMatch(l, / …$/, `${W}: no paragraph line is clipped: "${l}"`);
     return { lines, text: lines.slice(3, -1).map((l) => l.trim()).filter(Boolean).join(' ') };
@@ -1419,7 +1824,8 @@ test('every empty state, its ceiling note and the all-clear headline are whole a
     assert.match(clear.text, /\(rssi (is )?short on 2[:—]/, `${W}: the rssi note is a whole form: ${clear.text}`);
     for (const l of clear.lines) assert.doesNotMatch(l, /graduated timeout a$|rtt bas$|— th$/, `${W}: no line ends mid-word: "${l}"`);
     assert.match(words(W, OFF).text, /The symptom engine is not running on this install \(no baselines store configured\), so nothing is being diagnosed\./, `${W}: disabled`);
-    assert.match(words(W, NONE).text, /The engine is running but the roster is empty — nothing has been measured, so nothing can be diagnosed or cleared\. This is normal for the first seconds after a restart\./, `${W}: no nodes`);
+    assert.match(words(W, NONE, noRosterCtx).text, /No roster has loaded yet, so nothing has been measured, diagnosed or cleared\./, `${W}: no nodes`);
+    assert.match(words(W, NONE).text, /The roster holds no node besides the controller, so no other device is measured or diagnosed\. Its serial link is shown on INTERFERENCE\./, `${W}: controller only`);
     assert.match(words(W, LEARN).text, CEILING, `${W}: learning`);
     assert.match(words(W, PARTIAL).text, CEILING, `${W}: partial`);
   }
@@ -1444,12 +1850,12 @@ test('the learning state says what its `unmeasured N` means, on a line of its ow
   const quiet = plain(renderRemedy(engCtx(80, 24, { ...LEARN, timeoutWindowBlind: 38 })));
   assert.match(quiet, /◷ Learning/, 'fixture guard: the learning branch');
   assert.match(quiet, /timeouts 0\/39\s+unmeasured 38/, quiet);
-  assert.match(quiet, /\n {4}timeout: 38 too quiet in 10 min to rate — return-path detectors skip them\.\n/, quiet);
-  assert.match(plain(renderRemedy(engCtx(120, 24, { ...LEARN, timeoutWindowBlind: 38 }))), /— the return-path detectors skip them\./);
+  assert.match(quiet, /\n {4}timeout: 38 too quiet, asleep or Dead — timeout detectors skip them\.\n/, quiet);
+  assert.match(plain(renderRemedy(engCtx(120, 24, { ...LEARN, timeoutWindowBlind: 38 }))), /; no timeout detector judges them\./);
   // It follows the paragraph, and comes before the ceiling note.
   const both = plain(renderRemedy(engCtx(80, 24, { ...LEARN, timeoutWindowBlind: 38, rttCeiling: 9 }))).split('\n');
   const para = both.findIndex((l) => /Nothing here is a health claim yet/.test(l));
-  const line = both.findIndex((l) => /too quiet in 10 min to rate/.test(l));
+  const line = both.findIndex((l) => /too quiet, asleep or Dead/.test(l));
   const ceil = both.findIndex((l) => /^ {4}rtt: 9 with no learned normal/.test(l));
   assert.ok(para >= 0 && line === para + 1 && ceil === line + 1, `order: ${para}, ${line}, ${ceil}`);
   // Control: no thin window, neither the token nor the line.
@@ -1516,6 +1922,24 @@ test('an over-80 candidate title keeps its [cost · basis] tag through a short f
   assert.match(plain(renderRemedy(ctx(120, 30, [edge]))), /▎ Correlated cluster on a shared route — check the common relay, not each node\n/);
 });
 
+test('the quiet-node card judged on a Dead reading keeps its head row whole at 60 and 80 columns through its short form (v0.82.0 review)', () => {
+  // Round 35: the 81-column headline was the only one over 74 with no short
+  // form, clipped at 80 to `… a ping often …` and at 60 to `… the driver …`.
+  const q = sym({ kind: 'quiet-node', nodeId: 7, nodeDead: true, evidence: [{ label: 'last heard', value: '7.2h ago' }, { label: 'driver status', value: 'Dead' }],
+    narrative: 'Node 7 is now marked Dead by the driver — a transmission to it failed. It is a mains node that has not been heard from in 7.2h.' });
+  const head = (cols: number, s = q) => plain(renderRemedy(ctx(cols, 30, [s]))).split('\n').find((l) => /▎ /.test(l)) ?? '';
+  assert.equal(head(80), '    ▎ Quiet and now marked Dead — a ping often revives it');
+  assert.equal(head(60), '    ▎ Quiet and now marked Dead — a ping often revives it');
+  assert.equal(head(120), '    ▎ Node is quiet and now marked Dead — the driver proved it, a ping often revives it');
+  // Control: the quiet card not judged Dead keeps its own words where they do
+  // not fit, never the Dead card's short form under a narrative saying the
+  // driver has not marked the node Dead (round 35 critique).
+  const notDead = sym({ kind: 'quiet-node', nodeId: 7, evidence: [{ label: 'last heard', value: '7.2h ago' }],
+    narrative: 'Node 7 is a mains node that has not been heard from in 7.2h. The driver has not marked it Dead.' });
+  assert.equal(head(60, notDead), '    ▎ Node is quiet — confirm reachability before assuming …');
+  assert.equal(head(80, notDead), '    ▎ Node is quiet — confirm reachability before assuming a fault');
+});
+
 test('every rebuild (healNode) candidate on REMEDY names priority routes at 80 and 120 columns (v0.80.0)', () => {
   // Picked by wrapped line, the caveat lost its object — `…deletes any
   // manually-set priority …` at 80 — and route-churn's never named it at all.
@@ -1533,4 +1957,284 @@ test('every rebuild (healNode) candidate on REMEDY names priority routes at 80 a
   }
   const seen = kinds.filter((kind) => plain(renderRemedy(ctx(120, 40, [sym({ kind })]))).includes('▸ Rebuild routes'));
   assert.ok(seen.length >= 4, `fixture: most of these kinds carry a rebuild candidate: ${seen.join(', ')}`);
+});
+
+// ── review round 28 ──────────────────────────────────────────────────────────
+
+test('a card of a kind whose metric is none names no owed probes: its score never comes (v0.82.0 review)', () => {
+  // Its episode closes unverifiable, whatever the probes return; the card with
+  // no runner already left these kinds out.
+  const over = { probeable: () => true, verifyOwedFor: () => 3, autoPingState: () => apSnap() };
+  for (const kind of ['ghost-suspect', 'chatty-device', 'edge-cluster'] as const) {
+    assert.equal(metricOf(kind), 'none', `${kind}: fixture guard`);
+    const s = sym({ kind, severity: kind === 'chatty-device' ? 'watch' : 'warn', ...(kind === 'edge-cluster' ? { nodeId: 6, members: [7, 8] } : {}) });
+    const j = plain(renderRemedy(ctxWith(200, 40, [s], over)));
+    assert.match(j, new RegExp(kind), `${kind}: fixture guard, the card is drawn`);
+    assert.doesNotMatch(j, /still owed|score pending|owed — pending/, `${kind}: no owed line`);
+  }
+  // Control: a kind with a recovery metric on the same node still names them.
+  assert.match(plain(renderRemedy(ctxWith(200, 40, [sym()], over))), /3 verification probes still owed — the score is pending, not absent/);
+});
+
+test('the owed line: one probe in the singular, and on a card folded under a cluster (review)', () => {
+  const over = (owed: number) => ({ probeable: () => true, verifyOwedFor: () => owed, autoPingState: () => apSnap() });
+  assert.match(plain(renderRemedy(ctxWith(200, 40, [sym()], over(1)))), /○ 1 verification probe still owed — the score is pending, not absent/);
+  const folded = plain(renderRemedy(ctxWith(200, 40, [sym({ subsumedBy: '10:edge-cluster' })], over(3))));
+  assert.match(folded, /edge cluster/, 'fixture guard: drawn as a member');
+  assert.match(folded, /3 verification probes still owed/);
+});
+
+test('probes HELD for a node the verification lane does not probe are not called a pending score, and the line fits 60, 80 and 120 columns (v0.82.0 review)', () => {
+  // Through the first fix the held burst of a dead-flap on a node that stayed
+  // Dead was shown as "○ 5 verification probes still owed — the score is
+  // pending, not absent", and that episode closed unverifiable.
+  const over = (owed: number, held: boolean) => ({ probeable: () => true, verifyOwedFor: () => owed, verifyHeld: () => held, autoPingState: () => apSnap() });
+  const want: Record<number, string> = {
+    60: '○ 5 verification probes held, not sent',
+    80: '○ 5 verification probes held, not sent — the lane is not probing this node',
+    120: '○ 5 verification probes held, not sent — the verification lane is not probing this node',
+  };
+  for (const cols of [60, 80, 120]) {
+    const lines = renderRemedy(ctxWith(cols, 40, [sym({ kind: 'dead-flap', severity: 'crit' })], over(5, true))).map((l) => l.replace(/\x1b\[[0-9;]*m/g, ''));
+    assert.ok(lines.every((l) => [...l].length <= cols), `${cols}: a row overflows`);
+    const row = lines.find((l) => /verification probes held/.test(l));
+    assert.equal(row?.trim(), want[cols], `${cols}: ${JSON.stringify(lines.filter((l) => /probe/.test(l)))}`);
+    assert.ok(!lines.some((l) => /pending/.test(l)), `${cols}: no pending score`);
+  }
+  // One in the singular; the narrowest form below 60.
+  assert.match(plain(renderRemedy(ctxWith(200, 40, [sym()], over(1, true)))), /○ 1 verification probe held, not sent — the verification lane is not probing this node/);
+  assert.match(plain(renderRemedy(ctxWith(40, 40, [sym()], over(5, true)))), /○ 5 verify probes held/);
+  // Not held: the pending line, as before.
+  assert.match(plain(renderRemedy(ctxWith(200, 40, [sym()], over(5, false)))), /○ 5 verification probes still owed — the score is pending, not absent/);
+});
+
+test('M4: the two-sided footer puts the cards above under ▴ and those below under ▾, from one card above (review)', () => {
+  const many = (n: number): Symptom[] => Array.from({ length: n }, (_, i) => sym({ kind: 'weak-signal', severity: 'watch', nodeId: 100 + i }));
+  const footerAt = (n: number, cursor: number): string => {
+    const cx = ctx(80, 24, many(n));
+    cx.view.remedyCursor = cursor;
+    return renderRemedy(cx).map((l) => l.replace(/\x1b\[[0-9;]*m/g, '')).find((l) => /more symptoms? not shown/.test(l))?.trimEnd() ?? '';
+  };
+  assert.match(footerAt(12, 1), /^ {2}▴1 ▾10 more symptoms not shown/, 'one ↓ press keeps the count below');
+  assert.match(footerAt(12, 3), /^ {2}▴3 ▾8 more symptoms not shown/, 'each half under its own arrow');
+  // One card hidden below and none above: the singular follows the hidden count.
+  const two: Symptom[] = [sym({ severity: 'crit', kind: 'dead-flap', nodeId: 6 }), sym({ severity: 'warn', kind: 'return-path-degraded', nodeId: 7 })];
+  const footer = renderRemedy(ctx(100, 9, two)).map((l) => l.replace(/\x1b\[[0-9;]*m/g, '')).find((l) => /more symptoms? not shown/.test(l));
+  assert.match(footer ?? '', /^ {2}▾ 1 more symptom not shown/, `footer: "${footer}"`);
+});
+
+test('the unmeasured note\'s second form, at 84 columns, counts the thin windows (review)', () => {
+  const t = plain(renderRemedy(engCtx(84, 24, { ...PARTIAL, timeoutWindowBlind: 38 })));
+  assert.match(t, /\n {4}timeout: 38 not rated — too quiet, asleep or Dead; timeout detectors skip them\.\n/, t);
+});
+
+test('the all-clear\'s thin-window note: the middle and short forms, thin count first (review)', () => {
+  const e39 = { ...ENG, total: 39, timeoutReady: 39, rttReady: 39, rssiReady: 39, timeoutWindowBlind: 5 };
+  assert.match(plain(renderRemedy(engCtx(62, 30, e39))), /\(5 of 39: too quiet, asleep or Dead to rate timeouts\.\)/, '62 columns');
+  const e120 = { ...ENG, total: 120, timeoutReady: 120, rttReady: 120, rssiReady: 120, timeoutWindowBlind: 100 };
+  assert.match(plain(renderRemedy(engCtx(60, 30, e120))), /\(100\/120 not rated on timeouts\.\)/, '60 columns');
+});
+
+// ── review round 29 ──────────────────────────────────────────────────────────
+
+test('a kind with no recovery metric files its unscored episodes by cause, not as too few readings (v0.82.0 review)', () => {
+  // Its evidence floor is never met, so every closure lands in the plain
+  // counter whatever its readings; the row names the cause the scorer applies.
+  const counted = (kind: SymptomKind, n: number) => ({ unverifiableCount: (k: SymptomKind) => (k === kind ? n : 0) });
+  // The mesh-scoped kinds (no node) and node-down (a ledger carried from
+  // before v0.37 holds a count) take the same row (review).
+  for (const kind of ['ghost-suspect', 'chatty-device', 'edge-cluster', 'mesh-interference', 'controller-degraded', 'node-down'] as const) {
+    assert.equal(metricOf(kind), 'none', `${kind}: fixture guard`);
+    const meshScoped = kind === 'mesh-interference' || kind === 'controller-degraded';
+    const s = sym({ kind, severity: kind === 'chatty-device' ? 'watch' : kind === 'node-down' ? 'crit' : 'warn',
+      ...(kind === 'edge-cluster' ? { nodeId: 6, members: [7, 8] } : meshScoped ? { nodeId: null } : {}) });
+    const at = (cols: number, n = 3): string => plain(renderRemedy(ctxWith(cols, 40, [s], counted(kind, n))));
+    assert.match(at(200), /\n {4}○ 3 past episodes of this kind closed unscored — the kind has no recovery metric; by design, not a gap\n/, `${kind} at 200`);
+    assert.match(at(200, 1), /\n {4}○ 1 past episode of this kind closed unscored — the kind has no recovery metric; by design, not a gap\n/, `${kind}: singular`);
+    assert.match(at(80), /\n {4}○ 3 past episodes closed unscored — this kind has no recovery metric\n/, `${kind} at 80`);
+    assert.match(at(80, 1), /\n {4}○ 1 past episode closed unscored — this kind has no recovery metric\n/, `${kind}: singular at 80`);
+    assert.match(at(60), /\n {4}○ 3 past episodes closed unscored — no recovery metric\n/, `${kind} at 60`);
+    assert.match(at(60, 1), /\n {4}○ 1 past episode closed unscored — no recovery metric\n/, `${kind}: singular at 60`);
+    // A four-digit count overflows the third form at the narrowest session width.
+    assert.match(at(60, 1000), /\n {4}○ 1000 unscoreable — no recovery metric\n/, `${kind}: fourth form`);
+    for (const cols of [200, 80, 60]) assert.doesNotMatch(at(cols), /too few readings|could not be scored/, `${kind} at ${cols}`);
+    // Any tally row at zero, either arm's wording (review: a thin-evidence row
+    // drawn at zero on these cards passed the narrower check).
+    assert.doesNotMatch(at(200, 0), /○ 0 |closed unscored|could not be scored|unscoreable/, `${kind}: silent at zero`);
+  }
+  // Control: a kind with a recovery metric keeps the fixable reading.
+  assert.match(plain(renderRemedy(ctxWith(200, 40, [sym()], counted('return-path-degraded', 3)))),
+    /○ 3 past episodes of this kind could not be scored — too few readings to judge recovery/);
+});
+
+test('the owed line at 60 columns: the middle form, singular and plural (review)', () => {
+  const over = (owed: number) => ({ probeable: () => true, verifyOwedFor: () => owed, autoPingState: () => apSnap() });
+  assert.match(plain(renderRemedy(ctxWith(60, 40, [sym()], over(1)))), /\n {4}○ 1 verification probe still owed — score pending\n/);
+  assert.match(plain(renderRemedy(ctxWith(60, 40, [sym()], over(3)))), /\n {4}○ 3 verification probes still owed — score pending\n/);
+});
+
+test('before the engine\'s first tick since start, REMEDY reads "not judged yet" in place of every coverage state, at every width (v0.82.0 review)', () => {
+  // The symptom list is empty then only because the engine has not run: the
+  // all-clear and partial states said no symptom was firing while a node-down
+  // raised before the restart came back a tick later, and the unmeasured count
+  // read the missed-replies verdicts of a tick that had not happened.
+  const LEARN = { ...ENG, total: 39, ready: 0, timeoutReady: 0, rttReady: 0, rttCeiling: 0, rssiReady: 0 };
+  const states: Array<[string, ReturnType<DataProvider['engineStatus']>, RegExp]> = [
+    ['all-clear', ENG, /✓ All clear/],
+    ['all-clear, unmeasured', { ...ENG, timeoutWindowBlind: 2 }, /✓ All clear/],
+    ['partial', PARTIAL, /◑ No symptoms — partial detector coverage/],
+    ['partial, unmeasured', { ...PARTIAL, timeoutWindowBlind: 38 }, /◑ No symptoms — partial detector coverage/],
+    ['learning', { ...LEARN, timeoutWindowBlind: 38 }, /◷ Learning/],
+  ];
+  const heads: Record<number, string> = {
+    200: '    ◷ Not judged yet — the symptom engine has not run since start.',
+    80: '    ◷ Not judged yet — the symptom engine has not run since start.',
+    60: '    ◷ Not judged yet — no engine tick since start.',
+    40: '    ◷ Not judged yet.',
+  };
+  for (const [label, eng, guard] of states) {
+    // After the tick, and with the field absent (it reads as true): the state itself.
+    for (const after of [{ ...eng, ran: true }, eng]) assert.match(plain(renderRemedy(engCtx(80, 30, after))), guard, `${label}: ran ${String(after.ran)}`);
+    const para = [
+      `The roster holds ${eng.total} nodes besides the controller, but the engine has not`,
+      'judged them since the add-on started, so nothing here is diagnosed or',
+      'cleared — not even a node-down raised before the restart.',
+    ];
+    for (const cols of [200, 80, 60, 40]) {
+      const lines = plain(renderRemedy(engCtx(cols, 30, { ...eng, ran: false }))).split('\n');
+      const all = lines.join('\n');
+      const rule = lines.find((l) => l.includes('REMEDY')) ?? '';
+      assert.ok(rule.trimEnd().endsWith('not judged yet'), `${label} at ${cols}: title token: ${rule}`);
+      assert.ok(lines.includes(heads[cols]), `${label} at ${cols}: ${all}`);
+      assert.doesNotMatch(all, /All clear|No symptoms|no symptom|Learning|partial|unmeasured|too quiet|not rated|none rated/, `${label} at ${cols}: no verdict, no count: ${all}`);
+      for (const l of lines) assert.ok(visLen(l) <= cols, `${label} at ${cols}: ${l}`);
+      // The paragraph whole: line for line where it fits, re-flowed to whole words where not.
+      const body = lines.slice(lines.indexOf(heads[cols]) + 2).filter((l) => l.startsWith('    ') && l.trim() !== '');
+      if (cols >= 80) assert.deepEqual(body.slice(0, 3), para.map((l) => '    ' + l), `${label} at ${cols}`);
+      else assert.equal(body.map((l) => l.trim()).join(' ').slice(0, para.join(' ').length), para.join(' '), `${label} at ${cols}: ${all}`);
+    }
+  }
+  // One node: "it".
+  assert.match(plain(renderRemedy(engCtx(80, 30, { ...ENG, total: 1, ran: false }))), /\n {4}The roster holds 1 node besides the controller, but the engine has not\n {4}judged it since the add-on started/);
+  // The ledger's open episodes belong to this state too.
+  const cx = engCtx(80, 30, { ...ENG, ran: false });
+  (cx.data as { openEpisodes?: () => unknown[] }).openEpisodes = () => ([
+    { key: '7:rtt-degraded', nodeId: 7, kind: 'rtt-degraded', onsetMs: now - 300_000, actionKind: null, confounded: false, beforeFreshN: 4, confirming: true },
+    { key: '9:rate-fallback', nodeId: 9, kind: 'rate-fallback', onsetMs: now - 60_000, actionKind: null, confounded: false, beforeFreshN: 2, confirming: false },
+  ]);
+  assert.match(plain(renderRemedy(cx)), /\n {4}◷ The ledger is still scoring 2 episodes \(1 confirming\) — see ENGINE\.\n/);
+  // An engine that is off, has no roster, or has only the controller on it, is still said so first.
+  assert.match(plain(renderRemedy(engCtx(80, 30, { ...ENG, enabled: false, ran: false } as never))), /● Engine disabled\./);
+  assert.match(plain(renderRemedy(noRosterCtx(80, 30, { ...ENG, total: 0, ran: false }))), /◷ No nodes yet\./);
+  assert.match(plain(renderRemedy(engCtx(80, 30, { ...ENG, total: 0, ran: false }))), /○ No devices besides the controller\./);
+});
+
+test('a symptom the Log holds open that no card shows gives REMEDY a state of its own, ahead of the coverage states, at every width (v0.82.0 review)', () => {
+  type Open = ReturnType<NonNullable<DataProvider['unshownSymptoms']>>;
+  const render = (cols: number, open: Open, over: Partial<typeof ENG> = {}, more: Partial<DataProvider> = {}, syms: Symptom[] = []): string[] => {
+    const lines = renderRemedy(ctxWith(cols, 30, syms, { engineStatus: () => ({ ...ENG, ...over }), unshownSymptoms: () => open,
+      nodeById: (id) => (id >= 10 ? undefined : { ...node(id), status: NodeStatus.Alive, statusLabel: 'alive' }), nodeName: (id) => (id === 10 ? 'Hall Repeater' : null), ...more }));
+    fits(lines, cols, `${cols}`);
+    return lines.map((l) => l.replace(/\x1b\[[0-9;]*m/g, ''));
+  };
+  const at = (cols: number, open: Open, over: Partial<typeof ENG> = {}, more: Partial<DataProvider> = {}) => {
+    const ls = render(cols, open, over, more);
+    return ls.slice(3, ls.findIndex((l, i) => i > 3 && /^ *$/.test(l) && /^ *$/.test(ls[i + 1] ?? ''))).filter((l) => l.trim() !== '');
+  };
+  const head: Open[number] = { nodeId: 10, kind: 'edge-cluster', why: 'off-roster' };
+  // Whatever the coverage: clear, partial and learning.
+  for (const [what, over, counts] of [['clear', {}, 'timeouts 3/3'], ['partial', { rttReady: 1 }, 'rtt 1/3'], ['learning', { timeoutReady: 0, rttReady: 0 }, 'timeouts 0/3']] as const) {
+    const r = render(80, [head], over);
+    assert.ok(r[1].endsWith('  not seen to end'), `${what}: ${r[1]}`);
+    const b = at(80, [head], over);
+    assert.deepEqual(b.slice(0, 4), ['    ◷ No symptom is shown, but 1 has not been seen to end:', '    #10 Hall Repeater — edge-cluster (off the roster)',
+      '    It was raised earlier and no end has been logged, so this is not', '    an all-clear.'], what);
+    assert.ok(b[4].includes(counts), `${what}: ${b[4]}`);
+    assert.doesNotMatch(r.join('\n'), /All clear|No symptoms|Learning|firing/, what);
+  }
+  assert.deepEqual([40, 50, 60].map((cols) => at(cols, [head])[0]), ['    ◷ None shown, but 1 not seen to end:', '    ◷ None shown, but 1 not seen to end:', '    ◷ No symptom is shown, but 1 has not been seen to end:']);
+  assert.equal(at(38, Array.from({ length: 10 }, (_, i) => ({ ...head, nodeId: 10 + i })))[0], '    ◷ 10 not seen to end:');
+  // In node order, then by kind; the reason outlasts the name, the kind the reason.
+  // The MESH row is defensive: a held mesh-interference always has the
+  // controller-degraded card beside it, and beside a card no row is drawn.
+  const two: Open = [{ nodeId: 11, kind: 's2-desync', why: 'held' }, { nodeId: 10, kind: 'return-path-degraded', why: 'off-roster' }, head, { nodeId: null, kind: 'mesh-interference', why: 'held' }];
+  assert.deepEqual(at(80, two).slice(0, 7), ['    ◷ No symptom is shown, but 4 have not been seen to end:', '    MESH — mesh-interference (cannot be judged now)', '    #10 Hall Repeater — edge-cluster (off the roster)',
+    '    #10 Hall Repeater — return-path-degraded (off the roster)', '    #11 Node 11 — s2-desync (cannot be judged now)', '    They were raised earlier and no end has been logged, so this is not', '    an all-clear.']);
+  assert.deepEqual(at(50, two).slice(1, 5), ['    MESH — mesh-interference', '    #10 — edge-cluster (off the roster)', '    #10 — return-path-degraded (off the roster)', '    #11 Node 11 — s2-desync (cannot be judged now)']);
+  // Eight rows, then a count.
+  const many = (k: number): Open => Array.from({ length: k }, (_, i) => ({ nodeId: 20 + i, kind: 'rtt-degraded', why: 'off-roster' }));
+  assert.deepEqual([at(80, many(8)).filter((l) => /rtt-degraded/.test(l)).length, at(80, many(8)).some((l) => /more/.test(l))], [8, false]);
+  assert.deepEqual([at(80, many(10)).filter((l) => /rtt-degraded/.test(l)).length, at(80, many(10)).filter((l) => /more/.test(l))], [8, ['    … and 2 more']]);
+  // The notes the coverage states carry, and the ledger's line.
+  const eps = [{ key: '10:edge-cluster', nodeId: 10, kind: 'edge-cluster', onsetMs: now - 300_000, actionKind: null, confounded: false, beforeFreshN: null, confirming: false }];
+  const full = at(80, [head], { timeoutWindowBlind: 2 }, { openEpisodes: () => eps as never, autoPingState: () => apSnap([apNode({ nodeId: 7, gaveUp: true, attempts: 3 })]) });
+  assert.deepEqual(full.slice(5).map((l) => l.trimEnd()), ['    timeout: 2 too quiet, asleep or Dead — timeout detectors skip them.',
+    '    (auto-ping\'s summons of #7 is from its last pass; it reads alive now.)', '    ◷ The ledger has 1 open episode; it cannot be scored — see ENGINE.']);
+  // The only device off the roster: not "No devices besides the controller",
+  // and no count of a series over no node.
+  const none = render(80, [head], { total: 0, timeoutReady: 0, rttReady: 0, rssiReady: 0 });
+  assert.ok(none[1].endsWith('  not seen to end'));
+  assert.doesNotMatch(none.join('\n'), /No devices|0\/0/);
+  // A node-down whose node answers now is open until a tick judges it: the
+  // next one, or for a replacement the first after its interview.
+  const down = (nodeId: number, why: Open[number]['why'] = 'off-roster'): Open[number] => ({ nodeId, kind: 'node-down', why });
+  for (const [why, text] of [['back', 'back, not judged yet'], ['interview', 'interview unfinished'], ['registry', 'just interviewed'], ['off-roster', 'off the roster']] as const) {
+    const r = render(80, [down(7, why)]);
+    assert.ok(r[1].endsWith('  not seen to end'), `${why}: ${r[1]}`);
+    assert.equal(at(80, [down(7, why)])[1], `    #7 Node 7 Longish Name — node-down (${text})`);
+    assert.doesNotMatch(r.join('\n'), /All clear|firing/, why);
+  }
+  assert.ok(render(80, [])[1].endsWith('  all clear'));
+  // Under a kept summons: its own node-down is not listed twice, and the
+  // heading does not say there are no symptoms.
+  const gave: Partial<DataProvider> = { autoPingState: () => apSnap([apNode({ nodeId: 10, deadSinceMs: now - 90 * 60_000, attempts: 3, gaveUp: true, offRosterSinceMs: now - 2 * 60_000 })]) };
+  const s = render(80, [down(10), { nodeId: 11, kind: 'rtt-degraded', why: 'off-roster' }], {}, gave);
+  assert.ok(s[1].endsWith('  needs a human'));
+  assert.equal(s[3], '    ✗ 1 node needs a human — no card shows it:');
+  const i = s.indexOf('    Not shown, and not seen to end:');
+  assert.ok(i > 5, s.join('\n'));
+  assert.deepEqual(s.slice(i + 1, i + 3).map((l) => l.trimEnd()), ['    #11 Node 11 — rtt-degraded (off the roster)', '']);
+  // Another kind on the kept node itself has no row above, so it has one here.
+  const same = render(80, [down(10), { nodeId: 10, kind: 'rtt-degraded', why: 'off-roster' }], {}, gave);
+  assert.deepEqual(same.filter((l) => /\(off the roster\)/.test(l)).map((l) => l.trimEnd()), ['    #10 Hall Repeater — rtt-degraded (off the roster)']);
+  const alone = render(80, [down(10)], {}, gave);
+  assert.equal(alone[3], '    ✗ 1 node needs a human — no card shows it:');
+  assert.equal(render(80, [], {}, gave)[3], '    ✗ No symptoms, but 1 node needs a human — no card shows it:');
+  assert.doesNotMatch(alone.join('\n'), /seen to end/);
+  // Beside a card, which makes no claim of health, nothing is added.
+  assert.doesNotMatch(render(80, [head], {}, {}, [sym()]).join('\n'), /seen to end/);
+});
+
+test('a re-interview is blocked on every card of a node whose replies go missing, not on another node\'s (v0.82.0 review)', () => {
+  // The missed-replies card said an interview needs the replies that go
+  // missing; the chatty-device card under it offered the interview.
+  const chatty = (nodeId: number) => sym({ kind: 'chatty-device', nodeId, narrative: 'Chatty.' });
+  const row = (syms: Symptom[]): string => {
+    const lines = plain(renderRemedy(ctxWith(100, 60, syms))).split('\n');
+    const i = lines.findIndex((l) => /Re-interview \(after/.test(l));
+    return lines.slice(i, i + 2).join(' ');
+  };
+  const missed = sym({ kind: 'missed-replies', nodeId: 6, narrative: 'Missed.' });
+  assert.match(row([chatty(6), missed]), /⊘ replies lost — an interview needs them/);
+  assert.doesNotMatch(row([chatty(7), missed]), /⊘/);
+  assert.doesNotMatch(row([chatty(6)]), /⊘/);
+});
+
+test('with no fresh data the unrated nodes are not called quiet, at every width; a card names a node off the roster as the Log does (v0.82.0 review)', () => {
+  // With the statistics feed or the engine stopped, every node is unrated
+  // whatever its traffic, and "too quiet, asleep or Dead" is not why.
+  const at = (cols: number, over: Partial<typeof ENG>): string => {
+    const lines = renderRemedy(engCtx(cols, 30, { ...ENG, total: 38, timeoutReady: 38, rttReady: 38, rssiReady: 38, timeoutWindowBlind: 38, stale: true, ...over }));
+    fits(lines, cols, `${cols}`);
+    return plain(lines);
+  };
+  const line = (t: string, re: RegExp): string => t.split('\n').find((l) => re.test(l))?.trimEnd() ?? '';
+  assert.deepEqual([80, 60, 40].map((cols) => line(at(cols, {}), /\(38/)), ['    (38 of 38: not rated on timeouts — no fresh data in 10 min.)',
+    '    (38 of 38: no fresh data to rate timeouts.)', '    (38/38 not rated on timeouts.)']);
+  assert.deepEqual([80, 60, 50, 40].map((cols) => line(at(cols, { rttReady: 1 }), /timeout: 38/)), ['    timeout: 38 not rated — no fresh data in the last 10 min.',
+    '    timeout: 38 not rated — no fresh data.', '    timeout: 38 not rated — no fresh data.', '    timeout: 38 not rated.']);
+  for (const cols of [40, 60, 80, 120]) assert.doesNotMatch(at(cols, {}) + at(cols, { rttReady: 1 }), /too quiet/);
+  const card = plain(renderRemedy(ctxWith(80, 30, [sym({ nodeId: 10, kind: 'node-down', narrative: 'Down.' })], { nodeById: () => undefined, nodeName: (id) => (id === 10 ? 'Hall Seven' : null) })));
+  assert.match(card, /#10 Hall Seven/);
+  assert.doesNotMatch(card, /Node 10/);
 });

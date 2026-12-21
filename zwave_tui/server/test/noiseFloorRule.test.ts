@@ -103,6 +103,12 @@ test('every floor in the add-on is computed by the one rule — none re-implemen
   const code = (t: string): string => t.replace(/\/\*[\s\S]*?\*\/|\/\/.*$/gm, '');
   assert.doesNotMatch(code(src('zwave/symptoms.ts')), /hasRealNoise/, 'the detectors read "measured" from the floor, not from whether a sample exists');
   assert.doesNotMatch(code(src('zwave/zwaveData.ts')), /hasRealNoise:/, 'and the data layer no longer supplies a second answer');
-  assert.doesNotMatch(code(src('zwave/symptoms.ts')), /\bcoarse\b/, 'no detector reads the coarse tier (v0.79.5)');
-  assert.doesNotMatch(code(src('zwave/zwaveData.ts')), /coarse: \(id\) => ev\.coarseForNode/, 'and the data layer does not hand it to them');
+  // v0.79.5 removed the coarse field when no detector read it; v0.82.0 gave it
+  // back to ONE detector, missed-replies, whose 24 h window is all it reads.
+  assert.equal((code(src('zwave/symptoms.ts')).match(/\binput\.coarse\b/g) ?? []).length, 1, 'only missed-replies reads the coarse tier (v0.82.0)');
+  // Handed over as the store's own array through coarseOf: evidenceCoarse
+  // copies a node's 14-day ring, which per node per tick is waste (review: the
+  // old pin banned the non-copying form and let the copy through).
+  assert.match(code(src('zwave/zwaveData.ts')), /\n {8}coarse: \(id\) => this\.coarseOf\(id\),\n/, 'the detector reads the coarse tier through coarseOf');
+  assert.match(code(src('zwave/zwaveData.ts')), /private coarseOf\(nodeId: number\): readonly CoarseBucket\[\] \{\n {4}return this\.evidenceStore\?\.coarseForNode\(nodeId\) \?\? \[\];/, 'coarseOf hands over the store\'s array, not a copy');
 });

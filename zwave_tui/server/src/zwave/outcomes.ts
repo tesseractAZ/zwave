@@ -88,6 +88,9 @@ export interface OpenEpisodeView {
   onsetMs: number;
   /** The action attributed to this episode, if one has been. */
   actionKind: ActionKind | null;
+  /** That action was a driver refusal (v0.82.0): the episode closes
+   *  `refused-misdiagnosis` whatever its windows show (computeVerdict). */
+  actionRefused?: boolean;
   /** The episode has already been marked confounded (v0.40) — whatever it
    *  closes as, it will be credited to neither arm. */
   confounded: boolean;
@@ -365,7 +368,8 @@ export interface OutcomeStore {
   /** Scoreable no-action closures whose node died or was remediated
    *  mid-episode (v0.40) — credited to neither arm. */
   confounded(kind: SymptomKind): number;
-  /** Mark the open episode confounded: its node went Dead while the episode
+  /** Mark the open episode confounded: its node went Dead, or came back from a
+   *  roster gap as another node object (v0.82.0 review), while the episode
    *  was open (v0.40). The data layer owns node status; the ledger cannot see
    *  it. The unattributed-action path marks itself inside recordAction. */
   markConfounded(nodeId: number | null, kind: SymptomKind): void;
@@ -608,6 +612,8 @@ export function metricOf(kind: SymptomKind): RecoveryMetric {
       return 'rate'; // negotiated rate back to 100k
     case 'route-churn':
       return 'route'; // LWR re-routes subsiding
+    case 'missed-replies':
+      return 'none'; // v0.82.0: no episode opens (zwaveData updateEpisodes)
     default:
       // TWO different reasons live here, and conflating them is exactly how
       // route-churn stayed mis-justified for two minor versions:
@@ -1323,7 +1329,7 @@ export function createOutcomeStore(opts: OutcomeStoreOptions = {}): OutcomeStore
         : ep.transient
         ? ' (transient — degraded state ended before its evidence floor)'
         : ep.confounded && ep.verdict !== 'unverifiable' && ep.verdict !== 'refused-misdiagnosis'
-          ? ' (confounded — the node died, was remediated, was re-routed by our own probe, or the checks were paused mid-episode; credited to neither arm)'
+          ? ' (confounded — the node died, was remediated, was re-routed by our own probe or may have been replaced, or the checks were paused mid-episode; credited to neither arm)'
           : '';
       const liveM = Math.round(((resolveOpts?.absentSinceMs ?? resolvedMs) - (ep.dwellStartMs ?? ep.onsetMs - DWELL_MS)) / 60_000);
       const who = ep.trial != null
@@ -1356,6 +1362,7 @@ export function createOutcomeStore(opts: OutcomeStoreOptions = {}): OutcomeStore
         kind: ep.kind,
         onsetMs: ep.onsetMs,
         actionKind: ep.action?.kind ?? null,
+        actionRefused: ep.action?.refused === true,
         confounded: ep.confounded === true,
         beforeFreshN: ep.before?.freshN ?? null,
         beforeRttN: ep.before?.rttN ?? 0,

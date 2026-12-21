@@ -3,6 +3,298 @@
 Releases older than the ones in zwave_tui/CHANGELOG.md, newest first. The
 shipped changelog keeps only the newest releases so Home Assistant can render it.
 
+## 0.80.3
+
+A slow node's `rtt-degraded` hold no longer lapses because one of the add-on's
+own probes was answered without the driver counting a transmission: the
+deadline runs from that answer once, and one confirmation probe measures the
+node. The noise floor counts a channel 2 that copies channel 1 once, so a rise
+on one other channel is no longer half-hidden. Route changes are written to the
+container log, at most one line per node every 10 minutes. DOCS states four
+limits the 12-01→12-04 log review measured and leaves as they are. The stored
+files keep their format.
+
+### Fixed — an answered sweep that counted no transmission let a held slowdown lapse (0.79.1)
+
+- A matured `rtt-degraded` breach is held through the silence between sweeps
+  for the sweep cadence plus 30 minutes after its last slow round trip. A sweep
+  or verification probe the node answers can count no transmission: the
+  sample carries `dTx` 0 and `dRx` ≥ 1, the average does not move, and there is
+  no round trip to read. Such an answer left the deadline running from the
+  round trip before it, so the hold lapsed and the episode closed while the
+  node was still answering; where its closing burst found the node still slow,
+  the pair rule re-opened the slowdown as a new episode within minutes. In the
+  12-01→12-04 archive 2.9 % of answered sweeps were such answers, 11.5 % at 40k
+  and 8.1 % at 9.6k, and 4 of 24 closures were these lapses, 3 of them
+  re-armed within minutes.
+- When the window holds no round trip and the newest fresh sample is the
+  add-on's own probe answered that way, the deadline now runs from that answer,
+  once per kept reading, and one confirmation probe is asked for it, its
+  cooldown counted from the answer. It is the add-on's answer only when the
+  probe was sent after the kept round trip and the sample lands within the
+  probe settle span after the send (30 s, or two evidence samples at a slower
+  cadence), with a known transmission count of zero, something received, and
+  no Dead crossing since the probe. The node's own receive-only report has the
+  same shape: outside that span the probe stamp tells the two apart, and after
+  a probe the node went Dead on, nothing is taken as the answer.
+- A second such answer to the same kept reading changes nothing, so a hold
+  lasts at most the sweep cadence plus the margin past the first answer: two
+  sweep cadences plus twice the margin past its last round trip at the most,
+  two cadences plus one margin when the sweep answers on time. A measured round
+  trip replaces the kept reading as before. The average is still never used to
+  hold.
+- The episode settle guard and the detector now read one probe settle span
+  (`probeSettleSpanMs`).
+
+### Fixed — the noise floor counted channel 1 twice (0.13.0)
+
+- The floor is the median of the channels' readings. The reference controller
+  reports channel 2 identical to channel 1 on every sample, so that one reading
+  held the median of four: channel 0 at −90, channels 1 and 2 at −102 and
+  channel 3 at −94 read −98, `clean`, where the three channels read −94,
+  `elevated`. 100 of 240 controller samples in the 12-04 window read `clean`
+  only because of the copy.
+- `medianNoiseFloor` now counts a channel 2 equal to channel 1 once. Only that
+  pair is merged; two other channels reading the same dBm are two readings.
+  Every floor takes the rule (the masthead, the health score, the detectors'
+  margins, Interference and the trend). Where channel 1 is the quietest
+  channel, as on the reference controller, the floor steps up at the upgrade,
+  Interference reads `elevated` more often, and a direct node's `weak-signal`
+  margin is judged against the higher floor; where channel 1 is the loudest the
+  floor steps down.
+- The Interference and Controller screens draw the copy as `ch2 =ch1`, so the
+  readings shown are the ones the floor beside them is the median of.
+
+### Added — a container-log line for route changes
+
+- Except for a failover on the add-on's own read, a route change reached only
+  the Log screen's in-memory ring, and the coarse tier keeps no route, so a
+  spell read back from the archive could not be tied to the route it ran on.
+  Changes are now logged, for example
+  `route: node 13 via 7 at 9.6k (was direct at 100k)`.
+- At most one line per node every 10 minutes. Changes inside that spacing are
+  held back and counted, and the newest is logged once the spacing has passed
+  (on the evidence sampler's tick or before the node's next change), or at
+  shutdown if that comes first, with when the burst began, so a burst's last
+  line is the route the node settled on. The first route seen after a Z-Wave JS
+  or add-on restart is not a change and is not logged. A departed node's held
+  change, and the old network's at a home ID change, are dropped.
+
+### Documented
+
+- A node that moves onto a slower route and answers under 300 ms raises
+  nothing: the route change resets both `rate-fallback`'s 100k capability and
+  the RTT normal. In the archive `rate-fallback` fired on none of the 12
+  sub-100k spells that began with a route change. Left by design: those nodes
+  had no timeouts or failed sends, and carrying the capability across a route
+  change would have opened about 14 unactionable episodes in 74 hours.
+- After a route change the breach test reads a driver average that still
+  carries the old route's history: on the reference mesh a node at a steady
+  ~372 ms would have crossed the 300 ms ceiling only four sweeps (about 8 h)
+  after its first two readings on the new route.
+- `route-churn` is burst-scoped: four changes in 10 minutes can occur on a
+  sweep-only node only inside a verification burst, and it stayed silent
+  through 73 route changes in the archive.
+- The same uncounted answers reach burst probes: 8 of 24 after-windows counted
+  only 4 transmissions, so their timeout rate scored `–` under the
+  5-transmission floor.
+
+### Tests
+
+- 2,075 tests, 17 new: 11 in `symptoms.test.ts`, 3 in
+  `zwaveDataChurn.test.ts`, and one each in `noiseFloorRule.test.ts`,
+  `interferenceScreen.test.ts` and `controllerHeatmapScreen.test.ts`; 2 tests
+  in `interference.test.ts` take new fixtures, because the old ones copied
+  channel 1 into channel 2. 2,333 mutation-harness entries (19 labelled
+  equivalent): 39 new, 8 re-anchored, and 1 whose replacement was rewritten to
+  compile, `rtt-hold-rides-slow-round-trips`.
+
+## 0.80.2
+
+A node whose traffic falls under the 20 sends in 10 minutes a timeout rate
+needs no longer stays held out of learning on a return-path dwell that no tick
+can judge. A `return-path-degraded` dwell no tick has judged breaching for
+longer than the 5-minute dwell is dropped, so it no longer matures on the first
+measured breach after a gap, dated from before it. A `chronic-return-path`
+dwell keeps its verdict across the gap, and holds the node out of learning only
+while a tick has judged it breaching within the dwell. Nothing stored on disk
+changes.
+
+### Fixed — a return-path dwell on a window too thin to judge held the node out of learning with no symptom shown (0.14.0)
+
+- Both return-path detectors advance or clear their dwell only on a window of
+  at least 20 sends in 10 minutes; under that the rate is unmeasured, and the
+  dwell was neither advanced nor cleared. `armingNodes()` counts every node
+  with a dwell entry, and the engine holds those nodes out of every baseline
+  (timeout rate, RSSI and RTT) while DETAIL reads `arming`. So a node whose
+  last measured window breached, and whose traffic then fell to the liveness
+  sweep, stayed held until its next window of 20 sends, with no symptom
+  published. Any breaching window followed by quiet left a
+  `chronic-return-path` dwell this way, since that detector has no recency
+  conjunct; a `return-path-degraded` dwell was left when its burst's last 5
+  minutes held under 20 sends.
+- On a window under 20 sends a `return-path-degraded` dwell is now dropped
+  once no tick has judged it breaching for longer than `DWELL_MS` (5 minutes).
+  A node whose traffic dips under the floor for less than that keeps its
+  dwell, so one hovering about the floor still matures, and a dwell carried
+  across a longer gap no longer matures on the first measured breach after it,
+  dated from before the gap.
+- A `chronic-return-path` dwell is kept across such a window, its `since` and
+  `hits` unchanged: its two-day verdict is built from measured bursts that can
+  be hours apart. `armingNodes(state, now)` leaves it out of the quarantine
+  once no tick has judged it breaching for longer than `DWELL_MS`. Held
+  `rtt-degraded` and `s2-desync` entries, and every other kind, keep their
+  hold as before.
+- The cost: while the window is too thin to judge, the node's samples are
+  folded into its baselines, so a return path that is still bad moves the
+  timeout normal toward the fault by the few timeouts the sweep sees.
+
+### Tests
+
+- 2,058 tests, 5 new: 4 in `symptoms.test.ts` and one in
+  `zwaveDataChurn.test.ts`; 2 tests in `symptoms.test.ts` pass the new `now`
+  argument to `armingNodes`. 2,294 mutation-harness entries (19 labelled
+  equivalent): 6 new.
+
+## 0.80.1
+
+A node that re-routes while the engine holds its baseline out is judged against
+its new route once that route has carried two transmissions in a row, each on
+its own sample, and a second failover on the same hop after a return to the
+stored route is now recorded. The degraded alarm waits for auto-ping's first
+revive attempt before it counts a node-down; the symptom count does not wait. A
+publish recovery is logged, the Home Assistant socket wait names the failure it
+timed out on, and an episode closure line gives its before-window's age. The
+stored files keep their format; a refresh-trial record's frozen before-window
+can carry one more field, `endMs`.
+
+### Changed — a node-down waits for auto-ping's first revive attempt before it raises the degraded alarm
+
+- `node-down` is raised after 5 minutes Dead and auto-ping's first ping goes
+  out after its own dwell, 10 minutes by default, so a Dead flag the first ping
+  cleared set `binary_sensor.zwave_tui_degraded` for the minutes between: on
+  the reference mesh 5 to 6 minutes for one node flagged Dead by the morning
+  commands, while auto-ping logged that no human was needed. The alarm and the
+  critical count in its `reason` leave out a `node-down` not yet counted while
+  auto-ping is running and tracks the node in a dead episode it has not given
+  up on, no launch to the node has failed, the first attempt is not yet made or
+  its ladder ping is still out (a manual ping holds nothing), and the
+  `node-down`, timed from the first Dead reading, is no older than auto-ping's
+  dwell plus the 90 s answer grace and two ticks. Once counted, a `node-down`
+  is not withdrawn while it lasts. For a silent outage the alarm is raised once
+  the first attempt is judged with the node still Dead or the `node-down`
+  passes that age, `auto_ping_after_min` plus about 2 to 4 minutes after the
+  death (about 12 to 14 at the default instead of 5, up to about 124 at the
+  maximum), or earlier, at the first engine tick another condition fails, as
+  when the node reads Unknown across a driver restart at an auto-ping tick or
+  the add-on restarts. A death on the add-on's own sweep or verification probe
+  skips auto-ping's dwell, so the alarm is raised with the `node-down`, at 5
+  minutes. A node auto-ping does not track, any node while auto-ping is
+  suppressed, paused or off, and a give-up raise it as before.
+- The engine judges the hold once a tick; the new `node_down_held` attribute
+  lists the nodes held. `sensor.zwave_tui_symptoms` still counts them in
+  `critical`, REMEDY shows their cards, and `/api/health` reports the same
+  `degraded` and `reason`.
+
+### Fixed — a node that re-routed while its baseline was held out kept its old route's RTT normal (0.14.0)
+
+- The route-change reset ran after the quarantine return, and quarantine holds
+  every node whose RTT average is over the `rtt-degraded` line, so the first
+  slow reading on a new route was quarantined on its own tick and the reset
+  never ran. A node that left a direct route (25±8 ms, line 57) for one hop at
+  about 61 ms was judged against the old line from then on, and
+  `sensor.zwave_tui_recommendation` named it for a repeater. While a node is
+  quarantined, a route change is now honoured once the new route has carried
+  two transmissions in a row, each on its own sample: the six rssi and rtt
+  bands are emptied and the route re-stamped. The first is held in memory as
+  pending (a restart forgets it); a sample with no transmission on the new
+  route, such as the node's own report, neither confirms nor drops it, a
+  transmission on a third route replaces it, and a sample back on the stored
+  route drops it, so a one-sample excursion, such as the add-on's own read
+  failing over once, keeps the normal and the breach, unless, rarely, a sample
+  catches the next transmission's count before the route it produced (the
+  throttle can send the two up to 250 ms apart): that sample reads the pending
+  route with a transmission and confirms it. A quarantined sample still folds
+  nothing, and the timeout rate is left alone. After the reset a node a
+  confirmation probe can reach is judged by the 300 ms ceiling, so a breach
+  under it lets go; a FLiRS or sleeping node is not judged on RTT until the new
+  band graduates. The cost: a failover that carries two transmissions in a row,
+  each on its own sample, releases such a breach all the same, and the slow
+  readings that follow may then be learned as the normal of whichever route the
+  node is on, the stored route's included once the node returns to it (its
+  first unquarantined sample there re-stamps it and empties its bands).
+
+### Fixed — a second failover on the same hop after a return to the stored route was not recorded (0.12.0)
+
+- The route-failure latch recorded a pair only when it differed from the
+  previous event's `lwr ?? nlwr` pair, and the driver parks a failing route in
+  `nlwr` when the node goes back to its stored route, so the next failover on
+  that hop matched the parked pair. On the reference mesh 6 failovers on the
+  add-on's own reads were logged in 66 h and 1 was recorded, while
+  `sensor.zwave_tui_route_failures` said its count was complete (`lower_bound:
+  false`). A failure is recorded once per TX report, with the exceptions below:
+  the pair on the event's own `lwr`, when that route changed in the event, at a
+  TX count with no failure recorded yet; or a failover the 250 ms statistics
+  throttle folded into the return to the stored route, which only `nlwr`
+  carries, unless it is the newest failover route the add-on saw. A repeated
+  event, the next report's leading half and a route that blinks out and back
+  record nothing, and the marks go with the node's statistics cache. A failover
+  identical, reading for reading, to the previous one with no other failover
+  between them still reads as one, and a parked failover through a node the
+  add-on has not yet loaded from the registry is recorded again once a load
+  names it (through 0.80.0 only when the failed pair named it).
+
+### Fixed — a publish recovery was never logged (0.57.0)
+
+- Only a failed publish was logged, so a one-minute Core restart and a
+  publisher stuck for hours left the same single WARNING line. The first tick
+  that publishes every entity after a failed one logs, at info, `ha-states:
+  publish recovered after 87 s (3 tick(s) failed)`: the time since the first
+  failed tick began, on a monotonic clock as the line is logged, and the ticks
+  that failed, a partly failed one included.
+
+### Fixed — the Home Assistant socket wait blamed auth whatever the cause (0.1.0)
+
+- A wait for an authenticated socket that ran out said `HA WS not ready (auth
+  timeout)`, and through each Core restart on the reference install, with the
+  upgrade refused by HTTP 502, the roster refresh logged that line and pointed
+  at the token. An open socket waiting for `auth_ok` now reads `auth timeout`
+  (or `last error: auth_invalid: …` when a token rejection was the last
+  failure); otherwise the last failure: `Core unreachable: HTTP 502` for a 5xx
+  refusal, `upgrade refused: HTTP 401` for another status, `auth timeout` when
+  the 15 s handshake timer fired on an open socket, `last error: upgrade
+  handshake timeout` when it fired before the upgrade was answered (the abort
+  that follows no longer replaces it), `last error: …` for any other, or `not
+  connected`.
+
+### Fixed — an episode closure line did not say how old its before-window was (0.38.2)
+
+- The before-window keeps the readings with the most fresh samples, so a long
+  episode can compare readings a day apart: the only `worse` verdict in 66 h
+  on the reference mesh set an opening burst against a closing burst 19.5 h
+  later. The before half of the line ends with `age=Nm`, the minutes from its
+  newest fresh sample (its newest sample when none is fresh) to the close.
+
+### Fixed — DOCS did not say `route_failures` lists at most 10 links, nor document `link_count` (0.68.0)
+
+- §12.11 lists `link_count`, the number of links in the window, and says
+  `links` holds at most 10, ranked by failures, then by the first node id and
+  then the second, so the link cut among equal counts is the one with the
+  higher first node id, then second, whatever its age.
+
+### Tests
+
+- 2,053 tests, 35 new: 9 in `zwaveDataChurn.test.ts`, 8 in the new
+  `nodeDownHold.test.ts`, 6 each in `baselines.test.ts` and
+  `haWsClient.test.ts`, 3 in `haStates.test.ts`, 2 in `outcomes.test.ts` and
+  one in `autoPing.test.ts`; 8 auto-ping snapshot fixtures in
+  `engineScreen.test.ts` and 1 in `remedyScreen.test.ts` carry the new
+  `firstPingOut` field, and 3 in `zwaveDataChurn.test.ts` a `config`. 2,288
+  mutation-harness entries (19 labelled equivalent): 94 new, 1 re-anchored to
+  the moved text, `closure-shows-its-arithmetic`, and 2 whose replacement was
+  rewritten to compile, `unseen-route-has-not-moved` and
+  `real-route-change-still-wipes`.
+
 ## 0.80.0
 
 What the engine already knows reaches the screen where an operator looks for

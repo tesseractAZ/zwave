@@ -332,8 +332,10 @@ export function buildStates(data: DataProvider, now: number = Date.now(), bo: Bu
         // Coverage is a statement about the INSTRUMENT, and an operator
         // deciding whether to trust a quiet screen needs it (v0.46.0).
         detectors_ready: eng.timeoutReady,
-        // Not clear — unmeasured: the return-path detectors skip a node whose
-        // 10-minute window holds too few transmissions to rate (v0.67.0).
+        // Not clear — unmeasured: no timeout detector rates the node (v0.67.0;
+        // v0.82.0: a 10-minute window too thin AND no 24 h missed-replies
+        // verdict — too few sends or half-hours with a send, sleeping, FLiRS or
+        // Dead, listening flag unknown, or a clock stepped back).
         detectors_unmeasured: eng.timeoutWindowBlind,
         detectors_total: eng.total,
         rtt_ready: eng.rttReady,
@@ -402,6 +404,10 @@ export function buildStates(data: DataProvider, now: number = Date.now(), bo: Bu
       const r = buildRecommendation({
         symptoms: syms,
         nodeOf: (id) => data.nodeById(id),
+        // v0.82.0 review: a summons kept through a roster blink keeps its date
+        // and its node's name.
+        downSince: (id) => data.nodeDownSince?.(id) ?? null,
+        nameOf: (id) => data.nodeName?.(id) ?? null,
         writeActions: bo.writeActions,
         efficacyFor: (k, a) => data.efficacyFor(k, a),
         ap,
@@ -460,7 +466,12 @@ export interface HealthConclusions {
 
 export function healthConclusions(data: DataProvider, now: number, bo: BuildOpts): HealthConclusions {
   if (!conclusionsReady(data)) {
-    return { conclusionsReady: false, degraded: null, degradedReason: 'not judged yet — waiting for the first roster and engine tick', engine: {} };
+    // Which half is pending (v0.82.0 review): ready() turns true with the
+    // first roster, so after it only the engine's first tick is awaited.
+    const degradedReason = data.ready()
+      ? 'not judged yet — waiting for the engine\'s first tick'
+      : 'not judged yet — waiting for the first roster and engine tick';
+    return { conclusionsReady: false, degraded: null, degradedReason, engine: {} };
   }
   const conclusions = buildStates(data, now, bo);
   const degraded = conclusions.find((s) => s.entity === ENTITY_DEGRADED);

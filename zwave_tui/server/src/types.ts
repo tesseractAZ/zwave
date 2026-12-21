@@ -208,7 +208,7 @@ import type { DriverWsState, S2LaneFault, DriverLogWatch } from './zwave/driverW
 export type { DriverWsState } from './zwave/driverWsClient';
 import type { CoarseBucket } from './zwave/evidenceStore';
 export type { CoarseBucket } from './zwave/evidenceStore';
-import type { OpenEpisodeSummary } from './zwave/zwaveData';
+import type { OpenEpisodeSummary, UnshownSymptom } from './zwave/zwaveData';
 export type { AutoPingSnapshot, AutoPingNodeState } from './zwave/autoPing';
 export type { OpenEpisodeSummary } from './zwave/zwaveData';
 export type { Symptom, SymptomKind, Severity } from './zwave/symptoms';
@@ -239,10 +239,13 @@ export interface EngineStatus {
   total: number;
   /** Nodes whose timeout baseline has graduated in `band`. */
   timeoutReady: number;
-  /** Nodes whose timeout-rate window could not be evaluated this tick because
-   *  the 10-minute window held fewer than the minimum transmissions. They are
-   *  NOT clear — they are unmeasured. The two return-path detectors skip them;
-   *  `weak-signal` falls back to a recent failed delivery (v0.67.0, v0.69.0). */
+  /** Nodes no timeout detector could rate this tick: the 10-minute window
+   *  held fewer than the minimum transmissions AND missed-replies gives no
+   *  24 h verdict (too few sends or half-hours with a send, no half-hour that
+   *  gave a verdict, sleeping, FLiRS or Dead, listening flag unknown, a clock
+   *  stepped back, or `stale`; v0.82.0). They are NOT clear — they are
+   *  unmeasured. `weak-signal` falls back to a recent failed delivery (v0.67.0,
+   *  v0.69.0). */
   timeoutWindowBlind: number;
   /** Nodes whose RTT baseline has graduated in `band`. */
   rttReady: number;
@@ -261,6 +264,9 @@ export interface EngineStatus {
    *  the first tick — so Home Assistant is not sent the states yet. Absent
    *  reads as true. */
   ran?: boolean;
+  /** No statistics, or no engine tick, for over 10 minutes (v0.82.0 review):
+   *  a 24 h verdict reached before that rates no node now. */
+  stale?: boolean;
 }
 
 /** M5 learned efficacy of an action against a symptom kind — read by the planner
@@ -543,6 +549,9 @@ export interface DataProvider {
   probeable?(nodeId: number): boolean;
   /** Verification probes still owed for THIS node (v0.47.0). */
   verifyOwedFor?(nodeId: number): number;
+  /** Whether those probes are held, not sent: the last drain found the node
+   *  one auto-ping does not probe at all (v0.82.0 review). */
+  verifyHeld?(nodeId: number): boolean;
   /** Verification probes owed across the fleet (v0.47.0). */
   verifyOwedCount?(): number;
   /** Why the driver link is degraded, when the cause is ours to name (v0.47.0). */
@@ -568,6 +577,16 @@ export interface DataProvider {
    *  produced symptoms(). Optional so the screen fixtures need not grow it;
    *  absent, nothing is held. */
   nodeDownHeld?(): number[];
+  /** When the problem behind a node's raised node-down began, from the dwell
+   *  the engine keeps off the roster too (v0.82.0 review), or null. Optional
+   *  so the screen fixtures need not grow it; absent, none is known. */
+  nodeDownSince?(nodeId: number): number | null;
+  /** The symptoms the Log holds open that the last engine tick did not show
+   *  (v0.82.0 review). Optional, as nodeDownSince. */
+  unshownSymptoms?(): UnshownSymptom[];
+  /** A node's name, off the roster too while the data layer still holds the
+   *  node (v0.82.0 review), or null. Optional, as nodeDownSince. */
+  nodeName?(nodeId: number): string | null;
   /** The refresh trial's state (v0.75.0), null when none is attached.
    *  Optional so the screen fixtures need not grow it. */
   refreshTrial?(now?: number): TrialView | null;
@@ -614,7 +633,7 @@ export interface DataProvider {
   timeoutNormal?(nodeId: number): { rate: number; trials: number; ready: boolean; days: number } | null;
   /** Whether baseline learning is PAUSED for this node, and why (v0.48.0) —
    *  as of the last engine tick, not as of now. */
-  baselineHold?(nodeId: number): 'symptomatic' | 'arming' | 'rtt-over-line' | null;
+  baselineHold?(nodeId: number): 'symptomatic' | 'held' | 'arming' | 'rtt-over-line' | null;
   /** Transmissions since the driver restarted, while that restart still holds
    *  this node's RTT out of the baseline (v0.77.1); else null. */
   rttSeedHold?(nodeId: number): number | null;
@@ -691,6 +710,10 @@ export interface InterferenceView {
    *  "across ALL detectors" rather than as scope. */
   correlated: {
     active: boolean;
+    /** A shown mesh-interference HELD under controller-degraded (v0.82.0
+     *  review): live and not emitted, so `active` is false; `narrative` says
+     *  so. Absent reads as false. */
+    held?: boolean;
     degradedNodes: number;
     narrative: string;
   };

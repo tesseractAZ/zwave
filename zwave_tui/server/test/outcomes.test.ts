@@ -1073,7 +1073,7 @@ test('a skipped (confirmation-window) action CONFOUNDS the episode — no contro
   assert.equal(o.confounded('rtt-degraded'), 1, 'counted as confounded');
   assert.equal(o.baseRate('rtt-degraded'), null, 'and the control arm gained nothing');
   const line = logged.find((l) => /episode 57:rtt-degraded/.test(l));
-  assert.match(line!, /\(confounded — the node died, was remediated, was re-routed by our own probe, or the checks were paused mid-episode; credited to neither arm\)/,
+  assert.match(line!, /\(confounded — the node died, was remediated, was re-routed by our own probe or may have been replaced, or the checks were paused mid-episode; credited to neither arm\)/,
     `the closure names the confound: ${line}`);
 });
 
@@ -1335,6 +1335,7 @@ test('the unscoreable SENTENCE and the recovery METRIC cannot drift apart (v0.44
     'return-path-degraded', 'chronic-return-path', 'dead-flap', 'node-down', 'quiet-node',
     'rate-fallback', 'route-churn', 'rtt-degraded', 'weak-signal', 'chatty-device',
     'ghost-suspect', 'controller-degraded', 'edge-cluster', 'mesh-interference', 's2-desync',
+    'missed-report', 'repeated-frames', 'missed-replies',
   ];
   for (const k of kinds) {
     if (unscoreableReason(k) != null) {
@@ -1849,6 +1850,25 @@ test('rtt is scored on raw round trips, so more commands cannot manufacture a re
   assert.equal(after.rttMedian, 40, 'the commands after the slow one were all 40 ms');
   assert.equal(after.rttN, 6, 'every sample in the window gives an estimate, the first one through the seed');
   assert.equal(rttSeedBefore(ring, ring[2].t), ring[1].rtt, 'the seed is the average just before the window');
+});
+
+test('the open view says whether the action on an episode was a refusal, the one stamp that decides its verdict (v0.82.0 review)', () => {
+  // ENGINE reads it to say a ghost-suspect "closes as a misdiagnosis" rather
+  // than "closes unscored".
+  const o = store();
+  const ghostOnly = new Set<SymptomKind>(['ghost-suspect']);
+  o.open(10, 'ghost-suspect', 1000, W(100, 40));
+  o.open(11, 'ghost-suspect', 1000, W(100, 40));
+  o.open(12, 'ghost-suspect', 1000, W(100, 40));
+  o.recordAction(10, 'ping', false, 1200);
+  o.recordAction(11, 'ping', false, 1200);
+  o.recordAction(11, 'removeFailed', true /* refused */, 1500, undefined, ghostOnly);
+  const view = new Map(o.openEpisodeDetails().map((e) => [e.nodeId, [e.actionKind, e.actionRefused]]));
+  assert.deepEqual(view.get(10), ['ping', false], 'an unrefused action');
+  assert.deepEqual(view.get(11), ['removeFailed', true], 'a refusal, over the ping before it');
+  assert.deepEqual(view.get(12), [null, false], 'no action');
+  assert.equal(o.resolve(11, 'ghost-suspect', 2000, W(100, 1))?.verdict, 'refused-misdiagnosis', 'fixture guard: the verdict it decides');
+  assert.equal(o.resolve(10, 'ghost-suspect', 2000, W(100, 1))?.verdict, 'unverifiable', 'fixture guard: the unrefused one closes unscored');
 });
 
 test('a refusal replaces an earlier unrefused stamp on its episode; first action still wins for credit (v0.79.9)', () => {

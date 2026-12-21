@@ -138,8 +138,9 @@ for no-RTC clocks) — plus the disciplines the design review proved necessary:
   engine tick folds the sample it just recorded) and the after-window
   verifier.
 - **Coarse tier**: 30-minute buckets × 14 days per node — feeds the
-  INTERFERENCE screen's diurnal heatmap, measured route stability and DETAIL's
-  EVIDENCE section. Baselines are not built from it: they fold each new fine
+  INTERFERENCE screen's diurnal heatmap, measured route stability, DETAIL's
+  EVIDENCE section and, since v0.82.0, one detector, `missed-replies`, which
+  judges its last 24 h. Baselines are not built from it: they fold each new fine
   sample directly and persist on their own (§3.2). Each bucket: sample count,
   fresh count, invalid-window count, Σ of each valid delta, flap +
   route-change counts, min/sum/max of *fresh* rssi, count/sum of *fresh* rtt,
@@ -220,11 +221,14 @@ path, with reserved per-channel `bgRssi` fields (v0.13) — the interference
 watch (M6) and the controller-degraded detector read these.
 
 **Bounds, enforced not asserted** *(DR)*: on-disk format is genuinely columnar
-(parallel arrays per field per node); rtt rounded; all-quiet coarse buckets are
-omitted (a missing bucket = no fresh observations and no counter deltas, so
-the readings and delta sums the screens take from the tier are unchanged; only
-the sample and bucket counts behind DETAIL's Windows and History rows, and the
-spans measured from the first bucket, lose a quiet stretch after a restart). Honest
+(parallel arrays per field per node); rtt rounded; all-quiet coarse buckets
+older than a day are omitted (a missing bucket = no fresh observations and no
+counter deltas, so the readings and delta sums the screens take from the tier
+are unchanged; only the sample and bucket counts behind DETAIL's Windows and
+History rows, and the spans measured from the first bucket, lose a quiet
+stretch older than a day after a restart). Those of the last day are kept
+(v0.82.0, `SAMPLED_KEEP_MS`): missed-replies counts the half-hours of the day
+a node was sampled in, so an empty half-hour is a recorded one. Honest
 math (re-measured after the review caught the first estimate under-populating
 columns): worst case ≤ 80 KB/
 node serialized (fine 240×10 s + coarse 672×30 min, every column at maximal
@@ -286,12 +290,15 @@ node a confirmation probe can reach against a fixed 300 ms ceiling meanwhile,
 > `routeKey`: all their bands are reset when one known route changes to
 > another, and since v0.47.0 a route that cannot be seen does not count as a
 > change. A node this add-on removes (`removeFailed`), or absent from the roster
-> for 5 minutes, loses its baselines. `replace_failed_node` keeps the id on the
-> roster: since v0.79.5 a node whose own device changes in Home Assistant
-> loses the old device's baselines, evidence, dwells and open episodes at the
-> registry load that shows it while the add-on keeps running (the roster asks
-> for one when the node becomes ready; after an add-on restart before that
-> load there is nothing to compare against, and they stay). A change is the
+> for 5 minutes, loses its baselines. `replace_failed_node` keeps the id; it
+> takes it off the roster only from the failed node's removal to the new
+> node's addition, which outlasts the 5 minutes only for a slow S2 security
+> bootstrap, and is then a departure. Since v0.79.5 a node whose own device
+> changes in Home Assistant loses the old device's baselines, evidence, dwells
+> and open episodes at the registry load that shows it while the add-on keeps
+> running (the roster asks for one when the node becomes ready; after an
+> add-on restart before that load there is nothing to compare against, and
+> they stay). A change is the
 > device id or the hardware id (`<home_id>-<node_id>-<mfr>:<type>:<id>`)
 > differing from the record of the last load that listed the node's own
 > device: a replacement by another product, or another product included on
@@ -354,9 +361,10 @@ verbatim where one exists — §3.5):
 | `edge-cluster` | a **small correlated subset** with shared-signature evidence: shared repeater/`routeFailedBetween` hop, same-band co-movement, co-onset — the explicit tier between per-node and mesh-level | coincidence (two nodes breaching different metrics at unrelated hours) *(§6, DR)* |
 | `ghost-suspect` | requires **proven coverage**: store recording the node ≥N days with live subscriptions, zero successful comms AND zero non-dead status in that span; a young/empty store yields `insufficient history (n/N days)`, never a ghost verdict | rarely-woken battery node; store just wiped; subscription failure *(DR blocker)* |
 | `mesh-correlated` **(built as `mesh-interference`: ≥ 35 % of ≥ 8 active nodes with ≥ 3 degraded, a 5-min dwell, held until it dips below 20 %; the penalty hold and duty-cycle annotation below are not built)** | breadth over **nodes-with-observable-traffic-in-window** (≥30–40% of active nodes, never an absolute K), sustained ≥2–3 consecutive windows, or corroborating controller-stats degradation | pipeline artifacts: post-gap windows are invalid for correlation (queued deltas aren't time-attributable); single-window unanimity after silence is evidence about the pipeline, not the mesh *(DR)* |
+| `missed-replies` | over the last 24 h of coarse buckets, ≥ 4 reply timeouts at ≥ 25 % of acknowledged sends in ≥ 3 half-hours, the newest two judged half-hours missed and the half-hour of the newest miss begun recently (within the longer of 3 h and the sweep cadence plus 1 h), and either misses averaging ≥ 15 % per judged half-hour or the newest two closed judged half-hours each ≥ 50 % missed with every miss of the day in the newest run of misses, with the hold true on the same window, so a raise never rests on one lightly missed half-hour (v0.82.0). `warn` after the dwell; holds while its misses average ≥ 15 % per half-hour that gave a verdict, or its newest judged half-hour missed ≥ 15 % (an answered half-hour counts once, so reported Sets dilute it only by the half-hours they fill, and old misses leaving the day do not clear one still missing at the line), until three judged half-hours in a row are answered, the newest begun 6 h after the half-hour of the newest miss (fewer, or the clock alone, let a node losing replies in pairs flap; random loss near half can still clear and re-raise now and then); once raised, judged on any day that holds an acknowledged send and a half-hour that gave a verdict; listening, non-Dead nodes only | a quiet node's thin 10-min window (the return-path detectors cannot rate it); sleepers and FLiRS (not judged); unsettled open buckets (never "answered"); a day whose half-hours gave no verdict (only Sets or NoOp pings) and a stepped-back clock (cannot judge; a raised one is held) |
 | `missed-report` | a **sleeping** node silent past the report interval it **declares**: its Wake Up interval, or else a Configuration parameter labelled as a heartbeat, read from the driver's value DB over the driver-WS (v0.73.0). `watch` past 1.5 intervals, `warn` past 2.5, and one more interval when the silence spans a controller radio-off or a stretch the log stream did not watch. Watched only while the node is not Dead, has been heard at least once, declares an interval above 0, and the driver-WS link is live. Nothing is learned from traffic | a device that declares no interval (never watched: a learned cadence cannot tell a device's timer from a household routine); a heartbeat lost during the nightly NVM-backup radio-off; a node Dead now (node-down owns it) *(DOCS §11.12)* |
 | `node-down` | the driver reports the node Dead, sustained through the 5-min dwell (v0.37.0); since v0.79.2 a node not known to be listening (FLiRS, sleeping, capability unknown) first seen Dead within 10 min of a known driver start dwells 90 min instead (known starts only since v0.79.3), and since v0.79.3 a raised node-down is carried across a restart of the add-on — the ordinary outage, whose one or two transitions never reach `dead-flap`'s ≥ K | silence alone: Dead is set only after a failed transmission, and silence past a cadence is `quiet-node` *(§0)* |
-| `quiet-node` | mains **listening** node whose last-activity age ≫ its own learned reporting cadence — emits honest "unreachability unknown, no traffic attempted" (state ≠ healthy) (operationally, v0.38, cadence-derived since v0.63.0: no learned cadence — a listening node not Dead now whose `lastSeen` is older than 3 × the configured liveness-sweep cadence, floored at 6 h; a node with no `lastSeen` at all is never accused) | battery/FLiRS within wake interval; nodes with no learned cadence yet; a node Dead now (node-down owns it) *(DR; §3.7)* |
+| `quiet-node` | mains **listening** node whose last-activity age ≫ its own learned reporting cadence — emits honest "unreachability unknown, no traffic attempted" (state ≠ healthy) (operationally, v0.38, cadence-derived since v0.63.0: no learned cadence — a listening node not Dead now whose `lastSeen` is older than 3 × the configured liveness-sweep cadence, floored at 6 h; a node with no `lastSeen` at all is never accused); since the v0.82.0 review a SHOWN quiet-node stays shown while node-down arms on a node that now reads Dead, and is handed to node-down on the tick that is raised — logged handed over, not cleared | battery/FLiRS within wake interval; nodes with no learned cadence yet; a node Dead now (node-down owns it; a quiet-node already shown is handed to it, not ended) *(DR; §3.7)* |
 | `rate-fallback` | the **same routeKey** that previously sustained 100k now persistently below 100k (operationally, v0.64.6: at least 2 separate acknowledged transmissions on that routeKey since its newest 100k reading, the newest below 100k) — same-route regression needs no capability data *(fail-closed: cross-route comparison excluded until driver-WS capability data exists — DR)* | legacy/FLiRS capability cap; single-exchange retry *(§2.2)* |
 | `repeated-frames` | the driver drops a node's S2 frames as duplicates in bursts of ≥ 5 drops within a minute, matched in the driver-WS log stream (v0.74.0). `watch` after the dwell while the node has had two bursts in 24 h, or one of ≥ 15. The node is not hearing the controller's acknowledgements, so the link works one way | a single small burst; a node Dead now; a dark log lane (detection is off, and ENGINE says so); drop times are held in memory only, so a restart restarts the count *(DOCS §11.12)* |
 | `return-path-degraded` | windowed per-command timeout **rate** (ΣdTimeout/ΣdTx, min denominator) ≫ own baseline, dwell ≥ D | tiny samples; traffic-volume shifts (rate not count — DR); unsupervised-SET-only nodes that need no nonce exchange, and traffic-mix shifts between reply-expecting commands and unsupervised Sets — either direction moves the rate (toward reply-expecting commands can inflate it, toward unsupervised Sets can mask a breach) *(§0)* — supervised Sets DO accrue timeouts, and so does a secure send whose nonce Get is acknowledged but never answered (source-traced on zwave-js 15.27.1; empirical repro still open — RESEARCH §7 item 11) |
@@ -372,9 +380,25 @@ verbatim where one exists — §3.5):
   suppressed** by another symptom's state. *As built*, that holds for the
   per-node detectors, which a mesh event only demotes (`subsumedBy`). The
   mesh-scoped ladder is exclusive at detection time: an active
-  `controller-degraded` event resets the `mesh-interference` dwell, and
-  `edge-cluster` is not evaluated (its dwell is cleared) while a mesh or
-  controller event is active.
+  `controller-degraded` event resets a `mesh-interference` dwell still arming,
+  and while a mesh or controller event is active no `edge-cluster` starts or
+  matures (an arming one's dwell is cleared). One exception (v0.82.0 review): a
+  `mesh-interference` or `edge-cluster` already SHOWN when the higher rung
+  matures is held — its dwell kept, flagged held and not shown, still judged on
+  its own breadth or members, its episode open — and on the tick the event ends
+  it is judged afresh (mesh-interference at the raise line; edge-cluster at
+  quorum, with the healthy-head gate): shown from its first since, withdrawn, or
+  ended. An `edge-cluster` whose head leaves the roster is held the same way
+  (its head cannot be gated, its members can): one shown is held, judged on
+  its members alone, until the head is back, evicted or replaced by another
+  device, or its members fall below the quorum; one arming is
+  dropped. Holding is not suppressing: it
+  keeps a problem that did not end from being logged as ended and announced
+  again. The same holds across kinds on one
+  node: a shown `quiet-node` is handed to `node-down`, not ended, on the tick
+  `node-down` is raised for that node, not at the first Dead reading; while
+  `node-down` arms, a shown `quiet-node` takes node-down's card on each tick
+  that reads the node Dead.
 - **Advice/presentation**: when a mesh-level event is active, per-node
   symptoms are still emitted but annotated `subsumedBy` — the planner and TUI
   demote them, never delete them. `edge-cluster` reads the evidence store and
@@ -442,6 +466,7 @@ machine-readable and keyed to RESEARCH sections.
 | edge-cluster | shared-path diagnosis: repeater/placement for the cluster | treating as N independent faults, or as mesh-wide | the exterior-wall pair *(RESEARCH §6, DR)* |
 | ghost-suspect (coverage-proven) | `remove_failed_node` — **advise-only, always type-CONFIRM** | rebuild a dead node; any auto path | destructive; the removal attempt is itself the only in-band verification *(§4.4, DR)* |
 | mesh-correlated (interference residual) | environment survey; driver-WS noise floor when available | per-node actions | inferred-by-exclusion until measured *(DR)* |
+| missed-replies (v0.82.0) | power-cycle the device, then check the path; a value refresh re-measures | re-interview, rebuild, ping | requests are acknowledged, so the device hears; the counters cannot say why replies go missing, and an interview needs the replies that are missing |
 | quiet-node | consented, rate-limited ping (never background) | marking unhealthy outright | absence of traffic ≠ absence of node *(§3.4, DR)* |
 | rate-fallback (same-route regression) | repeater / relocate | rebuild-first | 9k6 = degraded route, not a routing-table bug *(§2.2)* |
 | return-path-degraded, good RSSI, edge-wall | **repeater placement** (interior path) — basis: lore | rebuild | rebuild can't fix a physically bad link *(§4.1, §6)* |
@@ -696,10 +721,22 @@ after-window without fresh evidence (wedge, no traffic) yields
 > out the sleeping nodes `missed-report` (v0.73.0) watches; and since v0.74.0
 > neither does `repeated-frames`, a 24-hour burst count that no per-sample
 > window can score, whose episode would queue verification reads to the node
-> whose link is failing) and RESOLVES
+> whose link is failing; and since v0.82.0 neither does `missed-replies`, a
+> 24-hour count of missed replies, whose verification reads would go to a node
+> that does not answer them) and RESOLVES
 > only after the symptom has stayed gone through a 10-min
 > confirmation window (a blink of improvement is not a recovery, and the dwell
-> lets the after-window settle past the transition). The "action arm" is
+> lets the after-window settle past the transition). An episode of a kind
+> whose recovery metric is `none` (`ghost-suspect`, `chatty-device`,
+> `edge-cluster`, and the mesh-scoped `mesh-interference` and
+> `controller-degraded`) still opens and closes, though no reading can score
+> it; since v0.82.0 it books no verification burst at its open or its
+> confirmation (DOCS §9.7), and ENGINE and REMEDY say it cannot be scored and
+> feeds no arm, rather than that it is being scored (DOCS §4.15). A burst owed to a node auto-ping does not probe
+> (Dead, off the roster, not a candidate, not ready) is held, not spent
+> unsent: it goes if the node can be probed again first, and is withdrawn on
+> the record when the node's last open episode closes or at the first drain
+> 10 minutes into the hold (DOCS §9.7). The "action arm" is
 > populated through the ActionRunner's `onOutcome` hook (attributed to every
 > open episode on the acted node) — by operator type-CONFIRM actions and, since
 > v0.30, by the dead-node ladder's pings; since v0.72.0 each is booked to its
@@ -820,11 +857,13 @@ without:
   interference by construction — the heatmap is the human's view of what the
   bands absorbed)*, absolute-scaled (0→5%) with an honest "building" state until
   the coarse tier spans the day and null (·) cells for no-traffic hours; and the
-  current **correlated-degradation** state from the mesh-interference detector.
-  The heavy coarse fold is memoized in `data.interference()` (the screen is pure
-  render). ~~The edge-cluster detector/view is not built.~~ **Shipped in
-  v0.20.0** — see `symptoms.ts` (`kind: 'edge-cluster'`, gated by
-  `EDGE_MIN_MEMBERS`), surfaced on the Remedy screen.
+  current **correlated-degradation** state from the mesh-interference detector
+  (v0.82.0 review: one held under `controller-degraded` reads held, not clear).
+  The heavy coarse fold is memoized in `data.interference()` for 10 s and until
+  the next engine tick (the screen is pure render). ~~The edge-cluster
+  detector/view is not built.~~ **Shipped in v0.20.0** — see `symptoms.ts`
+  (`kind: 'edge-cluster'`, gated by `EDGE_MIN_MEMBERS`), surfaced on the Remedy
+  screen.
 
 ## 4. Config surface (additions, all safe-defaulted for strangers' meshes)
 
@@ -883,7 +922,8 @@ what each run proved, rather than listed per release.
 | the machine-readable boundary (v0.57, v0.65–v0.68) | engine conclusions as HA entities + enriched `/api/health`, from one shared builder; a blind statistics feed raises `degraded` (v0.65); a `published_at` heartbeat so a stopped publisher can be told apart from a healthy mesh (v0.66); `detectors_unmeasured` beside `detectors_ready` (v0.67); route failures as a fifth entity (v0.68) | what the engine concludes is reachable by something other than a person at a terminal |
 
 The verification gate grew with them: **mutation coverage** (`zwave_tui/server/scripts/mutation-check.mjs`)
-is now the release gate, with `MISSING`, `AMBIGUOUS`, `INVALID` and `RELABEL`
-(a mutant still marked equivalent that the suite now kills) all counted as
-failures and a pre-flight that refuses to run over a stale anchor or over a
-test name with no test file (`UNMAPPED`).
+is now the release gate, with `MISSING`, `AMBIGUOUS`, `INVALID`, `HUNG` (its
+tests were stopped after 15 minutes) and `RELABEL` (a mutant still marked
+equivalent that the suite now kills) all counted as failures and a pre-flight
+that refuses to run over a stale anchor, over a test name with no test file
+(`UNMAPPED`) or over two entries that make the same edit (`DUPLICATE`).

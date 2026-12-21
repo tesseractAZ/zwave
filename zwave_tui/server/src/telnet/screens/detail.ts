@@ -550,7 +550,15 @@ export function renderDetail(ctx: ScreenCtx): string[] {
         // starvation this lane exists to prevent, and it was legible nowhere
         // per-node.
         const owed = data.verifyOwedFor?.(n.nodeId) ?? 0;
-        if (owed > 0) {
+        // HELD (v0.82.0 review): the last drain found the node one auto-ping
+        // does not probe at all, so none of them is being sent. The reason
+        // goes whole or not at all: the count and "held" are the news.
+        if (owed > 0 && data.verifyHeld?.(n.nodeId) === true) {
+          const head = `${owed} verification probe${owed === 1 ? '' : 's'} held, not sent`;
+          const tail = [' — the verification lane is not probing this node', ' — the lane is not probing it', '']
+            .find((x) => head.length + x.length <= inner - KV_GUTTER) ?? '';
+          body.push(kv('', c.yellow(head) + c.grey(tail), inner));
+        } else if (owed > 0) {
           body.push(kv('', c.yellow(`${owed} verification probe${owed === 1 ? '' : 's'} owed`) +
             c.grey(' — episode evidence is not yet confirmed for this node'), inner));
         }
@@ -707,6 +715,10 @@ export function renderDetail(ctx: ScreenCtx): string[] {
       if (hold) {
         body.push(note(hold === 'symptomatic'
           ? 'Learning is PAUSED — a symptom is live, so the baseline is not folding (it must not chase the fault)'
+          // v0.82.0 review: a matured symptom not shown this tick (held) was
+          // read as arming, beside a REMEDY with no card for the node.
+          : hold === 'held'
+            ? 'Learning is PAUSED — a held symptom (live, not shown) holds the baseline'
           : hold === 'arming'
             ? 'Learning is PAUSED — this node is arming a symptom, so the baseline is held until it settles'
             // v0.78.0: one slow round trip lifts the average but starts nothing.

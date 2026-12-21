@@ -26,8 +26,8 @@ health endpoint.
   - Baselines are learned per time-of-day band, across several distinct days.
   - Windows that contain a symptom are quarantined, so a fault cannot teach its own baseline to accept it.
   - Counter resets and quiet windows never produce invented readings.
-- **Detects faults.** Fourteen per-node detectors cover:
-  - acute and chronic return-path loss;
+- **Detects faults.** Fifteen per-node detectors cover:
+  - acute and chronic return-path loss, and replies that keep going missing on a device too quiet for a ten-minute window;
   - dead-flapping, node down and quiet nodes;
   - rate fallback, RTT degradation and weak signal;
   - route churn, chatty devices and suspected ghosts;
@@ -54,9 +54,9 @@ health endpoint.
 
 | | |
 | --- | --- |
-| Server | about 32,000 lines of TypeScript; 9 screens; SSH, browser and Home Assistant entity interfaces |
-| Detection | 14 per-node detectors, 2 cross-node correlations, controller serial-link health |
-| Verification | 2,095 tests; a mutation-testing harness of 2,375 hand-written mutants (19 labelled equivalent), run in full on each release |
+| Server | about 38,000 lines of TypeScript; 9 screens; SSH, browser and Home Assistant entity interfaces |
+| Detection | 15 per-node detectors, 2 cross-node correlations, controller serial-link health |
+| Verification | 2,425 tests; a mutation-testing harness of 3,161 hand-written mutants (21 labelled equivalent), run in full on each release |
 | Integration | Home Assistant Core WebSocket (roster, statistics, gated actions) plus a read-only Z-Wave JS driver WebSocket (noise floor, capabilities, log stream) |
 
 ![The Overview screen: a live node table sorted worst-health-first, with per-node health scores, SNR margin, RTT, timeout rate, hop count, data rate and triage flags](docs/screenshots/overview.svg)
@@ -109,24 +109,32 @@ measured evidence:**
    log stream), **repeated frames** (a node that keeps re-sending one frame because
    it does not hear the controller's acknowledgement: 5 or more duplicate drops in
    a minute, twice in 24 h or once with 15 or more, read from the same log stream;
-   it holds while those bursts stay inside the 24 h lookback), a **missed report**
-   (a sleeping device silent past 1.5× — 2.5× for a warning — the Wake Up or
-   heartbeat interval it declares; a device that declares none is not watched),
-   and correlation across nodes: an **edge-cluster** (a small group sharing one
-   repeater) and a mesh-wide interference event, which *subsume* the per-node
-   symptoms beneath them so you see one cause, not N faults.
-   A detector that counts events (flaps, timeouts, S2 resyncs, re-routes) only
-   fires while the condition is *still happening* — a burst that ends de-asserts
-   rather than maturing into a "persistent" symptom. Rate fallback is the
-   exception: a slow reading within 30 s of the last counted one is the same
-   exchange, so one retried exchange never fires it, but once two separate slow
-   acknowledged transmissions follow a 100 kbps one on the same route, the newest
-   reading decides — it holds until a 100 kbps reading, or a reading on a
-   different route, clears it, which on a node that only the liveness sweep
-   addresses can be hours. While the driver reports no route, or a different
-   route that has carried no reading yet, the symptom is withdrawn but its
-   evidence is kept: it returns after the 5-minute dwell if the same route
-   reappears, with no new reading needed.
+   it holds while those bursts stay inside the 24 h lookback), **missed replies**
+   (a listening device that acknowledges requests while the replies it owes keep
+   timing out, judged over 24 hours of 30-minute buckets: among other
+   conditions, at least 4 timeouts, at least 25 % of its acknowledged sends, in
+   at least 3 half-hours, the newest two missed and the newest miss recent), a
+   **missed report** (a sleeping device silent past 1.5× — 2.5× for a warning —
+   the Wake Up or heartbeat interval it declares; a device that declares none is
+   not watched), and correlation across nodes: an **edge-cluster** (a small
+   group sharing one repeater) and a mesh-wide interference event, which
+   *subsume* the per-node symptoms beneath them so you see one cause, not N
+   faults. A detector that counts events (flaps, timeouts, S2 resyncs,
+   re-routes) only fires while the condition is *still happening* — a burst that
+   ends de-asserts rather than maturing into a "persistent" symptom. Missed
+   replies is judged over a day by design: it clears once its misses fall under
+   15 % per judged half-hour, its newest half-hour included, or once three
+   judged half-hours in a row (half-hours with no verdict are skipped) are
+   answered, the newest beginning at least 6 h after the last miss's half-hour.
+   Rate fallback is the other exception: a slow reading within 30 s of the last
+   counted one is the same exchange, so one retried exchange never fires it, but
+   once two separate slow acknowledged transmissions follow a 100 kbps one on
+   the same route, the newest reading decides — it holds until a 100 kbps
+   reading, or a reading on a different route, clears it, which on a node that
+   only the liveness sweep addresses can be hours. While the driver reports no
+   route, or a different route that has carried no reading yet, the symptom is
+   withdrawn but its evidence is kept: it returns after the 5-minute dwell if
+   the same route reappears, with no new reading needed.
 4. **Planner** — each symptom becomes a ranked set of recommendations: physical
    guidance first (most Z-Wave fixes are physical — move a repeater, power-cycle,
    relocate the stick) plus any safe executable probe. Safety gates fail closed;
@@ -615,12 +623,14 @@ required status check. Every job, CodeQL included, runs on a pinned
   from the code, `AMBIGUOUS` is an anchor that matches more than one site (so the
   mutation would land on a site nobody chose), `INVALID` is a mutant that does
   not compile — a broken build makes every test fail to load, so counting it as a
-  kill would prove nothing — and `RELABEL` is a mutant still marked equivalent
-  that the suite now kills, so its label is stale. All five fail the run; an
-  anchor pre-flight rejects `MISSING` and `AMBIGUOUS` before any mutant runs,
-  and the same pre-flight rejects `UNMAPPED` — a test name a mutant or
+  kill would prove nothing — `HUNG` is a mutant whose tests had to be stopped
+  after 15 minutes, which is no verdict, and `RELABEL` is a mutant still marked
+  equivalent that the suite now kills, so its label is stale. All six fail the
+  run; an anchor pre-flight rejects `MISSING` and `AMBIGUOUS` before any mutant
+  runs, and the same pre-flight rejects `UNMAPPED` — a test name a mutant or
   `SOURCE_TESTS` writes down that has no test file, which the targeted run
-  would otherwise drop without a word.
+  would otherwise drop without a word — and `DUPLICATE`, two entries that make
+  the same edit.
   It also checks the suite is green before it starts (on an already-red tree
   every mutant would falsely report `killed`) and refuses to run twice at once.
 - The browser console (`/console`) vendors xterm.js from `node_modules` — no CDN,

@@ -55,8 +55,16 @@ export interface NodeDownHold {
  * only; after an add-on restart a raised node-down counts at the engine's first
  * tick, since the restarted runner tracks no node before its own first tick
  * and is then in its boot window.
+ *
+ * A node-down lasts while the engine holds its dwell (v0.82.0): `dwells` gives
+ * them, nodeId → start. The engine does not judge a node off the roster, so
+ * its node-down is missing from that tick's symptoms though it has not ended,
+ * and the latch went with it: off the roster for one tick, and the node-down
+ * was held again when the node came back. Its dwell ends when the node reads
+ * Alive, Awake or Asleep, and goes at its eviction, a device swap and a
+ * home-id change.
  */
-export function createNodeDownHold(): NodeDownHold {
+export function createNodeDownHold(dwells: () => ReadonlyMap<number, number> = () => new Map()): NodeDownHold {
   /** nodeId → the start (`sinceMs`) of the node-down that has counted. */
   const counted = new Map<number, number>();
   return {
@@ -70,6 +78,7 @@ export function createNodeDownHold(): NodeDownHold {
         if (firstAttemptPending(s, ap, now)) held.push(s.nodeId);
         else counted.set(s.nodeId, s.sinceMs);
       }
+      for (const [id, since] of dwells()) live.set(id, since);
       for (const [id, since] of counted) if (live.get(id) !== since) counted.delete(id);
       return held;
     },

@@ -21,7 +21,7 @@ import type { SleeperWatch } from './missedReport';
 import { repeatsFrames, type Burst } from './repeatedFrames';
 import type { NodeSnapshot, ControllerSnapshot, NodeStatus } from '../types';
 import { NodeStatus as NS } from '../types';
-import { rawRttFrames, type EvidenceSample, type ControllerSample, type NodeCoverage, type RateRun, type RttSeed } from './evidenceStore';
+import { rawRttFrames, COARSE_BUCKET_MS, type CoarseBucket, type EvidenceSample, type ControllerSample, type NodeCoverage, type RateRun, type RttSeed } from './evidenceStore';
 import type { BaselineStore, ContNormal } from './baselines';
 import { medianNoiseFloor, DEFAULT_NOISE_FLOOR } from './health';
 
@@ -81,6 +81,16 @@ export type SymptomKind =
    * had two bursts in 24 h, or one large one (see repeatedFrames.ts).
    */
   | 'repeated-frames'
+  /**
+   * A listening node that acknowledges the controller's requests while the
+   * replies it owes keep going missing (v0.82.0), judged over the last 24 h of
+   * the coarse tier. The return-path detectors read a 10-minute window that
+   * needs 20 sends, which a quiet node never has, so a device that answered
+   * none of its reads for a day was never judged. Opens no ledger episode:
+   * an episode's verification reads would go to a node whose replies to them
+   * go missing.
+   */
+  | 'missed-replies'
   | 'rate-fallback'
   | 'route-churn'
   | 's2-desync'
@@ -116,6 +126,24 @@ export interface Symptom {
    *  sweeps). It keeps an episode that is already open alive and is shown, but
    *  never opens one: there is no new evidence to open it on. */
   held?: true;
+  /** A member's own card under an edge cluster HELD because its head is off
+   *  the roster (v0.82.0 review): that cluster's key. Shown, since no card
+   *  for the cluster can be, but the cluster that would subsume it is live
+   *  with its episode open, so the engine passes the card to the episode
+   *  lifecycle as held: it keeps an open episode alive and opens none. */
+  heldUnder?: string;
+  /** A node-down that a shown quiet-node was handed to (v0.82.0 review): when
+   *  the problem began, the earlier of that quiet-node's start and node-down's
+   *  own (a node-down armed before an Unknown spell the quiet-node matured in
+   *  began first). HA's recommendation measures its persistence from it;
+   *  `sinceMs` stays node-down's own dwell start. */
+  problemSinceMs?: number;
+  /** A quiet-node judged on a tick its node read Dead (v0.82.0 review), still
+   *  shown while node-down arms. Its card and HA's recommendation take
+   *  node-down's step from this, not from the live roster, which is refreshed
+   *  apart from the tick, so they agree with the narrative and evidence the
+   *  same tick wrote. */
+  nodeDead?: true;
 }
 
 /** Caller-owned dwell state — one entry per (nodeId,kind) currently breaching.
@@ -126,11 +154,24 @@ export interface DwellEntry {
   since: number;
   lastSeen: number;
   hits: number;
-  /** A matured symptom HELD through a dark lane (v0.76.0: s2-desync). It is not
-   *  emitted while held, but stays live for the episode lifecycle and the
-   *  activity log, and its 30-min window is judged on recency alone until no
-   *  unseen sample is left in it. */
+  /** A matured symptom HELD: not emitted while held, but live for the episode
+   *  lifecycle and the activity log. Either it cannot be judged: s2-desync
+   *  (v0.76.0) through a dark lane, its 30-min window judged on recency alone
+   *  until no unseen sample is left in it; missed-replies (v0.82.0) while its
+   *  24 h window cannot be judged, for up to MISSED_REPLY_WINDOW_MS after it
+   *  was last judged. Or it is not shown while its breach (the cluster's
+   *  quorum, the mesh breadth), still checked on every tick, goes on (v0.82.0
+   *  review): a shown edge-cluster under a mesh or controller event or with
+   *  its head off the roster, a shown mesh-interference under
+   *  controller-degraded. */
   held?: true;
+  /** missed-replies (v0.82.0): matured once, so the hold rule judges it from
+   *  then on and it is shown with its first `since`, whatever the clock does. */
+  raised?: true;
+  /** node-down (v0.82.0 review): the earlier of its own `since` and that of
+   *  the shown quiet-node handed to it, carried onto the symptom as
+   *  `problemSinceMs`. In memory only. */
+  handedSince?: number;
   /** rtt-degraded (v0.79.1): the newest fresh reading of a MATURED breach —
    *  the average, what was judged against the line after the restart
    *  allowance, its time, and the two newest raw round trips — kept so the
@@ -201,6 +242,22 @@ export interface DetectInput {
    *  what kept such a reading out of the baseline; the caller now holds it out
    *  on this. Absent, nothing is told. */
   rttOverLine?: (nodeId: number) => void;
+  /** Told each node missed-replies judged this tick (v0.82.0), so the engine's
+   *  unmeasured count reads the verdict of the tick whose symptoms are shown,
+   *  not one recomputed later against a roster that has moved on (review). */
+  missedReplyRated?: (nodeId: number) => void;
+  /** Told the key of a MATURED held entry dropped with no verdict, neither
+   *  seen to end nor shown again (v0.82.0 review): its hold ran out with no
+   *  tick able to judge it (s2-desync a whole window through a dark lane,
+   *  missed-replies a day), or the controller event a shown mesh-interference
+   *  was held under ended with its breadth between the release and raise
+   *  lines. The Log calls it withdrawn, not cleared: nothing saw it end. */
+  heldExpired?: (key: string) => void;
+  /** Told the key of a SHOWN symptom dropped because another kind on the same
+   *  node took it over this tick (v0.82.0 review): a quiet-node whose node
+   *  reads Dead, on the tick node-down is raised on it. The Log calls it
+   *  handed over, not cleared: the node did not come back. */
+  handedOver?: (key: string, to: SymptomKind) => void;
   /** The CONFIGURED liveness-sweep cadence in ms (v0.63.0), or undefined when
    *  the sweep is off. quiet-node's dwell is derived from this rather than from
    *  the default the constant was written against — on an install that
@@ -240,8 +297,9 @@ export interface DetectInput {
   duplicateBursts: (nodeId: number) => Burst[];
   // No `hasRealNoise` (removed v0.75.2): whether the floor is measured is read
   // from `controller.backgroundRSSI` by the same rule that computes it.
-  // No `coarse` (removed v0.79.5): no detector read the coarse tier; it feeds
-  // the screens only (evidenceStore.ts header).
+  /** The node's coarse tier, sorted ascending by t0 (v0.82.0: missed-replies
+   *  reads it; removed in v0.79.5 when no detector did). Read-only. */
+  coarse: (nodeId: number) => readonly CoarseBucket[];
 }
 
 // ── Tunables (documented; ship as constants — shareability rule) ─────────────
@@ -277,8 +335,31 @@ const QUIET_SWEEPS = 3;
 export const WINDOW_MS = 10 * 60_000; // windowed-rate lookback
 const MIN_WINDOW_TX = 20; // minimum successful sends for a rate to be meaningful
 const TIMEOUT_RATE_ABS = 0.15; // chronic absolute threshold (health-check rubric)
+/** The tolerance a SUM of per-half-hour shares is held to the absolute line
+ *  with (v0.82.0 review). The rule is inclusive, and shares such as 3/10 are
+ *  inexact in binary: ten half-hours of 3/10 and ten answered sum to
+ *  2.9999999999999996, under the 3 of 0.15 × 20, so a node exactly on
+ *  the line was cleared or never raised. 1e-9 is orders above the
+ *  rounding of 48 summed shares and far below any difference the 15 %
+ *  line is meant to draw. */
+const SHARE_SUM_TOLERANCE = 1e-9;
 const TIMEOUT_RATE_MULT = 3; // relative: window rate ≫ this × baseline
 export const CHRONIC_DAYS_MS = 2 * 24 * 60_000 * 60; // 2 days sustained → chronic
+// missed-replies (v0.82.0): requests acknowledged, replies missing, over a day.
+// Read from the coarse tier (30-min buckets): a quiet node never fills the
+// 10-minute window the return-path detectors need (MIN_WINDOW_TX). Over 14
+// days of the reference mesh no healthy node's 24 h window reached 25 %; the
+// worst was 9 % (3 timeouts in 35 sends).
+export const MISSED_REPLY_WINDOW_MS = 24 * 60 * 60_000;
+const MISSED_REPLY_MIN_TIMEOUTS = 4; // at least this many missed replies…
+const MISSED_REPLY_MIN_RATE = 0.25; // …at least this share of acknowledged sends…
+const MISSED_REPLY_MIN_BUCKETS = 3; // …in at least this many half-hours…
+const MISSED_REPLY_IN_A_ROW = 2; // …the newest this many judged half-hours all missed
+const MISSED_REPLY_HEAVY_SHARE = 0.5; // …and the misses at the hold line per half-hour, or the newest MISSED_REPLY_IN_A_ROW closed judged ones each this share missed with every miss of the day in the newest run
+const MISSED_REPLY_CLEAR_IN_A_ROW = 3; // a raised one clears after this many answered in a row…
+const MISSED_REPLY_CLEAR_AFTER_MS = 6 * 60 * 60_000; // …the newest begun at least this long after the newest miss's half-hour began
+const MISSED_REPLY_RECENT_MS = 3 * 60 * 60_000; // to RAISE, the newest miss's half-hour begun less than this ago…
+const MISSED_REPLY_RECENT_MARGIN_MS = 60 * 60_000; // …or than the sweep cadence plus this
 const RTT_Z = 4; // z-score over route-stratified baseline
 /**
  * The fixed RTT ceiling (v0.79.0): a raw round trip over it is slow on any
@@ -604,6 +685,209 @@ export function windowTimeoutRate(samples: EvidenceSample[], now: number, window
   return { rate: to / tx, tx };
 }
 
+/** A node's last 24 h of coarse buckets, judged for missed replies (v0.82.0).
+ *  A bucket is MISSED when it booked a reply timeout (at once, the open bucket
+ *  included); ANSWERED when it booked none, at least one acknowledged send and
+ *  at least one received command, and it is closed with its settle span past;
+ *  otherwise it gives no verdict and is skipped. missedReplyScan gives null
+ *  with no acknowledged send in the window or a bucket dated after now (the
+ *  clock stepped back); missedReplyWindow also when the window cannot hold a
+ *  raise: fewer sends or misses than the timeouts a raise needs, or fewer
+ *  half-hours with a send or a miss than the missed half-hours it needs (a
+ *  timeout booked in the half-hour after its send makes a missed half-hour
+ *  with no send, so the gate counts what the raise counts — review). */
+export interface MissedReplyWindow {
+  tx: number;
+  timeouts: number;
+  rx: number;
+  missedBuckets: number;
+  /** Half-hours with an acknowledged send or a miss. */
+  activeBuckets: number;
+  /** The newest judged half-hours that all missed, counted from the newest. */
+  missedInARow: number;
+  /** The newest judged half-hours that were all answered, counted from the newest. */
+  answeredInARow: number;
+  /** Half-hours that gave a verdict (missed or answered). */
+  judgedBuckets: number;
+  /** Over the missed half-hours, the share of each one's sends that missed
+   *  (a timeout booked after its send counts its half-hour as fully missed). */
+  missShareSum: number;
+  /** The newest judged half-hour's own share of missed sends; 0 when it was
+   *  answered or nothing was judged. */
+  newestShare: number;
+  /** The newest CLOSED judged half-hours that each missed at least
+   *  MISSED_REPLY_HEAVY_SHARE of their sends, counted from the newest closed
+   *  judged one. The open half-hour is skipped: one lost send in it reads 100 %. */
+  heavyInARow: number;
+  /** Start of the newest bucket with a miss. */
+  newestMissAt: number | null;
+  /** Start of the newest answered bucket. */
+  newestAnsweredAt: number | null;
+  /** Half-hours in the window the add-on recorded (a bucket exists when the
+   *  node was sampled in it); 48 is the whole day, and so is 47 while the open
+   *  half-hour has no bucket yet. The served text says "the last 24 hours" only
+   *  then (v0.82.0 review: on a younger store it stated a day's total for the
+   *  hours it held). */
+  recordedBuckets: number;
+}
+export function missedReplyScan(buckets: readonly CoarseBucket[], now: number, settleMs = PROBE_ANSWER_SPAN_MS): MissedReplyWindow | null {
+  let tx = 0;
+  let timeouts = 0;
+  let rx = 0;
+  let missedBuckets = 0;
+  let activeBuckets = 0;
+  let missedInARow = 0;
+  let answeredInARow = 0;
+  let streak: 'missed' | 'answered' | 'done' | null = null;
+  let newestMissAt: number | null = null;
+  let newestAnsweredAt: number | null = null;
+  let judgedBuckets = 0;
+  let missShareSum = 0;
+  let newestShare: number | null = null;
+  let heavyInARow = 0;
+  let heavyRun = true;
+  let recordedBuckets = 0;
+  for (let i = buckets.length - 1; i >= 0; i--) {
+    const b = buckets[i];
+    if (b.t0 > now) return null; // the clock stepped back
+    if (now - b.t0 >= MISSED_REPLY_WINDOW_MS) break;
+    recordedBuckets += 1;
+    tx += b.dTx;
+    timeouts += b.dTimeout;
+    rx += b.dRx;
+    if (b.dTx >= 1 || b.dTimeout >= 1) activeBuckets += 1;
+    const missed = b.dTimeout >= 1;
+    const answered = !missed && b.dTx >= 1 && b.dRx >= 1 && b.t0 + COARSE_BUCKET_MS + settleMs <= now;
+    if (missed) {
+      missedBuckets += 1;
+      if (newestMissAt == null) newestMissAt = b.t0;
+    }
+    if (answered && newestAnsweredAt == null) newestAnsweredAt = b.t0;
+    if (!missed && !answered) continue;
+    judgedBuckets += 1;
+    const share = missed ? Math.min(1, b.dTimeout / Math.max(1, b.dTx)) : 0;
+    missShareSum += share;
+    if (newestShare == null) newestShare = share;
+    if (heavyRun && b.t0 + COARSE_BUCKET_MS <= now) {
+      if (share >= MISSED_REPLY_HEAVY_SHARE) heavyInARow += 1;
+      else heavyRun = false;
+    }
+    if (streak == null) streak = missed ? 'missed' : 'answered';
+    if (streak === 'missed' && missed) missedInARow += 1;
+    else if (streak === 'answered' && answered) answeredInARow += 1;
+    else streak = 'done';
+  }
+  if (tx === 0) return null;
+  return { tx, timeouts, rx, missedBuckets, activeBuckets, missedInARow, answeredInARow, judgedBuckets, missShareSum, newestShare: newestShare ?? 0, heavyInARow, newestMissAt, newestAnsweredAt, recordedBuckets };
+}
+export function missedReplyWindow(buckets: readonly CoarseBucket[], now: number, settleMs = PROBE_ANSWER_SPAN_MS): MissedReplyWindow | null {
+  const w = missedReplyScan(buckets, now, settleMs);
+  if (w == null || Math.max(w.tx, w.timeouts) < MISSED_REPLY_MIN_TIMEOUTS || w.activeBuckets < MISSED_REPLY_MIN_BUCKETS) return null;
+  return w;
+}
+
+/** The window a node's missed-replies verdict reads now (v0.82.0), or null
+ *  when it cannot be judged. To RAISE, the window must be able to hold a raise;
+ *  a raised one is judged on any window with an acknowledged send and a
+ *  half-hour that gave a verdict, so a node read four times a day does not drop
+ *  out each time its oldest read leaves the day (review: it hid four times a
+ *  day). A window whose every half-hour gave none
+ *  (sends that owe no reply: Sets, a sweep's NoOp pings) judges nothing: it
+ *  rates no node, and a raised one is held, not cleared (review). */
+function missedReplyJudged(node: NodeSnapshot, buckets: readonly CoarseBucket[], now: number, settleMs: number, raised: boolean): MissedReplyWindow | null {
+  if (!missedReplyEligible(node)) return null;
+  const w = raised ? missedReplyScan(buckets, now, settleMs) : missedReplyWindow(buckets, now, settleMs);
+  return w == null || w.judgedBuckets === 0 ? null : w;
+}
+
+
+/** Whether a node is judged for missed replies at all (v0.82.0): always
+ *  listening, and not Dead (node-down owns that). No `ready` gate: a failed
+ *  interview on the faulty node must not blind the detector. */
+function missedReplyEligible(node: NodeSnapshot): boolean {
+  return node.isListening === true && node.status !== NS.Dead;
+}
+
+/** A fresh missed-replies breach (v0.82.0): enough misses, at a high enough
+ *  share, spread over separate half-hours, the newest judged ones missed, the
+ *  half-hour of the newest miss begun recently — within the larger of 3 h and
+ *  the sweep cadence plus an hour — then either the hold's per-half-hour average at the line or the
+ *  newest two closed judged half-hours each missing at least half their sends
+ *  with every miss of the day in the newest run of misses
+ *  (`missedReplyHeavyPair`), and the hold rule true on the same window. A raise never rests on one
+ *  lightly missed half-hour: on the per-send share alone, a dense burst lifted
+ *  a busy node's day over the line, and each routine missed pair raised it
+ *  until the next answered half-hour cleared it (review). The heavy pair
+ *  (`missedReplyHeavyPair`) stands in for the average when a node that
+ *  answered all day has stopped: the average alone waited for the answered
+ *  half-hours to leave the day, two read intervals at a 3 h sweep (review).
+ *  The rest of the rule still applies, so the third missed half-hour, the
+ *  fourth timeout and 25 % of the day's sends set the time. The hold rule on
+ *  the same window keeps a raise on the pair from clearing at once when the
+ *  open half-hour misses lightly. A raise can still clear on a later tick,
+ *  whenever the window changes: an old half-hour leaves the day, or the open
+ *  one closes or books another send, a lost one included (a lightly missed
+ *  open half-hour joins the average and becomes the newest judged one). A
+ *  node read only by a sweep of 8 h or slower
+ *  never has 4 reads, so 4 timeouts, inside one 24 h window, and is never
+ *  raised; a slower sweep below that delays the first raise, as it takes
+ *  longer to collect them. */
+function missedReplyRaises(w: MissedReplyWindow, now: number, sweepMs: number | undefined): boolean {
+  return w.timeouts >= MISSED_REPLY_MIN_TIMEOUTS
+    && w.timeouts >= MISSED_REPLY_MIN_RATE * w.tx
+    && w.missedBuckets >= MISSED_REPLY_MIN_BUCKETS
+    && w.missedInARow >= MISSED_REPLY_IN_A_ROW
+    && w.newestMissAt != null
+    && now - w.newestMissAt < Math.max(MISSED_REPLY_RECENT_MS, (sweepMs ?? 0) + MISSED_REPLY_RECENT_MARGIN_MS)
+    && (w.missShareSum >= TIMEOUT_RATE_ABS * w.judgedBuckets - SHARE_SUM_TOLERANCE || missedReplyHeavyPair(w))
+    && missedReplyHolds(w);
+}
+
+/** The heavy pair (v0.82.0): the newest MISSED_REPLY_IN_A_ROW closed judged
+ *  half-hours each missed at least MISSED_REPLY_HEAVY_SHARE of their sends,
+ *  and every missed half-hour in the day is in the newest run of misses: a
+ *  device that answered and has stopped. The open half-hour is not one of the
+ *  pair, since one lost send in it reads 100 %. A miss before that run marks
+ *  a node that loses replies now and then, and there one lost poll of a
+ *  half-hour that holds two is half its sends: with a burst lifting the day
+ *  over 25 %, each routine pair raised it until the next answered half-hour
+ *  cleared it, and a refresh that never answers, straddling two half-hours,
+ *  did so four times a day (review). Such a node waits for the average. */
+function missedReplyHeavyPair(w: MissedReplyWindow): boolean {
+  return w.heavyInARow >= MISSED_REPLY_IN_A_ROW && w.missedInARow >= w.missedBuckets;
+}
+
+/** A raised missed-replies symptom holds (v0.82.0) while its misses, averaged
+ *  over the half-hours that gave a verdict, stay at the absolute timeout line,
+ *  or its newest judged half-hour missed at that share, until the newest three
+ *  judged half-hours were
+ *  answered AND the newest of them began 6 h or more after the half-hour of
+ *  the newest miss began.
+ *  Both halves are EVIDENCE, not elapsed time: two answered half-hours let a
+ *  node that loses replies in pairs clear and re-raise a dozen times a day,
+ *  and "6 h since the miss" let a node read every 2 h clear on the clock just
+ *  before its next read missed again (review). A run of three answered reads
+ *  that reaches 6 h past the last miss is what a working device produces; one
+ *  losing every other pair never does. No recency rule to hold: the next sweep
+ *  may be hours off. The window has a judged half-hour (`missedReplyJudged`
+ *  gives none without), so with no miss the share is 0 and nothing holds. */
+function missedReplyHolds(w: MissedReplyWindow): boolean {
+  const recovered = w.answeredInARow >= MISSED_REPLY_CLEAR_IN_A_ROW
+    && (w.newestMissAt == null || (w.newestAnsweredAt != null && w.newestAnsweredAt - w.newestMissAt >= MISSED_REPLY_CLEAR_AFTER_MS));
+  // Per half-hour, not per send: each judged half-hour counts once, a missed
+  // one by the share of its own sends that missed. A half-hour of Sets gives
+  // no verdict, and one of Sets the device reported back is ONE answered
+  // half-hour however many it holds, so such traffic dilutes it only by the
+  // half-hours it fills (review: Set traffic cleared a failing node, with or
+  // without the status reports), while a busy node losing 5 % of every half-hour's
+  // sends still clears (review: "the newest half-hour missed" kept it at any
+  // share). The newest half-hour's own share keeps it while it still misses
+  // after old misses leave the day (review: a raise resting on a burst at the
+  // 24 h edge cleared the next tick).
+  return !recovered
+    && (w.missShareSum >= TIMEOUT_RATE_ABS * w.judgedBuckets - SHARE_SUM_TOLERANCE || w.newestShare >= TIMEOUT_RATE_ABS);
+}
+
 /** Count Alive↔Dead flap transitions in the window (event-driven dFlaps). */
 function windowFlaps(samples: EvidenceSample[], now: number, windowMs = WINDOW_MS): number {
   let f = 0;
@@ -745,28 +1029,50 @@ export function detectSymptoms(input: DetectInput, state: SymptomState): Symptom
     // driver has not marked it Dead, because Dead is set only on a failed
     // transmission it actually attempted. With no sweep the bar is the
     // QUIET_MS floor alone.
+    // A shown quiet-node whose node now reads Dead, waiting for node-down.
+    let quietToDown: { key: string; sym: Symptom } | null = null;
     {
       const seen = node.stats?.lastSeen ?? null;
+      const qk = key(id, 'quiet-node');
+      const qe = state.get(qk);
       // Mains only, and never for a node already Dead — node-down owns that,
-      // and stacking both on one device would be two cards for one fault.
-      const eligible = node.isListening === true && node.status !== NS.Dead;
+      // and stacking both on one device would be two cards for one fault. One
+      // already SHOWN is held, still shown, while node-down arms on the node,
+      // and handed to it when it is raised (v0.82.0 review, below): dropped at
+      // the first Dead reading, it was logged "cleared" and the symptom count
+      // lost it for node-down's dwell, though the node had only got worse.
+      // Nor while node-down stays raised on the node through an Unknown
+      // reading (`latched`, v0.79.3): two cards for one fault again, and the
+      // next Dead reading would hand it over a second time (v0.82.0 review).
+      const dead = node.status === NS.Dead;
+      const shownQuiet = qe != null && qe.lastSeen - qe.since >= DWELL_MS;
+      const downRaised = state.get(key(id, 'node-down'))?.latched === true;
+      const eligible = node.isListening === true && !downRaised && (!dead || shownQuiet);
       // A node with NO lastSeen at all is not evidence of silence: it may
       // simply never have been heard from since a restart cleared the roster.
       // Fail closed rather than accuse on absence.
       const quietMs = Math.max(QUIET_MS, (input.sweepMs ?? 0) * QUIET_SWEEPS);
       const b = eligible && seen != null && now - seen >= quietMs;
-      const since = dwell(state, key(id, 'quiet-node'), b, now);
+      const since = dwell(state, qk, b, now);
       if (since != null) {
         breaching = true;
         const silentH = Math.round(((now - (seen as number)) / 3_600_000) * 10) / 10;
-        out.push({
+        const sweep = input.sweepMs ? ", far past the liveness sweep's cadence" : '';
+        const sym: Symptom = {
           kind: 'quiet-node', nodeId: id, severity: 'warn', sinceMs: since, basis: 'measured',
-          evidence: [{ label: 'last heard', value: `${silentH}h ago` }],
+          evidence: [{ label: 'last heard', value: `${silentH}h ago` }, ...(dead ? [{ label: 'driver status', value: 'Dead' }] : [])],
+          // The card and the recommendation read the Dead variant from here,
+          // the tick's own reading, as the narrative and evidence do.
+          ...(dead ? { nodeDead: true as const } : {}),
           // The sweep is named only when one runs (v0.79.9): with no sweep the
           // threshold is the bare QUIET_MS floor, and nothing asked the node.
           // "Not marked Dead", not "Alive": eligibility admits Unknown too.
-          narrative: `${node.name} is a mains node that has not been heard from in ${silentH}h${input.sweepMs ? ", far past the liveness sweep's cadence" : ''}. The driver has not marked it Dead, because it does so only when a transmission it attempted fails. Silence this long on a device that never sleeps is the earlier signal.`,
-        });
+          narrative: dead
+            ? `${node.name} is now marked Dead by the driver — a transmission to it failed. It is a mains node that has not been heard from in ${silentH}h${sweep}.`
+            : `${node.name} is a mains node that has not been heard from in ${silentH}h${sweep}. The driver has not marked it Dead, because it does so only when a transmission it attempted fails. Silence this long on a device that never sleeps is the earlier signal.`,
+        };
+        if (dead) quietToDown = { key: qk, sym };
+        else out.push(sym);
       }
     }
 
@@ -862,13 +1168,27 @@ export function detectSymptoms(input: DetectInput, state: SymptomState): Symptom
         if (e != null && atStart) e.start = true;
         if (since == null && e?.latched === true) since = e.since;
       }
+      // The shown quiet-node held above is handed to node-down on the tick
+      // node-down is raised (v0.82.0 review): dropped then, and told, so the
+      // Log says so instead of "cleared". Until then it stays shown. The
+      // problem is dated from the earlier start: a node-down armed by a Dead
+      // reading before an Unknown spell the quiet-node matured in began first.
+      if (quietToDown != null) {
+        if (since != null) {
+          state.delete(quietToDown.key);
+          input.handedOver?.(quietToDown.key, 'node-down');
+          state.get(nk)!.handedSince = Math.min(quietToDown.sym.sinceMs, since);
+        } else out.push(quietToDown.sym);
+      }
       if (since != null) {
         state.get(nk)!.latched = true;
         breaching = true;
         // Dead time only: an Unknown stretch is no reading (v0.79.3).
         const downFor = Math.max(0, Math.round(((noReading ? state.get(nk)!.lastSeen : now) - since) / 60_000));
+        const handedSince = state.get(nk)!.handedSince;
         out.push({
           kind: 'node-down', nodeId: id, severity: 'crit', sinceMs: since, basis: 'measured',
+          ...(handedSince != null ? { problemSinceMs: handedSince } : {}),
           evidence: [{ label: 'driver status', value: noReading ? `Unknown now; Dead for ${downFor}m before` : `Dead for ${downFor}m` }],
           narrative: noReading
             ? `${node.name} read Dead for ${downFor} min and its status is now Unknown, which is no reading: the node-down stays raised until the node reads Alive, Awake or Asleep.`
@@ -930,7 +1250,9 @@ export function detectSymptoms(input: DetectInput, state: SymptomState): Symptom
       if (s2 == null || (!recentPos && recentDark)) {
         markDegrading(id, false);
         if (e) {
-          if (e.lastSeen - e.since < DWELL_MS || now - e.lastSeen > S2_WINDOW_MS) state.delete(k2);
+          if (e.lastSeen - e.since < DWELL_MS) state.delete(k2);
+          // A matured one whose window ran out dark is withdrawn, not cleared (v0.82.0 review).
+          else if (now - e.lastSeen > S2_WINDOW_MS) { state.delete(k2); input.heldExpired?.(k2); }
           else e.held = true;
         }
       } else {
@@ -1015,6 +1337,90 @@ export function detectSymptoms(input: DetectInput, state: SymptomState): Symptom
         const rk = key(id, 'return-path-degraded');
         const r = state.get(rk);
         if (r && now - r.lastSeen > DWELL_MS) state.delete(rk);
+      }
+    }
+
+    // missed-replies (v0.82.0): requests acknowledged, replies missing, over a
+    // day. The 10-minute window above needs 20 sends; a quiet node never has
+    // them, so this reads the coarse tier. No markDegrading: a 24 h verdict
+    // says nothing about the mesh in the last ten minutes.
+    {
+      const mk = key(id, 'missed-replies');
+      const me = state.get(mk);
+      // Raised is read from the entry's own flag, not from its clocks: a clock
+      // stepped back must not send it through the dwell again (review: it was
+      // withdrawn as "cleared").
+      const raised = me?.raised === true;
+      const coarse = input.coarse(id);
+      const mw = missedReplyJudged(node, coarse, now, input.probeAnswerSpanMs ?? PROBE_ANSWER_SPAN_MS, raised);
+      if (mw == null) {
+        // Cannot judge (sleeping or FLiRS, Dead, listening flag unknown, clock
+        // behind; no half-hour that gave a verdict; to raise, too few sends or
+        // half-hours with a send). An arming entry goes after the dwell; a
+        // raised one is HELD (not shown, still live) for a day after it was
+        // last judged, then goes.
+        if (me) {
+          if (raised && now - me.lastSeen > MISSED_REPLY_WINDOW_MS) input.heldExpired?.(mk);
+          if (now - me.lastSeen > (raised ? MISSED_REPLY_WINDOW_MS : DWELL_MS)) state.delete(mk);
+          else if (raised) me.held = true;
+        }
+      } else {
+        input.missedReplyRated?.(id);
+        // A raised one is judged by the hold rule and shown with its first since.
+        const b = raised ? missedReplyHolds(mw) : missedReplyRaises(mw, now, input.sweepMs);
+        let since: number | null = null;
+        if (!b) state.delete(mk);
+        else if (raised && me) {
+          delete me.held;
+          me.lastSeen = now;
+          me.hits += 1;
+          since = me.since;
+        } else {
+          since = dwell(state, mk, true, now);
+          const e = state.get(mk);
+          if (since != null && e) e.raised = true;
+        }
+        if (since != null) {
+          breaching = true;
+          // A timeout can be booked in the half-hour after its send; for the
+          // half-hour after the send's leaves the day, the window holds more
+          // misses than sends. Counted as sent, never "4 of 3" (review).
+          const sends = Math.max(mw.tx, mw.timeouts);
+          const pct = Math.round((100 * mw.timeouts) / sends); // multiply first: (23 / 40) * 100 is 57.49999…
+          // Never rounded into a claim (review): a share with a miss is never
+          // "0%", one with an answered send never "100%". The card's own end
+          // rule, after honestPct (ledgerText, v0.74.1; DETAIL's shares) but
+          // tested on the ROUNDED share where honestPct tests the exact ratio:
+          // 1 of 150 reads 1% here, where honestPct gives <1%.
+          const pctText = pct === 0 ? '<1' : pct === 100 && mw.timeouts < sends ? '>99' : `${pct}`;
+          const times = mw.timeouts === 1 ? 'once' : `${mw.timeouts} times`;
+          const halves = mw.missedBuckets === 1 ? 'in one half-hour' : `in ${mw.missedBuckets} separate half-hours`;
+          // The span the counts cover: a day only when every half-hour of it
+          // was recorded (a fresh install, a reset store, add-on downtime). The
+          // open one has no bucket until the node's first sample in it, which
+          // the statistics settle rule can put off by a tick: at a half-hour
+          // boundary a whole day read "47 recorded half-hours" for that tick,
+          // and an onset maturing on it was logged so.
+          const openUnsampled = now - coarse[coarse.length - 1].t0 >= COARSE_BUCKET_MS;
+          const whole = mw.recordedBuckets + (openUnsampled ? 1 : 0) >= MISSED_REPLY_WINDOW_MS / COARSE_BUCKET_MS;
+          const rec = mw.recordedBuckets === 1 ? 'one recorded half-hour' : `${mw.recordedBuckets} recorded half-hours`;
+          const span = whole ? '24h' : rec;
+          const spanText = whole ? 'in the last 24 hours' : `in the ${rec} of the last 24 hours`;
+          out.push({
+            kind: 'missed-replies', nodeId: id, severity: 'warn', sinceMs: since, basis: 'measured',
+            evidence: [
+              { label: `missed replies (${span})`, value: `${mw.timeouts} of ${sends} acknowledged sends (${pctText}%)` },
+              { label: 'half-hours with a miss', value: `${mw.missedBuckets}; ${mw.answeredInARow > 1 ? `the newest ${mw.answeredInARow} answered` : mw.answeredInARow === 1 ? 'the newest was answered' : mw.missedInARow > 1 ? `newest ${mw.missedInARow} in a row` : 'the newest missed'}` },
+              { label: `commands received (${span})`, value: `${mw.rx}` },
+            ],
+            narrative: `${node.name} acknowledged ${sends} of the controller's transmissions ${spanText}, but ${times} the reply the driver waited for did not come in time (${pctText}%), ${halves}. `
+              + 'Each of those requests was acknowledged, so it reached the device; what goes missing is the reply. '
+              + 'The counters cannot tell whether a reply was never sent, was lost on the way back, or came too late. '
+              + (mw.rx > 0
+                ? `${mw.rx} command${mw.rx === 1 ? '' : 's'} from it reached the controller in that time, so some of its frames do get through.`
+                : 'No command from it reached the controller in that time, only its acknowledgements.'),
+          });
+        }
       }
     }
 
@@ -1338,7 +1744,35 @@ export function detectSymptoms(input: DetectInput, state: SymptomState): Symptom
   const threshold = wasMeshActive ? MESH_RELEASE_FRACTION : MESH_ACTIVE_FRACTION;
   const meshBreach =
     activeNodes.length >= MESH_MIN_ACTIVE && degradedActive >= MESH_MIN_DEGRADED && frac >= threshold;
-  const meshSince = dwell(state, meshKey, meshBreach && !controllerEvent, now);
+  // A SHOWN mesh-interference whose breach goes on while controller-degraded
+  // is matured is HELD (v0.82.0 review): not shown, as the ladder shows one
+  // mesh-scoped event at a time, but live for the Log and the episode, with
+  // its since kept. Its breach is still checked on every tick, against the
+  // release fraction and the floors (MESH_MIN_ACTIVE, MESH_MIN_DEGRADED) as an
+  // unheld event's is; once it ends the key goes (a real end, logged cleared).
+  // Reset, it was logged "cleared" while the breadth that raised it went on,
+  // and raised afresh five minutes after the controller event. A dwell still
+  // arming is reset as before: no mesh event starts under one.
+  // On the tick the controller event ends, the breadth it held through is
+  // judged afresh: the serial fault outranks it as a cause, so the hold
+  // proves nothing about it. At the raise line it is shown again at once,
+  // from its first since. Under the raise line but over the release line it
+  // is neither raised nor ended: the key goes as withdrawn unjudged
+  // (`heldExpired`), not cleared. Under the release line or a floor it has
+  // ended.
+  const meshEntry = state.get(meshKey);
+  const meshShown = meshEntry != null && meshEntry.lastSeen - meshEntry.since >= DWELL_MS;
+  let meshSince: number | null = null;
+  if (controllerEvent && meshBreach && meshShown) {
+    dwell(state, meshKey, true, now);
+    meshEntry.held = true;
+  } else if (meshEntry?.held === true && meshBreach && frac < MESH_ACTIVE_FRACTION) {
+    state.delete(meshKey);
+    input.heldExpired?.(meshKey);
+  } else {
+    meshSince = dwell(state, meshKey, meshBreach && !controllerEvent, now);
+    if (meshSince != null) delete state.get(meshKey)!.held;
+  }
 
   let meshEventId: string | null = controllerEvent;
   if (meshSince != null) {
@@ -1367,10 +1801,38 @@ export function detectSymptoms(input: DetectInput, state: SymptomState): Symptom
   // single likely cause, not each node individually. Requiring the repeater to be
   // NON-degrading is the sharp signal: a repeater that is itself failing already
   // shows its own card, and the interesting case is the SILENT shared dependency.
-  // Suppressed entirely while a mesh/controller event owns the story.
-  const edgeReps = new Set<number>(); // repeater ids that head a matured cluster this tick
+  // Not shown while a mesh/controller event owns the story. A cluster already
+  // SHOWN is still judged then, and HELD while it keeps its quorum (v0.82.0
+  // review): live for the Log and its episode, its since kept, shown again at
+  // once when the event ends. Deleted, it was logged "cleared" though its
+  // members were unchanged and still breaching, and raised afresh five minutes
+  // after the event. No cluster starts or matures under an event: only the
+  // shown ones compete for members then, and an arming one is dropped. A held
+  // one is judged on its members alone: its head degrading too belongs to the
+  // event (in a mesh-wide RF event the head is as likely to degrade as any
+  // node), so the head-healthy gate applies again on the tick the event ends.
+  // A head OFF the roster cannot be gated either (v0.82.0 review: a roster
+  // blink, the gap of a replace_failed_node), but its members are on the
+  // roster and judged. A cluster SHOWN before the head left is HELD the same
+  // way: ranked among the candidates on its members alone, claiming them in
+  // the same size/id order (so a repeater that loses to it with the head
+  // present cannot form over them meanwhile, and a larger one still wins),
+  // never shown, and kept only while it claims a quorum. Its members' own
+  // cards are shown, as no card for the cluster can be, each marked
+  // `heldUnder` it, so none opens an episode while the cluster's is held
+  // open. One still arming is dropped, as under an event: none arms or
+  // matures over ticks its head was not judged. The head back, the gate
+  // applies again on that tick. The data layer drops the key, as every key
+  // of the head, at the eviction (the head off the roster ROSTER_DEPART_MS,
+  // back later or not) and at a device swap (forgetSwappedDevice).
+  const edgeShown = (rep: number): boolean => {
+    const e = state.get(key(rep, 'edge-cluster'));
+    return e != null && e.lastSeen - e.since >= DWELL_MS;
+  };
+  const edgeReps = new Set<number>(); // repeater ids that head a cluster judged at quorum this tick
   const edgeClusters: { rep: number; repName: string; key: string; members: number[]; since: number }[] = [];
-  if (!meshEventId) {
+  const heldOffRoster: { key: string; members: number[] }[] = []; // held this tick with its head off the roster
+  {
     const nodeById = new Map(nodes.map((n) => [n.nodeId, n] as const));
     // repeater id → degrading downstream member node ids that route through it.
     const byRepeater = new Map<number, Set<number>>();
@@ -1383,8 +1845,10 @@ export function detectSymptoms(input: DetectInput, state: SymptomState): Symptom
       }
       for (const r of reps) {
         if (r === node.nodeId) continue; // never cluster a node under itself
-        if (!nodeById.has(r) || nodeById.get(r)!.isController) continue; // head must be a known, non-controller node
-        if (degradingNow.get(r)) continue; // ← the head repeater must itself look healthy
+        const head = nodeById.get(r);
+        if (head == null && !edgeShown(r)) continue; // off the roster: only a shown cluster's head, judged on its members alone
+        if (head?.isController) continue; // head must be a non-controller node
+        if (degradingNow.get(r) && !(meshEventId && edgeShown(r))) continue; // ← the head repeater must itself look healthy (a held cluster's head: the event's)
         (byRepeater.get(r) ?? byRepeater.set(r, new Set()).get(r)!).add(node.nodeId);
       }
     }
@@ -1392,7 +1856,7 @@ export function detectSymptoms(input: DetectInput, state: SymptomState): Symptom
     // a node routed through two shared repeaters is credited to exactly ONE
     // cluster — never double-counted, double-subsumed, or double-carded.
     const candidates = [...byRepeater.entries()]
-      .filter(([, m]) => m.size >= EDGE_MIN_MEMBERS)
+      .filter(([rep, m]) => m.size >= EDGE_MIN_MEMBERS && (!meshEventId || edgeShown(rep)))
       .sort((a, b) => b[1].size - a[1].size || a[0] - b[0]);
     const claimed = new Set<number>();
     for (const [rep, memberSet] of candidates) {
@@ -1402,24 +1866,54 @@ export function detectSymptoms(input: DetectInput, state: SymptomState): Symptom
       const k = key(rep, 'edge-cluster');
       const since = dwell(state, k, true, now);
       edgeReps.add(rep);
-      if (since != null) edgeClusters.push({ rep, repName: nodeById.get(rep)?.name ?? `#${rep}`, key: k, members, since });
+      const e = state.get(k)!;
+      if (!nodeById.has(rep)) {
+        e.held = true;
+        heldOffRoster.push({ key: k, members });
+      } else if (meshEventId) e.held = true;
+      else {
+        delete e.held;
+        if (since != null) edgeClusters.push({ rep, repName: nodeById.get(rep)?.name ?? `#${rep}`, key: k, members, since });
+      }
     }
   }
-  // Clear the dwell for any edge-cluster key that lost quorum, vanished, or was
-  // superseded by a mesh event this tick — else a stale `since` would let a
-  // re-formed cluster mature instantly (and the map would leak keys).
+  // Clear the dwell for any edge-cluster key that lost quorum or vanished this
+  // tick, or was still arming when a mesh event held the clusters or its head
+  // left the roster — else a stale `since` would let a re-formed cluster
+  // mature instantly (and the map would leak keys). A held one at quorum,
+  // its head off the roster or not, is among `edgeReps`.
   {
     const stale: string[] = [];
     for (const k of state.keys()) {
-      if (k.endsWith(EDGE_SUFFIX) && !edgeReps.has(Number(k.slice(0, -EDGE_SUFFIX.length)))) stale.push(k);
+      if (!k.endsWith(EDGE_SUFFIX)) continue;
+      if (edgeReps.has(Number(k.slice(0, -EDGE_SUFFIX.length)))) continue;
+      stale.push(k);
     }
     for (const k of stale) state.delete(k);
+  }
+  // The own cards of the members a cluster held with its head off the roster
+  // claims are shown, not subsumed: no card for the cluster can be (v0.82.0
+  // review). The ones it would subsume (chatty-device exempt) are marked held
+  // under it, for the episode lifecycle alone. No edge-cluster card is in
+  // `out` yet. Under an event the event's subsumption below applies as well.
+  for (const { key: clusterKey, members } of heldOffRoster) {
+    for (const s of out) {
+      if (s.nodeId != null && s.kind !== 'chatty-device' && members.includes(s.nodeId)) s.heldUnder = clusterKey;
+    }
   }
   // Emit matured clusters and COLLAPSE their members' per-node RF faults under the
   // cluster (mirrors the mesh subsumption) so the operator sees one shared cause,
   // not N scattered cards. chatty-device is exempt (a flooding member is its own
   // story), as is the head repeater (nodeId), which is never a member.
   for (const { rep, repName, key: clusterKey, members, since } of edgeClusters) {
+    // The head passed the gate, so nothing marked it degrading, but it can still
+    // show a card of a kind that does not mark (missed-replies, quiet-node,
+    // node-down …). Every per-node card is in `out` by now: name it, rather
+    // than say the repeater is not flagged beside its own card (review).
+    const headKinds = [...new Set(out.filter((s) => s.nodeId === rep).map((s) => s.kind))].sort();
+    const headClause = headKinds.length === 0
+      ? 'and that repeater itself is not flagged'
+      : `and that repeater is not marked degrading (its own card${headKinds.length === 1 ? '' : 's'}: ${headKinds.join(', ')})`;
     out.push({
       kind: 'edge-cluster', nodeId: rep, members, severity: 'warn', sinceMs: since, basis: 'measured',
       evidence: [
@@ -1431,7 +1925,7 @@ export function detectSymptoms(input: DetectInput, state: SymptomState): Symptom
         // REMEDY, shed as whole tokens; a count survives truncation intact.
         { label: 'degraded downstream', value: `${members.length} node(s)` },
       ],
-      narrative: `${members.length} nodes that all route through repeater #${rep} (${repName}) are degrading together while the rest of the mesh is healthy, and that repeater itself is not flagged — the shared dependency (its link, power, or placement) is the likely common cause, not each node individually. Check that repeater before touching the downstream devices.`,
+      narrative: `${members.length} nodes that all route through repeater #${rep} (${repName}) are degrading together while the rest of the mesh is healthy, ${headClause} — the shared dependency (its link, power, or placement) is the likely common cause, not each node individually. Check that repeater before touching the downstream devices.`,
     });
     for (const s of out) {
       if (s.nodeId != null && s.kind !== 'chatty-device' && s.kind !== 'edge-cluster' && members.includes(s.nodeId)) {
@@ -1480,16 +1974,23 @@ export function symptomaticNodes(symptoms: Symptom[]): Set<number> {
  * samples ratchets the baseline toward the pathology and desensitizes the very
  * detector that would catch it next time.
  */
-/** Symptoms HELD through a dark lane (v0.76.0): not emitted — there is nothing
- *  to show — but still live, so the episode lifecycle and the activity log
- *  neither close them during a storm pause nor reopen them on resume. */
-export function heldSymptoms(state: SymptomState): { key: string; nodeId: number; kind: SymptomKind }[] {
-  const out: { key: string; nodeId: number; kind: SymptomKind }[] = [];
+/** Symptoms HELD (v0.76.0: s2-desync through a dark lane; v0.82.0:
+ *  missed-replies while its 24 h window cannot be judged, a shown
+ *  edge-cluster that keeps its quorum under a larger event or with its head
+ *  off the roster, and a shown mesh-interference whose breach goes on under
+ *  a larger event): not emitted — there is nothing to show, no node to show
+ *  it on, or a larger event owns the story — but still live, so the episode
+ *  lifecycle and the activity log neither close them during the gap nor
+ *  reopen them after it. A mesh-scoped key (`mesh:`) has no node (null). */
+export function heldSymptoms(state: SymptomState): { key: string; nodeId: number | null; kind: SymptomKind }[] {
+  const out: { key: string; nodeId: number | null; kind: SymptomKind }[] = [];
   for (const [k, e] of state) {
     if (e.held !== true) continue;
     const i = k.indexOf(':');
-    const id = Number(k.slice(0, i));
-    if (Number.isInteger(id) && id > 0) out.push({ key: k, nodeId: id, kind: k.slice(i + 1) as SymptomKind });
+    const head = k.slice(0, i);
+    const id = Number(head);
+    if (head === 'mesh') out.push({ key: k, nodeId: null, kind: k.slice(i + 1) as SymptomKind });
+    else if (Number.isInteger(id) && id > 0) out.push({ key: k, nodeId: id, kind: k.slice(i + 1) as SymptomKind });
   }
   return out;
 }
@@ -1547,21 +2048,43 @@ export function seedNodeDown(state: SymptomState, carried: readonly NodeDownCarr
 const NODE_DOWN_SUFFIX = ':node-down';
 
 const CHRONIC_RP_SUFFIX = ':chronic-return-path';
+const MISSED_REPLIES_SUFFIX = ':missed-replies';
 
 /**
  * Nodes with a dwell entry: the arming half of zwaveData's quarantine, whose
  * baselines are not folded. Every entry counts, armed, matured or held, but a
- * chronic-return-path entry no tick has judged breaching for longer than the
- * dwell: detectSymptoms keeps it across windows too thin to judge, so its
- * days-long verdict survives them, and it says nothing about the node now.
+ * chronic-return-path or missed-replies entry no tick has judged breaching
+ * for longer than the dwell: detectSymptoms keeps it across windows too thin
+ * to judge (missed-replies for up to a day, v0.82.0), so its verdict survives
+ * them, and it says nothing about the node now.
  */
 export function armingNodes(state: SymptomState, now: number): Set<number> {
   const s = new Set<number>();
   for (const [k, e] of state) {
     if (k.endsWith(CHRONIC_RP_SUFFIX) && now - e.lastSeen > DWELL_MS) continue;
+    // A clock stepped back behind its last judgement leaves it unjudged too.
+    if (k.endsWith(MISSED_REPLIES_SUFFIX) && (now - e.lastSeen > DWELL_MS || now < e.lastSeen)) continue;
     const idPart = k.slice(0, k.indexOf(':'));
     const id = Number(idPart);
     if (Number.isInteger(id) && id > 0) s.add(id);
   }
   return s;
+}
+
+/**
+ * The nodes armingNodes counts only for HELD entries (v0.82.0 review): a
+ * matured symptom kept live but not shown, either while it cannot be judged
+ * (s2-desync through a dark lane, missed-replies while its window cannot be
+ * judged) or while a larger event owns the cause (the head of an edge cluster
+ * under a mesh or controller event; a held mesh-interference has no node and
+ * is not counted). Their baseline is held as an arming node's is, and the
+ * quarantine is the same set, but nothing on them is arming, so DETAIL names
+ * this hold apart. A node with any other counted entry is arming. An s2-desync
+ * can be SHOWN while its entry is still flagged held (a carried tick), so
+ * baselineHold asks symptomatic first. Built from armingNodes, so the two
+ * share its skip rules.
+ */
+export function heldOnlyNodes(state: SymptomState, now: number): Set<number> {
+  const notHeld = armingNodes(new Map([...state].filter(([, e]) => e.held !== true)), now);
+  return new Set([...armingNodes(state, now)].filter((id) => !notHeld.has(id)));
 }

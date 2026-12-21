@@ -480,6 +480,7 @@ test('ENGINE names every kind the shared ORACLE calls unscoreable (v0.55.0)', ()
   const KINDS: SymptomKind[] = [
     'return-path-degraded', 'chronic-return-path', 'quiet-node', 'dead-flap', 's2-desync',
     'weak-signal', 'rtt-degraded', 'rate-fallback', 'route-churn', 'node-down',
+    'missed-report', 'repeated-frames', 'missed-replies',
   ];
   for (const k of KINDS) {
     if (unscoreableReason(k) != null) {
@@ -738,21 +739,27 @@ test('ENGINE says how many sleepers the missed-report watch covers, and why each
   assert.doesNotMatch(none, /SLEEPERS/, 'a mesh with no sleepers has no row');
 });
 
-test('ENGINE names missed-report and repeated-frames as not scored, each with its own reason (v0.74.1)', () => {
+test('ENGINE names missed-report, repeated-frames and missed-replies as not scored, each with its own reason (v0.74.1, v0.82.0)', () => {
   for (const cols of [40, 60, 80, 120, 200]) {
     const joined = plain(renderEngine(ctx(cols, 60)));
-    for (const kind of ['missed-report', 'repeated-frames']) {
+    for (const kind of ['missed-report', 'repeated-frames', 'missed-replies']) {
       const at = joined.split('\n').findIndex((l) => l.trim() === kind);
       assert.ok(at >= 0, `${cols}: ${kind} must be named`);
       const row = joined.split('\n')[at + 1] ?? '';
       assert.match(row, /not scored/, `${cols}: ${kind} reason: "${row}"`);
       assert.match(row, /REMEDY/, `${cols}: ${kind} keeps its pointer: "${row}"`);
       assert.doesNotMatch(row, /outage|control arm/, `${cols}: ${kind} must not borrow node-down's reason: "${row}"`);
+      // 49-106 columns fit the middle form, not only the shortest (review: dropping it passed).
+      if (cols === 60 || cols === 80) assert.match(row, /see its REMEDY card/, `${cols}: ${kind}: "${row}"`);
     }
   }
   const wide = plain(renderEngine(ctx(200, 60)));
   assert.match(wide, /sleeping device cannot be probed/);
   assert.match(wide, /duplicate bursts/);
+  assert.match(wide, /a 24 h count of missed replies/);
+  // The widest form whole, the reason and the card it points to (review: each
+  // clause could be cut and the fragments above still matched).
+  assert.match(wide, /\n {2,}○ not scored by design — a 24 h count of missed replies, not a per-sample reading\. See its REMEDY card\.\n/);
 });
 
 
@@ -945,6 +952,77 @@ test('LEDGER — LIVE keeps a short arm word at 60 columns, so a confounded epis
   const wide = plain(renderEngine(ctx(80, 24, { openEpisodes: () => eps })));
   assert.match(wide, /#12 return-path-degraded\s+degraded · confounded — neither arm/);
   assert.match(wide, /#14 chronic-return-path\s+confirming · no action — control arm/);
+});
+
+test('LEDGER — LIVE says a metric-none episode feeds no arm and is unscoreable — never "scoring" or "control arm" (v0.82.0 review)', () => {
+  // No reading can score ghost-suspect, chatty-device, edge-cluster or a
+  // mesh-scoped kind: computeVerdict closes it unverifiable, or
+  // refused-misdiagnosis after a refused removal. The row read `confirming —
+  // symptom absent, scoring · no action — control arm`. It states present
+  // facts, not the close: an eviction or a restart discards the episode with
+  // no verdict at all.
+  const mesh = (kind: SymptomKind, over: Partial<OpenEpisodeSummary> = {}): OpenEpisodeSummary =>
+    ({ ...ep(0, kind, over), key: `mesh:${kind}`, nodeId: null, beforeFreshN: null });
+  const eps = [
+    ep(10, 'edge-cluster', { confirming: true }),
+    ep(8, 'chatty-device', { confirming: true, actionKind: 'ping' }),
+    ep(7, 'ghost-suspect', { confirming: true, actionKind: 'removeFailed', actionRefused: true, confounded: true }),
+    mesh('controller-degraded', { confirming: true }),
+    mesh('mesh-interference'),
+    ep(4000, 'chatty-device', { actionKind: 'refreshValues' }),
+  ];
+  const rows = (cols: number, list: OpenEpisodeSummary[] = eps): string[] => {
+    const lines = plain(renderEngine(ctx(cols, 40, { openEpisodes: () => list }))).split('\n');
+    for (const l of lines) assert.ok(l.length <= cols, `fits ${cols}: "${l}"`);
+    return lines.filter((l) => /^ {2}(#\d+|MESH) /.test(l));
+  };
+  assert.deepEqual(rows(120), [
+    '  #10 edge-cluster  confirming — symptom absent, unscoreable · no action — no arm · open 15m',
+    '  #8 chatty-device  confirming — symptom absent, unscoreable · action: ping — no arm · open 15m',
+    '  #7 ghost-suspect  confirming — symptom absent, removeFailed refused · confounded — neither arm · open 15m',
+    '  MESH controller-degraded  confirming — symptom absent, unscoreable · no action — no arm · open 15m',
+    '  MESH mesh-interference  degraded — symptom live · no action — no arm · open 15m',
+    '  #4000 chatty-device  degraded — symptom live · action: refreshValues — no arm · open 15m',
+  ]);
+  // Where the long form would shed the arm, the one word carries the row.
+  assert.deepEqual(rows(80), [
+    '  #10 edge-cluster  confirming · no action — no arm · open 15m',
+    '  #8 chatty-device  confirming · action: ping — no arm · open 15m',
+    '  #7 ghost-suspect  confirming · confounded — neither arm · open 15m',
+    '  MESH controller-degraded  confirming · no action — no arm · open 15m',
+    '  MESH mesh-interference  degraded — symptom live · no action — no arm · +1',
+    '  #4000 chatty-device  degraded · action: refreshValues — no arm · open 15m',
+  ]);
+  // At 60 the arm steps down, and an action's last rung is `no arm`, never `control arm` or `action`.
+  assert.deepEqual(rows(60), [
+    '  #10 edge-cluster  confirming · no action — no arm · +1',
+    '  #8 chatty-device  confirming · action: ping — no arm · +1',
+    '  #7 ghost-suspect  confirming · confounded · open 15m',
+    '  MESH controller-degraded  confirming · no arm · open 15m',
+    '  MESH mesh-interference  degraded · no action — no arm · +1',
+    '  #4000 chatty-device  degraded · no arm · open 15m',
+  ]);
+  // The middle rung: where `action: X — no arm` does not fit, `X — no arm` does, before the bare `no arm`.
+  assert.deepEqual(rows(60, [ep(40, 'chatty-device', { actionKind: 'refreshValues' })]),
+    ['  #40 chatty-device  degraded · refreshValues — no arm · +1']);
+  // Only a refusal names one. Confounded alone is not a refusal, and neither is
+  // a removal the driver carried out (the node then leaves the network, and its
+  // eviction discards the episode).
+  assert.deepEqual(rows(120, [
+    ep(10, 'edge-cluster', { confirming: true, confounded: true }),
+    ep(7, 'ghost-suspect', { confirming: true, confounded: true, actionKind: 'removeFailed', actionRefused: false }),
+    ep(9, 'ghost-suspect', { confirming: true, actionKind: 'removeFailed', actionRefused: false }),
+  ]), [
+    '  #10 edge-cluster  confirming — symptom absent, unscoreable · confounded — neither arm · open 15m',
+    '  #7 ghost-suspect  confirming — symptom absent, unscoreable · confounded — neither arm · open 15m',
+    '  #9 ghost-suspect  confirming — symptom absent, unscoreable · action: removeFailed — no arm · open 15m',
+  ]);
+  // No promise of how it closes, at any width.
+  for (const cols of [60, 80, 120]) assert.doesNotMatch(rows(cols).join('\n'), /scoring|control arm|closes|fresh=/, `${cols}`);
+  // Control: a scored kind beside them keeps `scoring`, `control arm` and its `fresh=N`.
+  const scored = plain(renderEngine(ctx(120, 40, { openEpisodes: () => [ep(14, 'chronic-return-path', { confirming: true }), ep(15, 'rtt-degraded', { confirming: true, actionRefused: false, actionKind: 'ping' })] })));
+  assert.match(scored, /#14 chronic-return-path {2}confirming — symptom absent, scoring · no action — control arm · open 15m · fresh=4\n/);
+  assert.match(scored, /#15 rtt-degraded {2}confirming — symptom absent, scoring · action: ping · open 15m · fresh=4\n/);
 });
 
 test('LEDGER — LIVE lists confirming episodes first and counts the confirming ones it hides (v0.80.0)', () => {

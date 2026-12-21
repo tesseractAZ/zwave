@@ -1295,3 +1295,19 @@ test('rawRttFrames: a driver restart, a first sample after a load, an unmoved av
   // Counters that disagree with the average (a negative estimate) give none.
   assert.deepEqual(rawRttFrames([s(1, 500, 1), s(2, 10, 1)]), []);
 });
+
+test('a half-hour with traffic is saved to the 14-day horizon, not only while it is under a day old (v0.82.0 review)', () => {
+  const path = freshPath();
+  let t = FIXED;
+  const s = mkStore(path, { now: () => t });
+  s.record(6, stats({ commandsTX: 100 }), NodeStatus.Alive, FRESH, t);
+  s.record(6, stats({ commandsTX: 110 }), NodeStatus.Alive, FRESH, (t += TICK));
+  const first = s.coarseForNode(6)[0].t0;
+  t += 3 * 86_400_000;
+  s.record(6, stats({ commandsTX: 120 }), NodeStatus.Alive, FRESH, t);
+  s.save();
+  const back = mkStore(path, { now: () => t });
+  back.load();
+  const kept = back.coarseForNode(6);
+  assert.deepEqual([kept.length, kept[0].t0, kept[0].dTx], [2, first, 10]);
+});

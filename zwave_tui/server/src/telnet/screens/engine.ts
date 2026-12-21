@@ -36,8 +36,18 @@ import { PAUSE_ENTITY } from '../../zwave/autonomyPause';
 import { c, clipWords, truncate, visLen } from '../ansi';
 import { provenance, weight, unscoreableReason } from '../ledgerText';
 import { REFUSAL_INDICTS } from '../../zwave/planner';
+import { metricOf } from '../../zwave/outcomes';
 import { frame } from '../chrome';
 import type { ScreenCtx, SymptomKind, ActionKind } from '../../types';
+import type { Unjudged } from '../../zwave/zwaveData';
+
+/** Why nothing judges an open episode's node, as its row says it. */
+const UNJUDGED_TEXT: Record<Unjudged, string> = {
+  'off-roster': 'node off the roster',
+  interview: 'interview unfinished',
+  registry: 'node just interviewed',
+  back: 'node back on the roster',
+};
 
 /** Kinds worth a LEARNED row — the ledger only scores these. */
 const SCORED_KINDS: SymptomKind[] = [
@@ -61,7 +71,7 @@ const SCORED_KINDS: SymptomKind[] = [
  * `unscoreableReason` has a sentence for, bound in both directions by a test so
  * a future unscoreable kind cannot be silently omitted here.
  */
-const UNSCORED_KINDS: SymptomKind[] = ['node-down', 'missed-report', 'repeated-frames'];
+const UNSCORED_KINDS: SymptomKind[] = ['node-down', 'missed-report', 'repeated-frames', 'missed-replies'];
 
 /** Kinds a driver refusal can indict that SCORED_KINDS omits (today
  *  ghost-suspect); LEARNED shows only their refusal tally (v0.79.9). Derived
@@ -98,6 +108,7 @@ const UNSCORED_FORMS: Partial<Record<SymptomKind, string[]>> = {
   'node-down': UNSCORED_NOTE_FORMS,
   'missed-report': ['○ not scored by design — a sleeping device cannot be probed, so no episode opens. See its REMEDY card.', ...UNSCORED_NOTE_FORMS.slice(2)],
   'repeated-frames': ['○ not scored by design — a 24 h count of duplicate bursts, not a per-sample reading. See its REMEDY card.', ...UNSCORED_NOTE_FORMS.slice(2)],
+  'missed-replies': ['○ not scored by design — a 24 h count of missed replies, not a per-sample reading. See its REMEDY card.', ...UNSCORED_NOTE_FORMS.slice(2)],
 };
 
 /** Actions the ledger can carry an arm for. */
@@ -257,7 +268,12 @@ export function renderEngine(ctx: ScreenCtx): string[] {
       // v0.71.0: a node our own probe knocked Dead today, or one held from
       // measurement probes after such a death, is tracked too.
       (n.probeKills24h ?? 0) > 0 || (n.probeHeldUntilMs != null && n.probeHeldUntilMs > now));
-    if (tracked.length === 0) {
+    // Nodes the last pass counted Dead and holds no outage for (v0.82.0
+    // review): it cleared the record of an id handed over as another device's
+    // after it had read the roster, and times the outage from its next pass. No
+    // row, under a `dead` count that names one, read as an all-clear.
+    const cleared = ap.deadListening - ap.nodes.filter((n) => n.deadSinceMs != null && n.offRosterSinceMs == null).length;
+    if (tracked.length === 0 && cleared === 0) {
       // NOT an all-clear when the population is empty by construction
       // (v0.52.0): with the driver-WS flag dump missing, every node's
       // `isListening` is unknown, so the candidate set is empty and this line
@@ -280,13 +296,25 @@ export function renderEngine(ctx: ScreenCtx): string[] {
         n.gaveUp || n.launchGaveUp ? 0 : n.deadSinceMs != null ? 1 : n.missStreak > 0 ? 2 : 3;
       tracked.sort((a, b) => rank(a) - rank(b) || a.nodeId - b.nodeId);
       for (const n of tracked.slice(0, 8)) {
-        const name = data.nodeById?.(n.nodeId)?.name ?? `node ${n.nodeId}`;
+        // Off the roster, the name the data layer still holds (v0.82.0 review).
+        const name = data.nodeById?.(n.nodeId)?.name ?? data.nodeName?.(n.nodeId) ?? `node ${n.nodeId}`;
         // ALARMS FIRST. These two are the only rows that ask for a human, so
         // they must survive a narrow terminal; everything after them is
         // context that can be dropped with a disclosed count.
         const bits: string[] = [];
         if (n.gaveUp) bits.push(c.red('GAVE UP — needs a human'));
-        if (n.launchGaveUp) bits.push(c.red('CANNOT SEND — our fault, not the node\'s'));
+        // Shorter for a node off the roster, whose next bit says why it has a row.
+        if (n.launchGaveUp) bits.push(c.red(n.offRosterSinceMs != null ? 'CANNOT SEND — our fault' : 'CANNOT SEND — our fault, not the node\'s'));
+        // A row kept for a node off the roster says so (v0.82.0 review): the
+        // header's candidates and dead count the roster of auto-ping's last
+        // pass, so without it `dead 0` sat over a DEAD row with nothing to say
+        // why. A node back since that pass is on the roster, so its row says
+        // when it was off. Before the stale-flag bit, which stays for the whole
+        // outage and is of the roster the node is off: after it, the row of a
+        // node heard just before it died hid this one at 80 columns.
+        if (n.offRosterSinceMs != null) {
+          bits.push(c.yellow(data.nodeById?.(n.nodeId) == null ? `off the roster ${age(now - n.offRosterSinceMs)}` : 'off the roster last pass'));
+        }
         if (n.talkingWhileDead) bits.push(c.yellow('reads Dead but TALKING — stale flag'));
         if (n.deadSinceMs != null) bits.push(c.red(`DEAD ${age(now - n.deadSinceMs)}`));
         if (n.launchFailures > 0) bits.push(c.red(`${n.launchFailures} unsent`));
@@ -303,6 +331,17 @@ export function renderEngine(ctx: ScreenCtx): string[] {
         push(fitBits('  ' + c.cyan(`#${n.nodeId} ${wide ? name : name.slice(0, 16)}`) + '  ', bits, view.cols));
       }
       if (tracked.length > 8) push('  ' + c.grey(`○ ${tracked.length - 8} more tracked node(s)`));
+      if (cleared > 0) {
+        push('  ' + c.grey(pick(view.cols - 2, cleared === 1 ? [
+          '○ 1 node read Dead has no row: the last pass cleared what was held for it.',
+          '○ 1 read Dead has no row: its record was cleared',
+          '○ 1 read Dead, record cleared',
+        ] : [
+          `○ ${cleared} nodes read Dead have no row: the last pass cleared what was held for them.`,
+          `○ ${cleared} read Dead have no row: their records were cleared`,
+          `○ ${cleared} read Dead, records cleared`,
+        ])));
+      }
     }
   }
 
@@ -466,6 +505,27 @@ export function renderEngine(ctx: ScreenCtx): string[] {
   const open = data.openEpisodes() ?? null;
   if (open == null) {
     push('  ' + c.grey('◷ no outcome ledger — the learning loop is off.'));
+  } else if (open.length === 0 && data.engineStatus().ran === false) {
+    // Before the engine's first tick since start nothing has been judged, so
+    // an empty ledger is not yet the healthy steady state (v0.82.0 review).
+    push('  ' + c.grey(pick(view.cols - 2, [
+      '○ no open episodes — the engine has not ticked since start, so nothing is judged yet.',
+      '○ no open episodes — the engine has not ticked since start.',
+      '○ no open episodes — no engine tick since start.',
+      '○ no open episodes.',
+    ])));
+  } else if (open.length === 0 && (data.symptoms().length > 0 || (ap?.nodes ?? []).some((n) => n.gaveUp || n.launchGaveUp) || (data.unshownSymptoms?.() ?? []).length > 0)) {
+    // Not the healthy steady state while a symptom is shown (v0.82.0 review):
+    // node-down, missed-report, repeated-frames and missed-replies open no
+    // episode, nor does any kind on a node no lane may probe. Nor while
+    // auto-ping holds a summons, which it keeps for a node off the roster, no
+    // symptom of which is shown; nor while the Log holds a symptom open that
+    // is not shown.
+    push('  ' + c.grey(pick(view.cols - 2, [
+      ...(data.symptoms().length > 0 ? ['○ no open episodes — no live symptom has one; see REMEDY.'] : []),
+      '○ no open episodes — see REMEDY.',
+      '○ no open episodes.',
+    ])));
   } else if (open.length === 0) {
     // Two forms (v0.52.0). At the modal 80 columns the long one came back as
     // `...(this is the healthy steady stat` — `push` blind-truncates, and a
@@ -489,10 +549,23 @@ export function renderEngine(ctx: ScreenCtx): string[] {
       // lifecycle state and the arm this episode will (or will not) feed come
       // FIRST, because a clipped "confounded" reads as a clean control point —
       // the v0.35 lesson about the basis glyph, applied to the ledger.
+      //
+      // A KIND WITH NO RECOVERY METRIC FEEDS NO ARM (v0.82.0 review). No
+      // reading can score ghost-suspect, chatty-device, edge-cluster or a
+      // mesh-scoped kind (metricOf 'none'): computeVerdict closes it
+      // `refused-misdiagnosis` after a refused removal, `unverifiable`
+      // otherwise, and neither verdict reaches an arm. Its row read `confirming
+      // — symptom absent, scoring · no action — control arm`, two claims of
+      // something that never happens. It now says `no arm`, `unscoreable` (or
+      // the refusal that decides its verdict), and no `fresh=N`: that window is
+      // evidence no score will read. Present facts, never the close: an
+      // eviction, a device swap, a mesh-identity change or a restart discards
+      // the episode with no verdict at all.
+      const unscored = metricOf(ep.kind) === 'none';
       const arm = ep.confounded ? c.grey('confounded — neither arm')
-        : ep.actionKind ? c.white(`action: ${ep.actionKind}`)
-          : c.grey('no action — control arm');
-      const rest = [c.grey(`open ${age(now - ep.onsetMs)}`), ...(ep.beforeFreshN != null ? [c.grey(`fresh=${ep.beforeFreshN}`)] : [])];
+        : ep.actionKind ? c.white(`action: ${ep.actionKind}${unscored ? ' — no arm' : ''}`)
+          : c.grey(unscored ? 'no action — no arm' : 'no action — control arm');
+      const rest = [c.grey(`open ${age(now - ep.onsetMs)}`), ...(ep.beforeFreshN != null && !unscored ? [c.grey(`fresh=${ep.beforeFreshN}`)] : [])];
       const head = '  ' + who + ' ' + c.white(ep.kind) + '  ';
       // THE LIFECYCLE FORM IS CHOSEN BY FIT (v0.80.0). The long form is 36
       // columns, so at 80 fitBits shed the ARM bit behind it — a confounded
@@ -504,12 +577,20 @@ export function renderEngine(ctx: ScreenCtx): string[] {
       // episode, a control point and an action arm still read apart:
       // `confounded`, `control arm`, and `action: X` → `X` → `action`. The
       // first rung that survives is used; the last is shed like any bit.
-      const life = ep.confirming ? c.green('confirming') : c.yellow('degraded');
-      const long = fitBits(head, [ep.confirming ? c.green('confirming — symptom absent, scoring') : c.yellow('degraded — symptom live'), arm, ...rest], view.cols);
+      // An episode open only because nothing judges its symptom claims neither
+      // (v0.82.0 review): `degraded — symptom live` stood for a node off the
+      // roster, and for a healthy replacement through its whole interview.
+      const life = ep.confirming ? c.green('confirming') : ep.unjudged != null ? c.cyan('not judged') : c.yellow('degraded');
+      const scoring = !unscored ? 'scoring' : ep.actionRefused === true ? `${ep.actionKind} refused` : 'unscoreable';
+      const lifeLong = ep.confirming ? c.green(`confirming — symptom absent, ${scoring}`)
+        : ep.unjudged != null ? c.cyan(`not judged — ${UNJUDGED_TEXT[ep.unjudged]}`)
+          : c.yellow('degraded — symptom live');
+      const long = fitBits(head, [lifeLong, arm, ...rest], view.cols);
       const short = fitBits(head, [life, arm, ...rest], view.cols);
       const armShort = ep.confounded ? [c.grey('confounded')]
-        : ep.actionKind ? [c.white(`action: ${ep.actionKind}`), c.white(ep.actionKind), c.white('action')]
-          : [c.grey('control arm')];
+        : ep.actionKind && unscored ? [c.white(`action: ${ep.actionKind} — no arm`), c.white(`${ep.actionKind} — no arm`), c.white('no arm')]
+          : ep.actionKind ? [c.white(`action: ${ep.actionKind}`), c.white(ep.actionKind), c.white('action')]
+            : [c.grey(unscored ? 'no arm' : 'control arm')];
       const fitted = armShort.map((a) => fitBits(head, [life, a, ...rest], view.cols));
       const k = fitted.findIndex((r, i) => r.includes(armShort[i]));
       push(long.includes(arm) ? long

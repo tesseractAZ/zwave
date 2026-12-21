@@ -400,8 +400,12 @@ export function renderInterference(ctx: ScreenCtx): string[] {
   // The detector owns the ratio — the narrative carries "degraded X of Y active"
   // when a mesh event is live; we never re-derive a (possibly incoherent) ratio.
   push(c.label('CORRELATED DEGRADATION'));
-  if (iv.correlated.active) {
-    push('  ' + c.yellowB('⚠ correlated mesh degradation'));
+  if (iv.correlated.active || iv.correlated.held === true) {
+    // HELD (v0.82.0 review): a shown mesh event the engine keeps live under
+    // controller-degraded is not emitted, and read as no event it drew the
+    // green ✓ (or "not correlated") beside ENGINE's "degraded — symptom live".
+    // Not the all-clear and not the active ⚠: its narrative names the hold.
+    push('  ' + (iv.correlated.active ? c.yellowB('⚠ correlated mesh degradation') : c.yellow('◷ correlated mesh degradation held')));
     // NOT capped (v0.51.0). The old `.slice(0, 2)` dropped, at 80 columns, the
     // entire hedge — "treat as a lead, not a verdict" — from a symptom whose
     // basis is 'inferred' and whose basis this screen never renders, leaving a
@@ -419,8 +423,15 @@ export function renderInterference(ctx: ScreenCtx): string[] {
     // on top of three unrelated fires".
     if (iv.correlated.degradedNodes > 0) {
       const k = iv.correlated.degradedNodes;
-      push('    ' + c.grey('meanwhile · ') + c.white(String(k)) +
-        c.grey(` node${k === 1 ? '' : 's'} symptomatic across ALL detectors — not necessarily this event`));
+      // WRAPPED, not cut (v0.82.0 review): 84-86 columns, so push()'s truncate
+      // cut the end of its hedge at the modal 80 (one node: "— not necessarily
+      // this e") and most or all of it at 60 ("— no"). Where the rows run out,
+      // frame() discloses it. The session clamps cols to 60+, so the first row
+      // always holds the count.
+      const lead = `meanwhile · ${k}`;
+      const rows = wrap(`${lead} node${k === 1 ? '' : 's'} symptomatic across ALL detectors — not necessarily this event`, W - 4);
+      push('    ' + c.grey('meanwhile · ') + c.white(String(k)) + c.grey(rows[0].slice(lead.length)));
+      for (const line of rows.slice(1)) push('    ' + c.grey(line));
     }
   } else if (iv.correlated.degradedNodes > 0) {
     // A GREEN ✓ IS THE ALL-CLEAR MARK (v0.52.0), and this branch's narrative
@@ -430,6 +441,10 @@ export function renderInterference(ctx: ScreenCtx): string[] {
     // reading "1 node degraded, but not correlated into a mesh event."
     // Not correlated is not the same as nothing wrong.
     push('  ' + c.grey('· ') + c.grey(iv.correlated.narrative));
+  } else if (data.engineStatus().ran === false) {
+    // Nothing is judged before the engine's first tick since start, so the
+    // empty symptom list is no all-clear (v0.82.0 review, as on REMEDY).
+    push('  ' + c.cyan('◷ ') + c.grey('Not judged yet — no engine tick since start.'));
   } else {
     push('  ' + c.green('✓ ') + c.grey(iv.correlated.narrative));
   }

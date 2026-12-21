@@ -94,6 +94,26 @@ test('the latch: a node-down that has counted keeps counting until it ends, and 
     'node 9 counted and stays counted; node 6 is still held');
 });
 
+test('the latch lasts as long as the node-down\'s dwell, not only the ticks it is in the symptoms: a node off the roster keeps it counted (v0.82.0)', () => {
+  const dwells = new Map<number, number>();
+  const h = createNodeDownHold(() => dwells);
+  const s = nodeDown(T - 5 * MIN);
+  dwells.set(6, s.sinceMs);
+  const firstOut = AP({ nodes: [dying({ attempts: 1, pending: 1, firstPingOut: true })] });
+  assert.deepEqual(h.judge([s], AP({ suppressed: 'paused' }), T), [], 'raised while paused: counted');
+  assert.deepEqual(h.judge([], AP(), T + MIN), [], 'off the roster: not judged, its dwell kept');
+  assert.deepEqual(h.judge([s], firstOut, T + 2 * MIN), [], 'back during the first attempt: still counted');
+  dwells.delete(6);
+  assert.deepEqual(h.judge([], AP(), T + 3 * MIN), [], 'its dwell gone (an eviction, a device swap, a network change)');
+  dwells.set(6, s.sinceMs);
+  assert.deepEqual(h.judge([s], firstOut, T + 4 * MIN), [6], 'and the latch with it: judged afresh');
+  // Without the dwells the latch ends with the first tick missing it.
+  const bare = createNodeDownHold();
+  bare.judge([s], AP({ suppressed: 'paused' }), T);
+  bare.judge([], AP(), T + MIN);
+  assert.deepEqual(bare.judge([s], firstOut, T + 2 * MIN), [6]);
+});
+
 /* ── through the real auto-ping runner, one minute a step ───────────────── */
 
 const bo = { writeActions: true, startedAt: T };

@@ -2,6 +2,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { buildStates, startHaStates, failureReason, conclusionsReady, healthConclusions, ENTITY_DEGRADED, ENTITY_SUMMONS, ENTITY_ENGINE, ENTITY_ROUTE_FAILURES, ENTITY_RECOMMENDATION, ROUTE_FAIL_WINDOW_MS } from '../src/haStates';
 import type { DataProvider, Symptom } from '../src/types';
+import { raisedMissedReplies } from './_missedReplies';
 
 const AP = (over: Record<string, unknown> = {}) => ({
   lastTickMs: 1, suppressed: 'none', listening: 35, deadListening: 0, capabilityUnknown: 0,
@@ -566,9 +567,13 @@ test('/api/health waits for the publisher\'s gate: before the engine has run, de
   const eng = { enabled: true, ready: 3, total: 38, timeoutReady: 38, timeoutWindowBlind: 0, rttReady: 22, rttCeiling: 0, rssiReady: 22, band: 0, bands: 6 };
   let ran = false;
   let syms: Symptom[] = [];
-  const d = data({ engineStatus: () => ({ ...eng, ran }), symptoms: () => syms });
+  let ready = false;
+  const d = data({ ready: () => ready, engineStatus: () => ({ ...eng, ran }), symptoms: () => syms });
   const bo = { writeActions: false, startedAt: 0 };
   assert.deepEqual(healthConclusions(d, 1e12, bo), { conclusionsReady: false, degraded: null, degradedReason: 'not judged yet — waiting for the first roster and engine tick', engine: {} });
+  // The roster in, the tick still to come: the reason names only that (v0.82.0 review).
+  ready = true;
+  assert.deepEqual(healthConclusions(d, 1e12, bo), { conclusionsReady: false, degraded: null, degradedReason: 'not judged yet — waiting for the engine\'s first tick', engine: {} });
   syms = [sym({ severity: 'crit' })];
   assert.equal(healthConclusions(d, 1e12, bo).degraded, null, 'nothing is judged before the first tick, whatever the list holds');
   ran = true;
@@ -688,4 +693,14 @@ test('the first full publish after a failure logs the recovery: how long it last
   // two ticks' starts.
   assert.deepEqual(plain, ['ha-states: publish recovered after 93 s (3 tick(s) failed)'],
     'one line, at info, on the first tick that published every entity — a partly failed tick is a failed tick');
+});
+
+test('a missed-replies symptom as the detector publishes it raises no summons and leaves degraded off (v0.82.0)', () => {
+  // From a real detector run, not a fixture's severity (review: a 'warn'
+  // written here could not catch the detector publishing 'crit').
+  const mr = raisedMissedReplies();
+  assert.equal(mr.severity, 'warn', 'fixture guard');
+  const s = buildStates(data({ symptoms: () => [mr] }));
+  assert.equal(by(s, ENTITY_DEGRADED).state, 'off');
+  assert.equal(by(s, ENTITY_SUMMONS).state, '0');
 });

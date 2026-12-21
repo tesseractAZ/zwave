@@ -163,6 +163,23 @@ test('correlated: no mesh symptom → inactive with an honest narrative', () => 
   assert.ok(/not correlated/.test(some.correlated.narrative), 'degraded-but-uncorrelated is stated honestly');
 });
 
+test('correlated: a mesh event HELD under controller-degraded reads held, not inactive — never the all-clear or "not correlated" narrative (v0.82.0 review)', () => {
+  // Round 35: a held mesh-interference is not emitted, so read from the
+  // symptoms alone it was "No correlated mesh degradation." while the engine
+  // kept it live.
+  const HELD = 'Many nodes are still degraded together, but controller-degraded is raised and outranks a mesh event, so the mesh event is held — live, but not among the shown symptoms.';
+  const bare = computeInterference(inp({ symptoms: [sym('controller-degraded', null)], heldMesh: true }));
+  assert.deepEqual(bare.correlated, { active: false, held: true, degradedNodes: 0, narrative: HELD });
+  const some = computeInterference(inp({ symptoms: [sym('controller-degraded', null), sym('node-down', 7)], heldMesh: true }));
+  assert.deepEqual(some.correlated, { active: false, held: true, degradedNodes: 1, narrative: HELD }, 'a per-node symptom is counted, not read as "not correlated"');
+  assert.equal(computeInterference(inp({ symptoms: [sym('controller-degraded', null)] })).correlated.held, false, 'absent reads as not held');
+  // A shown event is active, whatever the flag says: the two never coexist.
+  const shown = computeInterference(inp({ symptoms: [sym('mesh-interference', null)], heldMesh: true }));
+  assert.equal(shown.correlated.active, true);
+  assert.equal(shown.correlated.held, false);
+  assert.equal(shown.correlated.narrative, 'mesh-interference narrative.');
+});
+
 test('empty input yields sensible defaults (no throw, unknown bands)', () => {
   const v = computeInterference(inp());
   assert.equal(v.noise.band, 'unknown');

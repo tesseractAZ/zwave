@@ -69,7 +69,12 @@ export interface PlanContext {
   /** M5: learned efficacy lookup (from the outcome ledger). Optional — when
    *  absent, candidates carry no efficacy note (advisory reads as before). */
   efficacyFor?: (kind: SymptomKind, action: ActionKind) => Efficacy | null;
+  /** A missed-replies card is shown on the symptom's node (v0.82.0 review): it
+   *  blocks a re-interview, a fact about the node, so every card on it does. */
+  repliesMissing?: boolean;
 }
+
+const REPLIES_LOST = 'replies lost — an interview needs them';
 
 const REPEATER_RATIONALE =
   'A device far from the controller or behind an RF-hostile wall (metal, foil, stucco-over-lath) is an RF edge node. A mains-powered repeater on an interior path — or relocating the controller — is the physically correct fix. A route rebuild cannot repair a marginal link and can make it worse by discarding a working route.';
@@ -216,6 +221,23 @@ export function planFor(symptom: Symptom, node: NodeSnapshot | undefined, ctx: P
     }
 
     case 'quiet-node': {
+      // A shown quiet-node stays shown while node-down arms on a node that now
+      // reads Dead (v0.82.0 review). The card then says what node-down's says:
+      // the Dead mark is a measured verdict, not silence, so the ping is priced
+      // as node-down prices it, with no warning that it could mark the node
+      // Dead, and the "silence is often not a fault" check gives way to
+      // node-down's physical step. HA's recommendation names the same step
+      // before and after the hand-over. Dead as the symptom's tick read it, not
+      // the live roster (refreshed apart from the tick), so the card agrees
+      // with the narrative and evidence above it, both ways (review).
+      if (symptom.nodeDead === true) {
+        headline = 'Node is quiet and now marked Dead — the driver proved it, a ping often revives it';
+        // 81 columns: REMEDY's head row holds 74 at 80 columns (v0.80.0 rule).
+        headlineShort = 'Quiet and now marked Dead — a ping often revives it';
+        candidates.push({ action: 'ping', title: 'Ping the node', rationale: 'The node hasn’t communicated in a while, and the driver now marks it Dead — a transmission to it failed and none has since succeeded. That is a measured verdict, not an inference from silence. A ping is the cheapest thing that can disprove it — a node whose radio is still present often answers and returns to Alive immediately.', basis: 'source', cost: 'safe', blocked: gateExecutable(node, ctx, { probes: true }) });
+        candidates.push({ action: null, title: 'Power-cycle the device, then exclude/re-include if it persists', rationale: 'If pings do not bring it back, the runbook is physical: power-cycle the device, and if it stays dead, exclude and re-include it. A route rebuild cannot repair a node that cannot be reached — the rebuild\u2019s first step is to query the node, which a dead node cannot answer.', basis: 'lore', cost: 'physical', blocked: null });
+        break;
+      }
       headline = 'Node is quiet — confirm reachability before assuming a fault';
       candidates.push({ action: 'ping', title: 'Ping (consented reachability check)', rationale: 'The node hasn’t communicated in a while, yet it is not marked Dead — silence is not proof of failure. A single consented ping prompts it to respond; watch its status/last-seen for the result (the ping itself returns none). A ping is one ACK-only attempt on the stored routes, so on a marginal link it can itself mark the node Dead; with auto-ping’s liveness sweep on, every mains node is already asked on a cadence, by a routed read where the node has a switch/light value.', basis: 'source', cost: 'caution', blocked: gateExecutable(node, ctx, { probes: true }) });
       // Always-available guidance so a quiet node never renders as a single
@@ -240,6 +262,31 @@ export function planFor(symptom: Symptom, node: NodeSnapshot | undefined, ctx: P
       break;
     }
 
+    case 'missed-replies': {
+      // v0.82.0: requests acknowledged, replies missing. The counters cannot
+      // say why, so the cheapest test that touches nothing comes first and the
+      // path after it. No ping (an answered ping proves nothing about replies)
+      // and no rebuild (nothing points at the route). THREE candidates: REMEDY
+      // draws three, and the blocked re-interview is the one that prevents
+      // harm (review: as a fourth it was never drawn). A value refresh stays
+      // in the Actions menu; the power-cycle row names it in its FIRST
+      // sentence, the one REMEDY draws under the top candidate (review: as the
+      // third sentence it was never on screen).
+      headline = 'Requests reach it, its replies go missing — start with the device';
+      const mrLR = isLR(node, symptom.nodeId);
+      // The Actions menu refuses a refresh on a read-only install, so the
+      // drawn line says what it needs there (review).
+      const mrRefresh = ctx.writeActions
+        ? 'Then refresh its values (Actions menu) to see if replies come back.'
+        : 'With write actions on, a value refresh shows if replies come back.';
+      candidates.push({ action: null, title: 'Power-cycle the device, then see whether replies come back', short: 'Power-cycle the device', rationale: `${mrRefresh} Every one of these requests was acknowledged, so the device hears the controller; what goes missing is the reply it should send back. A device whose radio or firmware has wedged does this, and taking its power away for 30 seconds (on an in-wall switch, its air-gap tab or the breaker) is the cheapest test. The refresh changes nothing on the device: it is a run of requests that each need a reply, so it shows at once whether replies come back. This clears on its own once its misses average under 15 % per judged half-hour, its newest one included, or once three judged half-hours in a row are answered, the newest beginning 6 hours or more after the half-hour of the last missed reply.`, basis: 'lore', cost: 'physical', blocked: null });
+      candidates.push(mrLR
+        ? { action: null, title: 'Close the distance or clear the obstruction (Long-Range is a direct link)', short: 'Close the distance or clear the obstruction', rationale: 'If a power-cycle does not bring the replies back, the link may be dropping them. A Long-Range node talks to the controller directly, so only distance, obstruction or the antenna placement can change that: move the device or the controller, or clear what sits between them.', basis: 'lore', cost: 'physical', blocked: null }
+        : { action: null, title: 'If replies stay missing, check what sits between it and the controller', short: 'Then check what sits between it and the controller', rationale: 'If a power-cycle does not bring the replies back, check the link: a repeater on the way that is switched off or failing, a metal box, or distance can make a link fail one way. A mains device placed between this node and the controller strengthens it.', basis: 'lore', cost: 'physical', blocked: null });
+      candidates.push({ action: 'reInterview', title: 'Re-interview — not while replies go missing', rationale: 'An interview is a long run of requests that each need a reply. While replies go missing it stalls or ends with the device half-known, which is worse than now. Re-interview only after replies come back, and only if its values are wrong.', basis: 'source', cost: 'caution', blocked: REPLIES_LOST });
+      break;
+    }
+
     case 'missed-report': {
       headline = 'Sleeping device missed its declared report — check it in person';
       candidates.push({ action: null, title: 'Check the battery, then trigger the device to make it report', rationale: 'The device declared how often it reports and has now missed that by half an interval or more. A Wake Up device takes commands only when it wakes, and although a FLiRS device can be reached at any time, an answer to us is not the report it missed — so the useful checks are physical — a fresh battery, then a trigger (motion, a button, opening a door) that makes it transmit. If it reports, the watch clears on its own.', basis: 'lore', cost: 'physical', blocked: null });
@@ -250,7 +297,7 @@ export function planFor(symptom: Symptom, node: NodeSnapshot | undefined, ctx: P
     case 'chatty-device': {
       headline = 'Tune the device’s reporting — it is flooding the mesh';
       candidates.push({ action: null, title: 'Reduce its reporting (change-based, not timed) or re-include without S0', short: 'Reduce its reporting or re-include without S0', rationale: 'A device sending orders of magnitude more reports than the mesh median degrades everyone. Fix the cause: raise its reporting thresholds, prefer change-based over timed reports, and avoid S0 security on sensors (it triples the airtime). These are device-config changes, done in the Z-Wave JS UI.', basis: 'source', cost: 'physical', blocked: null });
-      candidates.push({ action: 'reInterview', title: 'Re-interview (after changing its config)', rationale: 'Re-reads the device’s capabilities and config — useful after you change its reporting parameters, not a fix on its own.', basis: 'source', cost: 'caution', blocked: gateExecutable(node, ctx) });
+      candidates.push({ action: 'reInterview', title: 'Re-interview (after changing its config)', rationale: 'Re-reads the device’s capabilities and config — useful after you change its reporting parameters, not a fix on its own.', basis: 'source', cost: 'caution', blocked: gateExecutable(node, ctx) ?? (ctx.repliesMissing === true ? REPLIES_LOST : null) });
       break;
     }
 
@@ -290,7 +337,7 @@ export function planFor(symptom: Symptom, node: NodeSnapshot | undefined, ctx: P
       candidates.push({
         action: null,
         title: `Inspect the shared upstream node (${shared})`,
-        rationale: 'Several nodes that route through one common repeater are failing together while the rest of the mesh is healthy — and that repeater itself looks fine. The likely cause is the shared dependency: the repeater’s power, placement, or the RF link between it and its dependents. Check that one node before touching the downstream devices individually.',
+        rationale: 'Several nodes that route through one common repeater are failing together while the rest of the mesh is healthy — and that repeater itself is not marked degrading. The likely cause is the shared dependency: the repeater’s power, placement, or the RF link between it and its dependents. Check that one node before touching the downstream devices individually.',
         basis: 'inference', cost: 'physical', blocked: null,
       });
       candidates.push({

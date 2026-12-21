@@ -37,6 +37,7 @@ import type {
   EngineStatus,
 } from '../types';
 import type { TrialView } from '../zwave/refreshTrial';
+import type { UnshownSymptom } from '../zwave/zwaveData';
 import type { CoarseBucket } from '../zwave/evidenceStore';
 import type { DriverWsState, S2LaneFault, DriverLogWatch } from '../zwave/driverWsClient';
 import type { SleeperWatch } from '../zwave/missedReport';
@@ -92,6 +93,7 @@ export interface ZwaveDataSource {
    *  check that `buildZwaveDataSource` actually forwards these. */
   probeable(nodeId: number): boolean;
   verifyOwedFor(nodeId: number): number;
+  verifyHeld(nodeId: number): boolean;
   verifyOwedCount(): number;
   driverLinkFault(): string | null;
   /** Of those, transient blinks — over before the floor filled (v0.39). REQUIRED — see ackEvent. */
@@ -151,7 +153,7 @@ export interface ZwaveDataSource {
   rttYardstick(nodeId: number): { line: number; basis: 'learned' | 'capped' | 'ceiling' } | null;
   timeoutNormal(nodeId: number): { rate: number; trials: number; ready: boolean; days: number } | null;
   /** REQUIRED — see ackEvent. Whether learning is PAUSED for this node. */
-  baselineHold(nodeId: number): 'symptomatic' | 'arming' | 'rtt-over-line' | null;
+  baselineHold(nodeId: number): 'symptomatic' | 'held' | 'arming' | 'rtt-over-line' | null;
   /** REQUIRED — see ackEvent. RTT learning paused by a recent driver restart (v0.77.1). */
   rttSeedHold(nodeId: number): number | null;
   /** REQUIRED — see ackEvent. Epoch ms of the last STATISTICS event. A green
@@ -181,6 +183,17 @@ export interface ZwaveDataSource {
    *  engine tick that produced symptoms() (v0.80.1). REQUIRED, for the same
    *  reason: omitted, the alarm would hold nothing. */
   nodeDownHeld(): number[];
+  /** When a node's raised node-down's problem began, off the roster too
+   *  (v0.82.0 review). REQUIRED, for the same reason: omitted, Home
+   *  Assistant's recommendation would move `since` for a roster blink. */
+  nodeDownSince(nodeId: number): number | null;
+  /** The symptoms the Log holds open that the last engine tick did not show
+   *  (v0.82.0 review). REQUIRED: omitted, REMEDY would draw an
+   *  all-clear over a problem that has not ended. */
+  unshownSymptoms(): UnshownSymptom[];
+  /** A node's name, off the roster too while the data layer holds it (v0.82.0
+   *  review). REQUIRED, as nodeDownSince. */
+  nodeName(nodeId: number): string | null;
   /** Engine enabled + baseline-readiness (for the Remedy empty state). REQUIRED. */
   engineStatus(): EngineStatus;
   /** M5 learned action efficacy (null when the ledger is off / no estimate). REQUIRED. */
@@ -250,6 +263,9 @@ export function buildZwaveDataSource(zd: ZwaveDataSource): ZwaveDataSource {
     historyLong: (n) => zd.historyLong?.(n) ?? { rssi: [], rtt: [] },
     symptoms: () => zd.symptoms?.() ?? [],
     nodeDownHeld: () => zd.nodeDownHeld?.() ?? [],
+    nodeDownSince: (n) => zd.nodeDownSince?.(n) ?? null,
+    unshownSymptoms: () => zd.unshownSymptoms?.() ?? [],
+    nodeName: (n) => zd.nodeName?.(n) ?? null,
     engineStatus: () => zd.engineStatus?.() ?? { enabled: false, ready: 0, total: 0, timeoutReady: 0, rttReady: 0, rttCeiling: 0, rssiReady: 0, band: 0, bands: 0 },
     efficacyFor: (k, a) => zd.efficacyFor?.(k, a) ?? null,
     interference: () => zd.interference?.() ?? null,
@@ -266,6 +282,7 @@ export function buildZwaveDataSource(zd: ZwaveDataSource): ZwaveDataSource {
     unverifiableUnprobeableCount: (k) => zd.unverifiableUnprobeableCount(k),
     probeable: (n) => zd.probeable(n),
     verifyOwedFor: (n) => zd.verifyOwedFor(n),
+    verifyHeld: (n) => zd.verifyHeld(n),
     verifyOwedCount: () => zd.verifyOwedCount(),
     driverLinkFault: () => zd.driverLinkFault(),
     unverifiableTransientCount: (k) => zd.unverifiableTransientCount(k),
@@ -403,6 +420,7 @@ export function createTuiDataProvider(opts: CreateTuiDataProviderOptions): {
     unverifiableUnprobeableCount: (kind) => zwaveData.unverifiableUnprobeableCount(kind),
     probeable: (nodeId) => zwaveData.probeable(nodeId),
     verifyOwedFor: (nodeId) => zwaveData.verifyOwedFor(nodeId),
+    verifyHeld: (nodeId) => zwaveData.verifyHeld(nodeId),
     verifyOwedCount: () => zwaveData.verifyOwedCount(),
     driverLinkFault: () => zwaveData.driverLinkFault(),
     unverifiableTransientCount: (kind) => zwaveData.unverifiableTransientCount(kind),
@@ -445,6 +463,10 @@ export function createTuiDataProvider(opts: CreateTuiDataProviderOptions): {
     lastError: () => cachedError,
     symptoms: () => zwaveData.symptoms?.() ?? [],
     nodeDownHeld: () => zwaveData.nodeDownHeld?.() ?? [],
+    // Read LIVE (v0.82.0 review): what the engine and the registry hold now.
+    nodeDownSince: (nodeId) => zwaveData.nodeDownSince?.(nodeId) ?? null,
+    unshownSymptoms: () => zwaveData.unshownSymptoms?.() ?? [],
+    nodeName: (nodeId) => zwaveData.nodeName?.(nodeId) ?? null,
     engineStatus: () => zwaveData.engineStatus?.() ?? { enabled: false, ready: 0, total: 0, timeoutReady: 0, rttReady: 0, rttCeiling: 0, rssiReady: 0, band: 0, bands: 0 },
     efficacyFor: (kind, action) => zwaveData.efficacyFor?.(kind, action) ?? null,
     interference: () => zwaveData.interference(),

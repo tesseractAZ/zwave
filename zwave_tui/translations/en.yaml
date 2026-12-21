@@ -250,6 +250,6 @@ configuration:
       server's WS port. Leave EMPTY to disable. The add-on still monitors
       through Home Assistant, but without the device capability flags and the
       log stream this connection supplies, auto-ping and the liveness sweep
-      cannot run, and the quiet-node, missed-report, s2-desync and
-      repeated-frames detectors stay silent. This connection is never used to
+      cannot run, and the quiet-node, missed-report, missed-replies,
+      s2-desync and repeated-frames detectors stay silent. This connection is never used to
       control the mesh.
