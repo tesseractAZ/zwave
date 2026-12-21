@@ -768,7 +768,7 @@ export function missedReplyScan(buckets: readonly CoarseBucket[], now: number, s
     missShareSum += share;
     if (newestShare == null) newestShare = share;
     if (heavyRun && b.t0 + COARSE_BUCKET_MS <= now) {
-      if (missed && share >= MISSED_REPLY_HEAVY_SHARE) heavyInARow += 1;
+      if (share >= MISSED_REPLY_HEAVY_SHARE) heavyInARow += 1;
       else heavyRun = false;
     }
     if (streak == null) streak = missed ? 'missed' : 'answered';
@@ -1244,9 +1244,9 @@ export function detectSymptoms(input: DetectInput, state: SymptomState): Symptom
       if (s2 == null || (!recentPos && recentDark)) {
         markDegrading(id, false);
         if (e) {
+          if (e.lastSeen - e.since < DWELL_MS) state.delete(k2);
           // A matured one whose window ran out dark is withdrawn, not cleared (v0.82.0 review).
-          if (e.lastSeen - e.since >= DWELL_MS && now - e.lastSeen > S2_WINDOW_MS) input.heldExpired?.(k2);
-          if (e.lastSeen - e.since < DWELL_MS || now - e.lastSeen > S2_WINDOW_MS) state.delete(k2);
+          else if (now - e.lastSeen > S2_WINDOW_MS) { state.delete(k2); input.heldExpired?.(k2); }
           else e.held = true;
         }
       } else {
@@ -1378,13 +1378,13 @@ export function detectSymptoms(input: DetectInput, state: SymptomState): Symptom
           // half-hour after the send's leaves the day, the window holds more
           // misses than sends. Counted as sent, never "4 of 3" (review).
           const sends = Math.max(mw.tx, mw.timeouts);
-          const pct = Math.min(100, Math.round((100 * mw.timeouts) / sends)); // multiply first: (23 / 40) * 100 is 57.49999…
+          const pct = Math.round((100 * mw.timeouts) / sends); // multiply first: (23 / 40) * 100 is 57.49999…
           // Never rounded into a claim (review): a share with a miss is never
           // "0%", one with an answered send never "100%". The card's own end
           // rule, after honestPct (ledgerText, v0.74.1; DETAIL's shares) but
           // tested on the ROUNDED share where honestPct tests the exact ratio:
           // 1 of 150 reads 1% here, where honestPct gives <1%.
-          const pctText = pct === 0 && mw.timeouts > 0 ? '<1' : pct === 100 && mw.timeouts < sends ? '>99' : `${pct}`;
+          const pctText = pct === 0 ? '<1' : pct === 100 && mw.timeouts < sends ? '>99' : `${pct}`;
           const times = mw.timeouts === 1 ? 'once' : `${mw.timeouts} times`;
           const halves = mw.missedBuckets === 1 ? 'in one half-hour' : `in ${mw.missedBuckets} separate half-hours`;
           // The span the counts cover: a day only when every half-hour of it
@@ -1749,12 +1749,11 @@ export function detectSymptoms(input: DetectInput, state: SymptomState): Symptom
   // ended.
   const meshEntry = state.get(meshKey);
   const meshShown = meshEntry != null && meshEntry.lastSeen - meshEntry.since >= DWELL_MS;
-  const meshRaise = meshBreach && frac >= MESH_ACTIVE_FRACTION;
   let meshSince: number | null = null;
   if (controllerEvent && meshBreach && meshShown) {
     dwell(state, meshKey, true, now);
     meshEntry.held = true;
-  } else if (!controllerEvent && meshEntry?.held === true && meshBreach && !meshRaise) {
+  } else if (meshEntry?.held === true && meshBreach && frac < MESH_ACTIVE_FRACTION) {
     state.delete(meshKey);
     input.heldExpired?.(meshKey);
   } else {
@@ -1898,7 +1897,7 @@ export function detectSymptoms(input: DetectInput, state: SymptomState): Symptom
     // show a card of a kind that does not mark (missed-replies, quiet-node,
     // node-down …). Every per-node card is in `out` by now: name it, rather
     // than say the repeater is not flagged beside its own card (review).
-    const headKinds = [...new Set(out.filter((s) => s.nodeId === rep && s.kind !== 'edge-cluster').map((s) => s.kind))].sort();
+    const headKinds = [...new Set(out.filter((s) => s.nodeId === rep).map((s) => s.kind))].sort();
     const headClause = headKinds.length === 0
       ? 'and that repeater itself is not flagged'
       : `and that repeater is not marked degrading (its own card${headKinds.length === 1 ? '' : 's'}: ${headKinds.join(', ')})`;

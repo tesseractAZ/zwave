@@ -145,6 +145,12 @@ export interface AutoPingState {
    * and `Unknown` is not evidence the node was up.
    */
   seenAlive: Set<number>;
+  /** When each id was last handed over as gone while on the roster (v0.82.0
+   *  review): an outage of the device on it now began no earlier. Its stats
+   *  still carry the old device's `lastSeen`, and a replacement already Dead
+   *  was dated from it: past the dwell a minute after it arrived. Never
+   *  pruned: true for as long as the run lasts, one number per id. */
+  departedAt: Map<number, number>;
   /**
    * Nodes whose CURRENT Dead episode began while a MEASUREMENT probe of ours to
    * them — a liveness sweep (v0.64.4) or a verification probe (v0.71.0) — was
@@ -548,7 +554,7 @@ export function readRevivalsWithin(state: AutoPingState, nodeId: number, now: nu
 }
 
 export function createAutoPingState(): AutoPingState {
-  return { attempts: new Map(), lastPingAt: new Map(), deadSince: new Map(), lastStaleAt: new Map(), awaitingAnswer: new Map(), lastProbeSeen: new Map(), gaveUpAnnounced: new Set(), missStreak: new Map(), lastVerifyAt: new Map(), launchFailures: new Map(), launchGaveUpAnnounced: new Set(), talkingAnnounced: new Set(), seenAlive: new Set(), probeDeath: new Map(), readOwed: new Set(), reads: new Map(), readRevivals: new Map(), readAfterOwnKill: new Set(), probeHoldFrom: new Map(), probeKills: new Map(), probeKillWarn: new Set(), readLaunchFailedAt: new Map(), rosterIds: new Set(), offRosterSince: new Map(), handedOver: new Set(), rosterRef: null };
+  return { attempts: new Map(), lastPingAt: new Map(), deadSince: new Map(), lastStaleAt: new Map(), awaitingAnswer: new Map(), lastProbeSeen: new Map(), gaveUpAnnounced: new Set(), missStreak: new Map(), lastVerifyAt: new Map(), launchFailures: new Map(), launchGaveUpAnnounced: new Set(), talkingAnnounced: new Set(), seenAlive: new Set(), departedAt: new Map(), probeDeath: new Map(), readOwed: new Set(), reads: new Map(), readRevivals: new Map(), readAfterOwnKill: new Set(), probeHoldFrom: new Map(), probeKills: new Map(), probeKillWarn: new Set(), readLaunchFailedAt: new Map(), rosterIds: new Set(), offRosterSince: new Map(), handedOver: new Set(), rosterRef: null };
 }
 
 /**
@@ -1064,7 +1070,7 @@ export function judgeProbeAnswers(
     // unjudged, as before: held, `settleProbeDeath` would book it as the kill of
     // a node back Dead however long after it, and any later frame of the node's
     // own would read as its answer in the persisted reply rate.
-    if (!seenOf.has(nodeId) && state.offRosterSince.has(nodeId)) {
+    if (!seenOf.has(nodeId)) {
       const ladder = mature.filter((p) => p.lane === 'dead' || p.lane === 'read');
       for (const p of ladder) p.heldOff = true;
       young.unshift(...ladder);
@@ -1244,7 +1250,8 @@ export function trackEpisodes(state: AutoPingState, nodes: NodeSnapshot[], now: 
         // moment it died, and backdating to it skipped the whole dwell.
         const lastHeard = n.stats?.lastSeen ?? null;
         const watchedDie = state.seenAlive.has(n.nodeId);
-        state.deadSince.set(n.nodeId, watchedDie ? now : (lastHeard != null && lastHeard < now ? lastHeard : now));
+        // …nor from before the id was another device's. See `departedAt`.
+        state.deadSince.set(n.nodeId, watchedDie ? now : Math.min(now, Math.max(lastHeard ?? now, state.departedAt.get(n.nodeId) ?? 0)));
         // …and a death we watched while a probe of ours was still unanswered is
         // a death ON that probe (v0.64.4). See `probeDeath`.
         if (watchedDie) settled.push(...settleProbeDeath(state, n.nodeId, lastHeard, now));
@@ -1300,7 +1307,7 @@ export function trackEpisodes(state: AutoPingState, nodes: NodeSnapshot[], now: 
   // on the roster or off it: a device included on the freed id after the
   // eviction, or a replacement inside the dwell, would otherwise have its
   // misses counted on from the old device's.
-  for (const id of departed) { seen.delete(id); state.offRosterSince.delete(id); }
+  for (const id of departed) { seen.delete(id); state.offRosterSince.delete(id); state.departedAt.set(id, now); }
   // A roster that still lists one may be a refresh old (v0.82.0 review): a
   // home-id change drained on such a tick marks the old network's node off the
   // roster at the next one, and with no second hand-over to come nothing would
@@ -1329,8 +1336,13 @@ export function trackEpisodes(state: AutoPingState, nodes: NodeSnapshot[], now: 
   for (const id of [...state.launchGaveUpAnnounced]) if (!seen.has(id)) state.launchGaveUpAnnounced.delete(id);
   for (const id of [...state.talkingAnnounced]) if (!seen.has(id)) state.talkingAnnounced.delete(id);
   // …and the watched-alive mark (v0.64.3): a re-included device reusing the
-  // nodeId must not inherit the departed node's "we saw it alive".
-  for (const id of [...state.seenAlive]) if (!seen.has(id)) state.seenAlive.delete(id);
+  // nodeId must not inherit the departed node's "we saw it alive". One handed
+  // over that this roster reads Alive keeps it (v0.82.0 review): the device on
+  // the id now was seen alive. Without the mark, a death before the next tick
+  // (on the sweep this very tick sends it, for one) was dated from the old
+  // device's `lastSeen`, and was not booked as the sweep's kill nor held after.
+  const aliveNow = new Set(nodes.filter((n) => isPingCandidate(n) && n.status === NodeStatus.Alive).map((n) => n.nodeId));
+  for (const id of [...state.seenAlive]) if (!seen.has(id) && !aliveNow.has(id)) state.seenAlive.delete(id);
   // …and the probe-death mark (v0.64.4), for the same reason.
   for (const id of [...state.probeDeath.keys()]) if (!seen.has(id)) state.probeDeath.delete(id);
   // …and the routed-read state (v0.70.0), revivals included: a device
@@ -1889,8 +1901,9 @@ export function startAutoPing(o: AutoPingRunnerOptions): {
         const n = nodes.find((x) => x.nodeId === nodeId);
         if (n == null) return 'the node was gone at its slot';
         if (n.status === NodeStatus.Dead) return 'the node was Dead at its slot';
-        // The verification lane's own gate; the sweep has none when it is decided.
-        if (lane === 'verify' && n.ready === false) return 'the node was not ready at its slot';
+        // The verification lane's own gate. A sweep has none when it is decided,
+        // and never waits for a slot: one a tick, the tick's first send.
+        if (n.ready === false) return 'the node was not ready at its slot';
         if (inProbeHold(state, nodeId, now())) return 'the node was in a post-kill hold at its slot';
       }
       return null;

@@ -298,15 +298,17 @@ export function renderEngine(ctx: ScreenCtx): string[] {
         const bits: string[] = [];
         if (n.gaveUp) bits.push(c.red('GAVE UP — needs a human'));
         if (n.launchGaveUp) bits.push(c.red('CANNOT SEND — our fault, not the node\'s'));
-        if (n.talkingWhileDead) bits.push(c.yellow('reads Dead but TALKING — stale flag'));
         // A row kept for a node off the roster says so (v0.82.0 review): the
         // header's candidates and dead count the roster of auto-ping's last
         // pass, so without it `dead 0` sat over a DEAD row with nothing to say
         // why. A node back since that pass is on the roster, so its row says
-        // when it was off.
+        // when it was off. Before the stale-flag bit, which stays for the whole
+        // outage and is of the roster the node is off: after it, the row of a
+        // node heard just before it died hid this one at 80 columns.
         if (n.offRosterSinceMs != null) {
           bits.push(c.yellow(data.nodeById?.(n.nodeId) == null ? `off the roster ${age(now - n.offRosterSinceMs)}` : 'off the roster last pass'));
         }
+        if (n.talkingWhileDead) bits.push(c.yellow('reads Dead but TALKING — stale flag'));
         if (n.deadSinceMs != null) bits.push(c.red(`DEAD ${age(now - n.deadSinceMs)}`));
         if (n.launchFailures > 0) bits.push(c.red(`${n.launchFailures} unsent`));
         if (n.attempts > 0) bits.push(c.yellow(`attempt ${n.attempts}/${ap.config.maxAttempts}`));

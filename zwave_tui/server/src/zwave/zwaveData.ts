@@ -1102,6 +1102,10 @@ class ZwaveDataImpl implements ZwaveData {
    *  (v0.82.0 review): one back not ready is another node object, whatever
    *  it reads. One that never was ready may be the same. */
   private readonly readyAtLoss = new Set<number>();
+  /** When another device was last known to be on each id whose dwells and
+   *  evidence are still the failed one's (v0.82.0 review). Gone with them: at
+   *  the eviction, a device swap or a home-id change. See `noteOtherDevice`. */
+  private readonly otherDeviceAt = new Map<number, number>();
   /** Each node's own device as of the last registry load that listed one
    *  (v0.79.5): the device the held state belongs to, by device id and
    *  hardware id, tagged with the home id its identifier names. A record of
@@ -1262,7 +1266,8 @@ class ZwaveDataImpl implements ZwaveData {
   private readonly unjudgedSince = new Map<string, { at: number; why: Unjudged }>();
   /** nodeId → the start of each node-down raised before the last engine tick,
    *  as it was served until then (v0.82.0 review), shown or its node off the
-   *  roster. See `nodeDownSince`. */
+   *  roster; and of one that has ended, until auto-ping drops its summons for
+   *  the node. See `nodeDownSince`. */
   private readonly endedDownSince = new Map<number, number>();
   /**
    * Nodes owed verification probes, and how many are still owed (v0.36).
@@ -1965,8 +1970,12 @@ class ZwaveDataImpl implements ZwaveData {
     }
     // The raised node-downs as `nodeDownSince` served them until this tick. Read
     // from the dwells, not from the symptoms shown (v0.82.0 review): one whose
-    // node is off the roster is kept, not shown.
-    this.endedDownSince.clear();
+    // node is off the roster is kept, not shown. An ended one's date is kept
+    // while auto-ping still holds the summons, not for one engine tick: the
+    // engine ticks every 10 s by default and auto-ping every 60, so the date
+    // moved from the second engine tick to the end of the summons.
+    const summoned = new Set((this.autoPingState()?.nodes ?? []).filter((n) => n.gaveUp || n.launchGaveUp).map((n) => n.nodeId));
+    for (const id of this.endedDownSince.keys()) if (!summoned.has(id)) this.endedDownSince.delete(id);
     for (const [k, e] of this.symptomState) {
       if (e.latched === true && k.endsWith(':node-down')) this.endedDownSince.set(Number(k.slice(0, k.indexOf(':'))), e.handedSince ?? e.since);
     }
@@ -2229,6 +2238,14 @@ class ZwaveDataImpl implements ZwaveData {
         const lookback = s.kind === 'weak-signal' ? WEAK_EVENT_LOOKBACK_MS : SYMPTOM_WINDOW_MS;
         if (rr != null && rr >= Math.max(since, anchor - SYMPTOM_DWELL_MS) - lookback) oc.markConfounded(s.nodeId, s.kind);
         this.episodeDwellStart.set(key, since);
+      }
+      // …and from the start too when the id became another device's (v0.82.0
+      // review, `noteOtherDevice`) since the breach began, or within the longest
+      // window a detector reads (s2-desync's, a quiet weak-signal's) before it:
+      // the samples that raised it may be the failed device's.
+      if (s.nodeId != null) {
+        const other = this.otherDeviceAt.get(s.nodeId);
+        if (other != null && since - other <= WEAK_EVENT_LOOKBACK_MS) oc.markConfounded(s.nodeId, s.kind);
       }
       // Ask for verification probes while the symptom is LIVE, so the degraded
       // window can reach the verifier's evidence floor before it is scored.
@@ -3075,10 +3092,11 @@ class ZwaveDataImpl implements ZwaveData {
    *  dwell start, as `problemSinceMs ?? sinceMs` of the symptom reads. Read
    *  from the dwell, which the engine keeps while the node is off the roster
    *  and does not judge it, so Home Assistant's recommendation dates a summons
-   *  kept through a roster blink as it did before the blink. On the tick that
-   *  ends the node-down, the start it was served with: auto-ping keeps the
-   *  summons until its own next tick, and dated from auto-ping's Dead time
-   *  meanwhile it lost a hand-over's earlier start for one publish. */
+   *  kept through a roster blink as it did before the blink. Once the node-down
+   *  has ended, or its node was evicted, the start it was served with, until
+   *  auto-ping's own next tick ends the summons: several engine ticks at the
+   *  default cadences, and dated from auto-ping's Dead time meanwhile it lost
+   *  a hand-over's earlier start for a publish or two. */
   nodeDownSince(nodeId: number): number | null {
     const e = this.symptomState.get(`${nodeId}:node-down`);
     if (e?.latched === true) return e.handedSince ?? e.since;
@@ -3702,7 +3720,7 @@ class ZwaveDataImpl implements ZwaveData {
         // the old one over is right on a reading older than the removal too.
         // The mark, left standing, made a departure of the new device's first
         // roster blink.
-        if (n.status !== NodeStatus.Dead && this.removedNodes.delete(n.nodeId)) this.departedNodes.add(n.nodeId);
+        if (n.status !== NodeStatus.Dead && this.removedNodes.delete(n.nodeId)) this.noteOtherDevice(n.nodeId, now);
         if (n.ready && this.prevReady.get(n.nodeId) === false) this.readyLoadHeld = true;
         this.prevReady.set(n.nodeId, n.ready);
       }
@@ -3745,12 +3763,7 @@ class ZwaveDataImpl implements ZwaveData {
             // node that was not ready before the gap either may be the same
             // one, never interviewed, so it keeps its outage and its summons.
             if (this.readyAtLoss.has(id) || this.prevStatus.get(id) !== NodeStatus.Dead) {
-              this.departedNodes.add(id);
-              // Nor is an episode that began on one device and ends on another
-              // evidence for an action or for a self-heal (v0.82.0 review): a
-              // ping of the healthy replacement was credited with ending the
-              // failed device's symptom, its last samples still in the window.
-              for (const ep of this.outcomes?.openEpisodes() ?? []) if (ep.nodeId === id) this.outcomes?.markConfounded(id, ep.kind);
+              this.noteOtherDevice(id, now);
             }
           }
           this.missingSince.delete(id);
@@ -3759,7 +3772,8 @@ class ZwaveDataImpl implements ZwaveData {
         }
         // The operator's own removal (v0.82.0), at the first poll that no
         // longer lists the node: auto-ping drops its summons and ladder now.
-        if (this.removedNodes.delete(id)) this.departedNodes.add(id);
+        // Whatever comes back on the id is another device (v0.82.0 review).
+        if (this.removedNodes.delete(id)) this.noteOtherDevice(id, now);
         const since = this.missingSince.get(id);
         if (since == null) {
           this.missingSince.set(id, now);
@@ -3842,7 +3856,7 @@ class ZwaveDataImpl implements ZwaveData {
           this.prevReady.delete(id);
           this.missingSince.delete(id);
           this.returnedUnready.delete(id);
-          this.readyAtLoss.delete(id);
+          this.otherDeviceAt.delete(id);
           this.driverLastSeen.delete(id);
           this.driverListening.delete(id);
           this.driverDeclared.delete(id);
@@ -4002,6 +4016,7 @@ class ZwaveDataImpl implements ZwaveData {
         this.missingSince.clear();
         this.returnedUnready.clear();
         this.readyAtLoss.clear();
+        this.otherDeviceAt.clear();
         // The controller cache belongs to the OLD network — post-reset samples
         // must not be recorded from its counters (review).
         this.ctrlStats = null;
@@ -4426,6 +4441,7 @@ class ZwaveDataImpl implements ZwaveData {
     this.markFeedSuspect(nodeId);
     this.evidenceStore?.evictNode(nodeId);
     this.departedNodes.add(nodeId);
+    this.otherDeviceAt.delete(nodeId);
     // The operator's removal of the old device is served with it (v0.82.0 review).
     this.removedNodes.delete(nodeId);
     for (const k of [...this.symptomState.keys()]) if (k.startsWith(`${nodeId}:`)) this.symptomState.delete(k);
@@ -5124,6 +5140,19 @@ class ZwaveDataImpl implements ZwaveData {
     const out = [...this.departedNodes];
     this.departedNodes.clear();
     return out;
+  }
+
+  /** The id is another device's from here on, though what is held for it is
+   *  still the failed one's (v0.82.0 review): auto-ping drops its record, and
+   *  an episode that began on one device and ends on another is evidence
+   *  neither for an action nor for a self-heal. A ping of the healthy
+   *  replacement was credited with ending the failed device's symptom, its last
+   *  samples still in the window. One not open yet is marked as it opens
+   *  (updateEpisodes). */
+  private noteOtherDevice(nodeId: number, now: number): void {
+    this.departedNodes.add(nodeId);
+    this.otherDeviceAt.set(nodeId, now);
+    for (const ep of this.outcomes?.openEpisodes() ?? []) if (ep.nodeId === nodeId) this.outcomes?.markConfounded(nodeId, ep.kind);
   }
 
   noteNodeRemoved(nodeId: number): void {

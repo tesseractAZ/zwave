@@ -288,9 +288,144 @@ test('a node the data layer hands over as departed (an eviction, a device swap) 
   tick(u, mesh(20, [node(7)]), T);
   u.missStreak.set(7, 2); u.readRevivals.set(7, [T]);
   trackEpisodes(u, mesh(20, [node(7)]), T + MIN, [7]);
-  assert.deepEqual([u.seenAlive.has(7), u.missStreak.has(7), u.readRevivals.has(7)], [false, false, false], 'on the roster too');
-  trackEpisodes(u, mesh(20, [node(7)]), T + 2 * MIN);
-  assert.equal(u.seenAlive.has(7), true, 'the device on the id now is tracked from the next tick');
+  assert.deepEqual([u.missStreak.has(7), u.readRevivals.has(7)], [false, false], 'on the roster too');
+  assert.equal(u.seenAlive.has(7), true, 'but the device on the id now was seen alive, at this very tick');
+});
+
+test('an outage of the device on a handed-over id is dated from no earlier than the hand-over, though the id\'s lastSeen is still the old device\'s (v0.82.0 review)', () => {
+  // Round 38: the hand-over dropped the mark that the same tick had read the
+  // replacement Alive, so its death a tick later was dated from the failed
+  // device's last word: past the dwell, a minute after it died.
+  const seen = (at: number) => ({ stats: { lastSeen: at } as never });
+  const at = (first: NodeSnapshot | null, then: NodeSnapshot, pending = false): AutoPingState => {
+    const s = createAutoPingState();
+    tick(s, mesh(20, [dead(7, seen(T - 60 * MIN))]), T);
+    trackEpisodes(s, mesh(20, first == null ? [] : [first]), T + MIN, [7]);
+    if (pending) s.awaitingAnswer.set(7, [{ at: T + MIN, cls: 'probed', lane: 'sweep' } as never]);
+    trackEpisodes(s, mesh(20, [then]), T + 2 * MIN);
+    return s;
+  };
+  const old = seen(T - 60 * MIN);
+  const alive = at(node(7, old), dead(7, old), true);
+  assert.equal(alive.deadSince.get(7), T + 2 * MIN, 'seen alive at the hand-over: dated from the tick it is first seen Dead');
+  assert.deepEqual([alive.probeDeath.get(7), alive.probeKills.get(7), alive.missStreak.get(7)], ['sweep', [T + 2 * MIN], 1], 'a death on our own sweep to it');
+  assert.equal(at(dead(7, old), dead(7, old)).deadSince.get(7), T + MIN, 'already Dead at the hand-over: from the hand-over');
+  assert.equal(at(node(7, { ...old, status: NodeStatus.Unknown }), dead(7, old)).deadSince.get(7), T + MIN, 'Unknown is no sighting');
+  assert.equal(at(dead(7, old), dead(7, seen(T + 1.5 * MIN))).deadSince.get(7), T + 1.5 * MIN, 'heard since the hand-over: from its own last word');
+  assert.equal(at(null, node(7, old)).seenAlive.has(7), true);
+  assert.equal(at(null, dead(7, { ...old, isListening: false })).deadSince.has(7), false);
+  // The old device was seen alive: its mark goes unless this roster reads the
+  // id Alive, as a ping candidate.
+  for (const first of [null, node(7, { ...old, isListening: false }), node(7, { ...old, status: NodeStatus.Unknown }), dead(7, old)]) {
+    const s = createAutoPingState();
+    tick(s, mesh(20, [node(7, old)]), T);
+    assert.equal(s.seenAlive.has(7), true, 'fixture guard');
+    trackEpisodes(s, mesh(20, first == null ? [] : [first]), T + MIN, [7]);
+    assert.equal(s.seenAlive.has(7), false);
+  }
+  // The clock stepped back past the hand-over: never dated in the future.
+  const s = createAutoPingState();
+  trackEpisodes(s, mesh(20, [dead(7, old)]), T + 10 * MIN, [7]);
+  trackEpisodes(s, mesh(20, [dead(7, old)]), T);
+  assert.equal(s.deadSince.get(7), T);
+});
+
+test('a replacement that dies on the sweep sent to it at its hand-over is an own-probe kill, retried at once and held after it recovers; one that arrives Dead waits out the dwell (v0.82.0 review)', async () => {
+  // Round 38: "has been Dead past the dwell" a minute after it died, `DEAD
+  // 1.8h` for a device 47 minutes on the mesh, and neither the kill counted nor
+  // the probes held.
+  const { startAutoPing } = await import('../src/zwave/autoPing');
+  const run = async (arrives: 'alive' | 'heard' | 'dead') => {
+    let clock = T;
+    const old = { lastSeen: T - 60 * MIN } as never;
+    let seven: NodeSnapshot | null = dead(7, { stats: old });
+    let departed: number[] = [];
+    const lines: string[] = [], sweeps: number[] = [], pings: number[] = [];
+    const h = startAutoPing({
+      nodes: () => mesh(0, seven == null ? [] : [seven]), controller: () => null, ready: () => true,
+      ping: async (n) => { if (n === 7) pings.push((clock - T) / MIN); return true; },
+      probe: async (n) => { if (n === 7) sweeps.push((clock - T) / MIN); return true; },
+      departed: () => { const out = departed; departed = []; return out; },
+      log: (_s, id, text) => { if (id === 7) lines.push(`${(clock - T) / MIN} ${text}`); },
+      config: cfg({ staleMs: 120 * MIN }), tickMs: 1_000_000, now: () => clock, setTimer: (fn) => fn(), probeSpacingMs: 0,
+    });
+    const at = async (m: number) => { clock = T + m * MIN; h.tick(); await new Promise((res) => setImmediate(res)); };
+    const n7 = () => h.snapshot().nodes.find((n) => n.nodeId === 7);
+    try {
+      for (let m = 0; m <= 60; m++) await at(m);
+      seven = null; await at(61); await at(62);
+      sweeps.length = pings.length = lines.length = 0;
+      const stats = arrives === 'heard' ? { lastSeen: T + 62.5 * MIN } as never : old;
+      departed = [7]; seven = arrives === 'dead' ? dead(7, { stats, ready: false }) : node(7, { stats, ready: false });
+      await at(63);
+      seven = dead(7, { stats, ready: false });
+      await at(64);
+      const down = { since: (n7()!.deadSinceMs! - T) / MIN, kills: n7()!.probeKills24h, sweeps: [...sweeps], pings: [...pings], lines: lines.filter((l) => /went Dead|past the dwell|heard from within/.test(l)) };
+      for (let m = 65; m <= 72; m++) await at(m);
+      const inDwell = [...pings];
+      await at(73);
+      const after = [...pings];
+      seven = node(7, { stats });
+      await at(74);
+      const until = n7()?.probeHeldUntilMs ?? null;
+      return { down, inDwell, after, held: until == null ? null : (until - T) / MIN };
+    } finally { h.stop(); }
+  };
+  for (const arrives of ['alive', 'heard'] as const) {
+    const got = await run(arrives);
+    assert.deepEqual(got.down, { since: 64, kills: 1, sweeps: [63], pings: [64],
+      lines: ['64 auto-ping: node 7 went Dead with our sweep probe to it unanswered — probing without the dwell (attempt 1/3)'] }, arrives);
+    assert.ok(got.held != null && got.held > 74, `${arrives}: held after its recovery, ${got.held}`);
+  }
+  const got = await run('dead');
+  assert.deepEqual([got.down.since, got.down.kills, got.down.pings, got.down.lines, got.inDwell, got.after], [63, 0, [], [], [], [73]]);
+});
+
+test('a ladder ping whose launch fails a tick later in the same outage is given back (v0.82.0 review)', async () => {
+  const { startAutoPing } = await import('../src/zwave/autoPing');
+  let clock = T;
+  const parked: Array<(v: unknown) => void> = [];
+  const h = startAutoPing({
+    nodes: () => mesh(20, [dead(7)]), controller: () => null, ready: () => true,
+    ping: (n) => (n === 7 ? new Promise((res) => parked.push(res)) : Promise.resolve(true)),
+    log: () => {}, config: cfg({ staleMs: 10_000 * MIN }), tickMs: 1_000_000, now: () => clock, setTimer: (fn) => fn(),
+  });
+  const at = async (m: number) => { clock = T + m * MIN; h.tick(); await new Promise((r) => setImmediate(r)); };
+  try {
+    let m = 0;
+    for (; parked.length === 0 && m <= 200; m++) await at(m);
+    await at(m);
+    assert.equal(parked.length, 1, 'fixture guard: still in flight a tick on');
+    parked[0]({ ok: false });
+    for (let i = 0; i < 4; i++) await new Promise((r) => setImmediate(r));
+    const n7 = h.snapshot().nodes.find((n) => n.nodeId === 7);
+    assert.deepEqual([n7?.attempts, n7?.launchFailures], [0, 1]);
+  } finally { h.stop(); }
+});
+
+test('a Dead node off the roster in the middle of its ladder is not said to be forgotten while it is kept (v0.82.0 review)', async () => {
+  const r = await blinkRunner();
+  try {
+    for (let m = 0; m <= 15; m++) await r.at(m);
+    assert.deepEqual([r.n7()?.attempts, r.n7()?.gaveUp], [1, false], 'fixture guard: mid-ladder');
+    r.set(null);
+    for (let m = 16; m <= 18; m++) await r.at(m);
+    assert.ok(r.n7(), 'kept');
+    assert.deepEqual(r.lines.filter((l) => /forgotten/.test(l)), []);
+  } finally { r.h.stop(); }
+});
+
+test('a ladder ping its node answered while it still reads Dead earns no routed read (v0.82.0 review)', async () => {
+  for (const answers of [true, false]) {
+    const r = await blinkRunner({ read: true });
+    try {
+      let m = 0;
+      for (; r.pings.length === 0 && m <= 60; m++) await r.at(m);
+      if (answers) r.set(dead(7, { stats: { lastSeen: T + r.pings[0] * MIN + 1000 } as never }));
+      for (const end = m + 3; m <= end; m++) await r.at(m);
+      assert.equal(r.n7()?.readOwed === true || r.reads.length > 0, !answers, answers ? 'answered' : 'control: unanswered');
+    } finally { r.h.stop(); }
+  }
 });
 
 test('a node handed over on the roster is the roster\'s from that tick: a blink right after keeps what the device on the id gathered since (v0.82.0)', () => {

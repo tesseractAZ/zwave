@@ -438,3 +438,11 @@ test('every kind the ledger never scores has the recovery metric none (v0.82.0 r
   }
   assert.ok(ALL_KINDS.filter((k) => unscoreableReason(k) != null).length >= 4, 'fixture guard: node-down, missed-report, repeated-frames, missed-replies');
 });
+
+test('the ping of a quiet-node judged Dead is withheld where no probe may go: its node off the roster, or on battery (v0.82.0 review)', () => {
+  // REMEDY plans on the live roster, up to an engine tick ahead of the symptom.
+  const ping = (n: NodeSnapshot | undefined) => planFor(sym('quiet-node', { nodeId: 7, nodeDead: true }), n, ON).candidates.find((c) => c.action === 'ping');
+  assert.equal(ping(undefined)?.blocked, 'node not in roster — probe withheld');
+  assert.equal(ping(node(7, { battery: { level: 80, isLow: false } }))?.blocked, 'battery/FLiRS — probe skipped');
+  assert.equal(ping(node(7, { status: NodeStatus.Dead }))?.blocked, null, 'control');
+});

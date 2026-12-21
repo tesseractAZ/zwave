@@ -275,10 +275,12 @@ instead.
   symptom absent` with nothing having judged the symptom ended.
 - That span counts neither as time the symptom was live nor for an action sent
   in it. An episode open when its node comes back from a roster gap not ready
-  (a replacement) is `confounded`, credited to neither arm: it began on one
-  device and ends on another. Through 0.81.0 a ping of the healthy replacement
-  could be credited with ending the failed device's symptom, and with no
-  action its end counted as a self-heal.
+  (a replacement), or opened later on a breach that began before the return or
+  within 30 minutes of it, is `confounded`, credited to neither arm: it began,
+  or may have, on one device and ends on another. So is one whose node was
+  removed from the TUI, gap seen or not. Through 0.81.0 a ping of the healthy
+  replacement could be credited with ending the failed device's symptom, and
+  with no action its end counted as a self-heal.
 - ENGINE's LEDGER — LIVE calls an empty ledger the healthy steady state only
   while no symptom is shown and auto-ping has given up on no node; otherwise it
   reads `○ no open episodes — no live symptom has one; see REMEDY.`, or `○ no
@@ -340,6 +342,8 @@ instead.
   (write actions off, for one), the safe ping otherwise. It takes node-down's
   step on the engine tick that changes REMEDY's card, not on the roster
   refresh before it.
+- A node that has just left the roster keeps its `node_name`, where it read
+  null until the engine's next tick.
 
 ### Changed — `/api/health`
 
@@ -361,22 +365,27 @@ instead.
   polls fail, and logs a kept outage or summons it forgets. While it keeps a
   summons the engine has no card for, REMEDY names the node and its spent
   ladder where it read "All clear", the ENGINE row says "off the roster", and
-  the recommendation sensor keeps its `node_name` and `since`. A ladder ping
-  or routed read maturing in a blink is judged when the node is back, and a
-  launch failure reported after its outage ended gives nothing back to the id.
+  the recommendation sensor keeps its `since`, and its `node_name` up to the
+  eviction. A ladder ping or routed read maturing in a blink is judged when
+  the node is back, and a launch failure reported after its outage ended gives
+  nothing back to the id.
 - The data layer hands auto-ping each node it knows has gone, and auto-ping
   drops what it held for it (the episode, its attempts and give-up, the miss
-  streak, the kill and revival history) at its next tick: an eviction, a
-  device swap Home Assistant shows at a registry load, a replacement back on
-  the id not ready after a roster poll missed it (one back Dead whose id was
-  not ready before the gap either may be the same device, never interviewed,
-  and keeps its outage and summons), a home-id change (every node of the old
-  network) and a `removeFailed` from the TUI that succeeded, once a roster
-  poll no longer lists the node. Through 0.81.0 a swap reset auto-ping only
-  through the gap of the replacement, when the gap spanned an auto-ping tick.
-  A node excluded or removed outside the TUI keeps its summons until the tick
-  after its eviction, 5 to 6 minutes after it left the roster while the roster
-  polls succeed, where 0.81.0 dropped it at the next tick.
+  streak, the kill and revival history, its sweep clock) at its next tick: an
+  eviction, a device swap Home Assistant shows at a registry load, a
+  replacement back on the id not ready after a roster poll missed it (one back
+  Dead whose id was not ready before the gap either may be the same device,
+  never interviewed, and keeps its outage and summons), a home-id change
+  (every node of the old network) and a `removeFailed` from the TUI that
+  succeeded, once a roster poll no longer lists the node or reads its id
+  anything but Dead. Through 0.81.0 a swap reset auto-ping only through the
+  gap of the replacement, when the gap spanned an auto-ping tick. An outage of
+  the device now on the id is dated from no earlier than the hand-over, and it
+  is due for a liveness sweep at once: after a home-id change each listening
+  node is swept again, one a minute. A node excluded or removed outside the
+  TUI keeps its summons until the tick after its eviction, 5 to 6 minutes
+  after it left the roster while the roster polls succeed, where 0.81.0
+  dropped it at the next tick.
 - The degraded alarm's node-down hold forgot a counted `node-down` on any
   engine tick that did not list it, and the engine does not judge a node off
   the roster. A blink during the first attempt after a pause on automatic

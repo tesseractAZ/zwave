@@ -646,6 +646,13 @@ test('the empty-roster state claims no running engine and no normal timing, and 
     const failing = at(cols, 'not_loaded');
     assert.match(plain(failing).replace(/\s+/g, ' '), /cleared\. Last error: not_loaded/, `${cols}: the last error follows`);
     for (const l of failing) assert.ok(plain([l]).length <= cols, `${cols}: fits`);
+    // A long one is wrapped to the width, not cut and not to a narrow column.
+    const words = Array.from({ length: 24 }, (_, i) => `word${i}`).join(' ');
+    const long = at(cols, words);
+    for (const l of long) assert.ok(plain([l]).length <= cols, `${cols}: a long error fits`);
+    assert.ok(plain(long).replace(/\s+/g, ' ').includes(`Last error: ${words}`), `${cols}: whole`);
+    const used = plain(long).split('\n').filter((l) => /word\d/.test(l));
+    assert.ok(used.length <= Math.ceil((12 + words.length) / (cols - 4 - 8)), `${cols}: in ${used.length} rows`);
   }
 });
 
@@ -1565,6 +1572,13 @@ test('a summons no card shows takes the no-symptom state from every coverage ver
     '      Node is DOWN — auto-ping gave up after 3 unanswered attempts',
   ]);
   assert.equal(r.filter((l) => /^ {2}✗ #5/.test(l)).length, 1, 'a give-up whose node-down is not among the symptoms has a row, by any id');
+  // A card of another kind on its node is not its summons: the engine read the
+  // node alive for a tick, so its node-down arms again beside a dead-flap.
+  assert.ok(rows(80, [sym({ kind: 'dead-flap', severity: 'crit', nodeId: 7 })], [on], seven(NodeStatus.Dead), undefined, 30)
+    .includes('  ✗ #7 Kitchen Switch — no node-down at the engine\'s last tick'));
+  // An episode still open is on the summons state as on every other.
+  const open = { ...over([off]), openEpisodes: () => [{ key: '9:dead-flap', nodeId: 9, kind: 'dead-flap' as SymptomKind, onsetMs: now - 60_000, actionKind: null, confounded: false, beforeFreshN: 2, confirming: false }] } as Partial<DataProvider>;
+  assert.match(plain(renderRemedy(ctxWith(80, 24, [], open))), /needs a human[\s\S]*1 episode[\s\S]*ENGINE/);
   // Controls: a node-down card carries its own give-up, and a ladder still
   // working is no summons.
   const down = sym({ kind: 'node-down', severity: 'crit', nodeId: 7 });

@@ -5647,6 +5647,10 @@ test('a node off the roster keeps its logged symptoms: none is logged cleared wh
   }
 });
 
+/** What node 7 reads in a blink rig: off the roster, or one of these. */
+type SevenReads = 'alive' | 'dead' | 'unknown' | 'asleep' | 'gone';
+const SEVEN_STATUS: Record<Exclude<SevenReads, 'gone'>, NodeStatus> = { unknown: NodeStatus.Unknown, asleep: NodeStatus.Asleep, dead: NodeStatus.Dead, alive: NodeStatus.Alive };
+
 /** Nodes 7 and 70 on the roster, both listening, each raising missed-replies
  *  on the coarse shape `shapes` holds for it (v0.82.0 review). */
 async function offRosterRig() {
@@ -6022,11 +6026,11 @@ async function blinkRig(o: { runnerLagMs?: number; verify?: boolean } = {}) {
   const ha = fakeHa();
   const dir = mkdtempSync(join(tmpdir(), 'zwtui-blink-'));
   const NODE8 = { node_id: 8, status: 4, ready: true, is_routing: true, is_secure: false };
-  let seven: 'alive' | 'dead' | 'gone' = 'alive';
+  let seven: SevenReads = 'alive';
   /** What node 7 reads for `ready` (v0.82.0 review): false is a device still
    *  being interviewed, a replacement or one never interviewed. */
   let sevenReady = true;
-  const roster = () => [...(seven === 'gone' ? [] : [{ ...NODE7, status: seven === 'dead' ? 3 : 4, ready: sevenReady }]), NODE8];
+  const roster = () => [...(seven === 'gone' ? [] : [{ ...NODE7, status: SEVEN_STATUS[seven], ready: sevenReady }]), NODE8];
   rosterNodes = roster();
   const zd = await bootedZwaveData(ha, {
     refreshMs: 60_000, routePollMs: 60_000, evidenceSampleMs: 60_000,
@@ -6081,7 +6085,7 @@ async function blinkRig(o: { runnerLagMs?: number; verify?: boolean } = {}) {
       deadSinceMin: n7?.deadSinceMs == null ? null : (n7.deadSinceMs - T0) / MIN };
   };
   /** A roster poll alone, at minute `m` (fractional: the poll cadence is 2 s). */
-  const pollAt = async (m: number, s: 'alive' | 'dead' | 'gone') => {
+  const pollAt = async (m: number, s: SevenReads) => {
     clock = T0 + Math.round(m * MIN);
     seven = s;
     rosterNodes = roster();
@@ -6090,7 +6094,7 @@ async function blinkRig(o: { runnerLagMs?: number; verify?: boolean } = {}) {
   const lag = o.runnerLagMs ?? 0;
   /** One minute: the roster poll, the runner's tick, the engine's tick; with
    *  `runnerLagMs`, the engine's tick, then another poll and the runner's. */
-  const step = async (m: number, s: 'alive' | 'dead' | 'gone') => {
+  const step = async (m: number, s: SevenReads) => {
     await pollAt(m, s);
     if (lag > 0) {
       priv.runEngine(clock);
@@ -8067,6 +8071,8 @@ test('the recommendation sensor keeps a summons\' date on the engine tick that r
   // quiet-node, later by the quiet-node's whole head start.
   // Round 37: off the roster for an engine tick or more first, the node-down
   // was not among the symptoms shown, and the date moved all the same.
+  // Round 38: one engine tick kept it, and production runs six for each of
+  // auto-ping's (10 s and 60 s): the date moved from the second.
   for (const gap of [0, 1, 3]) {
     const r = await blinkRig({ runnerLagMs: 30_000 });
     const what = `${gap} minutes off the roster`;
@@ -8080,12 +8086,16 @@ test('the recommendation sensor keeps a summons\' date on the engine tick that r
       r.priv.runEngine(r.now());
       assert.deepEqual(r.zd.symptoms(), [], 'fixture guard: the node-down ended');
       assert.deepEqual(r.rec(), on, what);
-      await r.pollAt(m + 0.5, 'alive');
+      for (let s = 10; s <= 50; s += 10) {
+        await r.pollAt(m + s / 60, 'alive');
+        r.priv.runEngine(r.now());
+        assert.deepEqual(r.rec(), on, `${what}, ${s} s after`);
+      }
+      await r.pollAt(m + 55 / 60, 'alive');
       r.ap.tick();
       assert.equal(r.rec().state, 'none', what);
-      assert.equal(r.zd.nodeDownSince(7), r.T0 + 6 * 60_000, 'kept for the one engine tick');
-      r.priv.runEngine(r.now() + 30_000);
-      assert.equal(r.zd.nodeDownSince(7), null, what);
+      r.priv.runEngine(r.now() + 5_000);
+      assert.equal(r.zd.nodeDownSince(7), null, `${what}: not kept past the summons`);
     } finally { r.done(); }
   }
   // Served with a hand-over's start, it keeps that one, and no other kind's nor
@@ -8428,5 +8438,259 @@ test('ENGINE does not call an empty ledger healthy while auto-ping holds a summo
     const as = (over: object) => ({ ...r.d, autoPingState: () => { const s = r.d.autoPingState()!; return { ...s, nodes: s.nodes.map((n) => ({ ...n, gaveUp: false, ...over })) }; } }) as DataProvider;
     assert.deepEqual(rows(as({ launchGaveUp: true })), plain);
     assert.match(rows(as({}))[2]!, /healthy steady state/);
+  } finally { r.done(); }
+});
+
+/* ── v0.82.0 review, round 38 ─────────────────────────────────────────── */
+
+test('a summons keeps the date it was served with on every engine tick until auto-ping drops it: a hand-over\'s start, a give-up on launches that never left, and through the eviction (v0.82.0 review)', async () => {
+  // At 10 s and 60 s the hand-over's start was lost from the second engine
+  // tick, and an evicted node's from the first: `since` moved by hours.
+  for (const [what, handed, unsent, evict] of [['a hand-over', true, false, false], ['a launch give-up', true, true, false], ['an eviction', true, false, true], ['an eviction, no hand-over', false, false, true]] as const) {
+    const r = await blinkRig({ runnerLagMs: 30_000 });
+    try {
+      for (let m = 0; m < 60; m++) await r.step(m, m < 6 ? 'alive' : 'dead');
+      const e = (r.zd as unknown as { symptomState: Map<string, { since: number; handedSince?: number }> }).symptomState.get('7:node-down')!;
+      if (handed) e.handedSince = r.T0 - 3 * 3_600_000;
+      if (unsent) r.zd.setAutoPingSnapshot(() => { const s = r.ap.snapshot(); return { ...s, nodes: s.nodes.map((n) => ({ ...n, gaveUp: false, launchGaveUp: n.gaveUp })) }; });
+      r.priv.runEngine(r.now());
+      const want = new Date(e.handedSince ?? e.since).toISOString();
+      const served = () => { const { state, since } = r.rec(); return [state, since]; };
+      assert.deepEqual(served(), ['summons', want], `${what}: fixture guard`);
+      let m = 60;
+      if (evict) { for (; m < 65; m++) await r.step(m, 'gone'); }
+      for (let s = 10; s <= 50; s += 10) {
+        await r.pollAt(m + s / 60, evict ? 'gone' : 'alive');
+        r.priv.runEngine(r.now());
+        assert.deepEqual(served(), ['summons', want], `${what}, ${s} s after`);
+      }
+      assert.equal(r.evicted(), evict, `${what}: fixture guard`);
+      r.ap.tick();
+      assert.equal(r.rec().state, 'none', what);
+    } finally { r.done(); }
+  }
+  // A node-down raised again while the summons of the last one stands is dated
+  // from its own dwell, from the tick that raises it.
+  const q = await blinkRig();
+  try {
+    const own = q.zd as unknown as { symptomState: Map<string, Record<string, unknown>>; endedDownSince: Map<number, number> };
+    own.endedDownSince.set(7, 2000);
+    assert.equal(q.zd.nodeDownSince(7), 2000);
+    own.symptomState.set('7:node-down', { since: 5000, lastSeen: 6000 });
+    assert.equal(q.zd.nodeDownSince(7), 2000, 'still arming');
+    own.symptomState.set('7:node-down', { since: 5000, lastSeen: 6000, latched: true });
+    assert.equal(q.zd.nodeDownSince(7), 5000);
+  } finally { q.done(); }
+});
+
+/** A blink rig's minute over the real evidence store: node 7 on the roster
+ *  sends and has answered five frames more. */
+const feeding = (r: Awaited<ReturnType<typeof blinkRig>>) => {
+  const own = r.zd as unknown as { statsByNode: Map<number, unknown>; sampleEvidence: () => void };
+  let tx = 100;
+  return async (m: number, reads: SevenReads): Promise<void> => {
+    await r.step(m, reads);
+    if (reads !== 'gone') {
+      tx += 5;
+      own.statsByNode.set(7, { rtt: 30, rssi: -60, lwr: null, nlwr: null, commandsTX: tx, commandsRX: tx, commandsDroppedTX: 0, commandsDroppedRX: 0, timeoutResponse: 0, lastSeen: r.now() });
+    }
+    own.sampleEvidence();
+  };
+};
+
+/** Node 7 in a blink rig over the real evidence store. `reads` is what each minute's poll finds; it comes back
+ *  from its gap not ready unless `same`, and is ready 14 minutes on. With
+ *  `ping`, it is pinged a minute after its dead-flap episode opened. Returns
+ *  the episode's marks as it opened, and how it closed. */
+async function flapRun(o: { reads: (m: number) => SevenReads; gapAt: number; same?: boolean; ping?: boolean; gapWhenConfirming?: boolean }) {
+  const r = await blinkRig();
+  try {
+    const go = feeding(r);
+    const ep = () => r.zd.openEpisodes()?.find((e) => e.nodeId === 7 && e.kind === 'dead-flap');
+    let gap = o.gapWhenConfirming ? Infinity : o.gapAt;
+    let opened: { m: number; confounded: boolean } | null = null;
+    let pinged = false;
+    for (let m = 0; m <= 60; m++) {
+      if (gap === Infinity && ep()?.confirming) gap = m;
+      if (m === gap + 1 && !o.same) r.setReady(false);
+      if (m === gap + 15) r.setReady(true);
+      await go(m, m === gap ? 'gone' : o.reads(m));
+      const now = ep();
+      if (now && opened == null) opened = { m, confounded: now.confounded === true };
+      if (o.ping && !pinged && opened != null && m > opened.m) {
+        pinged = true;
+        const at = r.now();
+        r.zd.noteActionLaunched('ping', 7, 'you', at, true);
+        r.zd.noteActionSettled('ping', 7, 'you', at, at);
+        r.zd.recordActionOutcome('ping', 7, true, undefined, 'you', at, true);
+      }
+    }
+    const closed = r.zd.events().filter((e) => e.nodeId === 7 && /^dead-flap closed /.test(e.text)).map((e) => e.text);
+    assert.equal(closed.length, 1, 'fixture guard: one episode');
+    return { opened: opened!, gap, line: closed[0].replace(/^(dead-flap closed \S+).*?( \(confounded\))?( after ping \(you\)| \(no action\)).*$/, '$1$2$3'),
+      arms: [r.zd.efficacyFor('dead-flap', 'ping')?.n ?? 0, r.zd.controlArm('dead-flap')?.n ?? 0].map(Math.round), confounded: r.zd.confoundedCount('dead-flap') };
+  } finally { r.done(); }
+}
+
+test('an episode that opens on the replacement from the failed device\'s flaps feeds neither arm either, nor does one the gap found in its confirmation window (v0.82.0 review)', async () => {
+  // Round 38: only the episodes open at the return were marked. A breach the
+  // failed device began matures on the replacement a tick or more after it.
+  const flap = (m: number): SevenReads => (m % 2 === 0 ? 'alive' : 'dead');
+  for (const ping of [true, false]) {
+    const line = `dead-flap closed improved (confounded)${ping ? ' after ping (you)' : ' (no action)'}`;
+    for (const gapAt of [4, 6, 8]) {
+      const got = await flapRun({ reads: (m) => (m < gapAt ? flap(m) : 'alive'), gapAt, ping });
+      assert.ok(got.opened.m > gapAt, `gap at ${gapAt}: fixture guard, opened at ${got.opened.m}`);
+      assert.deepEqual([got.line, got.arms, got.confounded], [line, [0, 0], 1], `gap at ${gapAt}, ${ping ? 'pinged' : 'left alone'}`);
+      // Control: the same device back from the same blink.
+      const same = await flapRun({ reads: (m) => (m < gapAt ? flap(m) : 'alive'), gapAt, ping, same: true });
+      assert.deepEqual([same.line, same.arms, same.confounded], [line.replace(' (confounded)', ''), ping ? [1, 0] : [0, 1], 0], `the same device, gap at ${gapAt}`);
+    }
+  }
+  // The breach starts at the return itself: two deaths before the gap, the
+  // third crossing the replacement's first Alive reading.
+  const late = await flapRun({ reads: (m) => (m >= 1 && m <= 8 || m === 10 ? 'dead' : 'alive'), gapAt: 11 });
+  assert.ok(late.opened.m >= 16, `fixture guard: opened at ${late.opened.m}`);
+  assert.deepEqual([late.line, late.arms, late.confounded], ['dead-flap closed improved (confounded) (no action)', [0, 0], 1]);
+  // The symptom ended on the failed device; half the window that scores it is
+  // the replacement's.
+  const confirming = await flapRun({ reads: (m) => (m < 16 ? flap(m) : 'alive'), gapAt: 0, gapWhenConfirming: true });
+  assert.ok(confirming.gap > 16 && confirming.gap < 60, `fixture guard: the gap at ${confirming.gap}`);
+  assert.deepEqual([confirming.line, confirming.arms, confirming.confounded], ['dead-flap closed improved (confounded) (no action)', [0, 0], 1]);
+});
+
+test('a breach is a failed device\'s for the longest window a detector reads after another device came on the id, and no longer; an eviction, a device swap and a home-id change end it (v0.82.0 review)', async () => {
+  // dead-flap shown at its fifth minute: the open is judged on the dwell's
+  // start, not on the tick it opens.
+  const flapping = async (r: Awaited<ReturnType<typeof blinkRig>>, from: number) => {
+    const own = r.zd as unknown as { symptomState: Map<string, { since: number }> };
+    const go = feeding(r);
+    for (let m = from; m < from + 20; m++) {
+      await go(m, m % 2 === 0 ? 'alive' : 'dead');
+      const e = r.zd.openEpisodes()?.find((x) => x.nodeId === 7 && x.kind === 'dead-flap');
+      if (e) return { since: (own.symptomState.get('7:dead-flap')!.since - r.T0) / 60_000, confounded: e.confounded === true };
+    }
+    assert.fail('fixture guard: no episode');
+  };
+  for (const [ago, marked] of [[30, true], [31, false]] as const) {
+    const first = await blinkRig();
+    let since = 0;
+    try { await first.step(0, 'alive'); since = (await flapping(first, 1)).since; } finally { first.done(); }
+    const r = await blinkRig();
+    try {
+      await r.step(0, 'alive');
+      (r.zd as unknown as { otherDeviceAt: Map<number, number> }).otherDeviceAt.set(7, r.T0 + (since - ago) * 60_000);
+      (r.zd as unknown as { otherDeviceAt: Map<number, number> }).otherDeviceAt.set(8, r.T0 + since * 60_000);
+      assert.deepEqual(await flapping(r, 1), { since, confounded: marked }, `${ago} minutes`);
+    } finally { r.done(); }
+  }
+  for (const how of ['an eviction', 'a device swap', 'a home-id change'] as const) {
+    const r = await blinkRig();
+    try {
+      const own = r.zd as unknown as { otherDeviceAt: Map<number, number>; forgetSwappedDevice: (id: number, now: number) => void };
+      await r.step(0, 'alive');
+      await r.step(1, 'gone');
+      r.setReady(false);
+      await r.step(2, 'alive');
+      assert.deepEqual([...own.otherDeviceAt], [[7, r.T0 + 2 * 60_000]], `${how}: fixture guard`);
+      let m = 3;
+      if (how === 'a device swap') own.forgetSwappedDevice(7, r.now());
+      else if (how === 'an eviction') { for (; m <= 9; m++) await r.step(m, 'gone'); assert.equal(r.evicted(), true); r.relisten(); }
+      else { homeOverride = HOME + 1; await r.pollAt(m, 'gone'); }
+      assert.equal(own.otherDeviceAt.size, 0, how);
+      if (how === 'a home-id change') continue;
+      r.setReady(true);
+      if (m % 2 === 1) m++;
+      assert.equal((await flapping(r, m)).confounded, false, `${how}: the device on the id now is judged on its own flaps`);
+    } finally { r.done(); }
+  }
+});
+
+test('the operator\'s removal makes the id another device\'s: the episodes open on it feed neither arm, whether or not a poll saw the gap (v0.82.0 review)', async () => {
+  // The failed device's episode was scored on the replacement's health where no
+  // poll saw the gap, and where the failed one had never been interviewed.
+  for (const [what, ready, gap, back, marked] of [
+    ['no poll saw the gap', true, false, 'alive', true],
+    ['no poll saw the gap: Unknown', true, false, 'unknown', true],
+    ['a poll that still lists the failed node', true, false, 'dead', false],
+    ['never interviewed, back Dead', false, true, 'dead', true],
+  ] as const) {
+    const r = await blinkRig();
+    try {
+      const oc = (r.zd as unknown as { outcomes: { open: (id: number | null, kind: string, now: number, before: unknown) => unknown } }).outcomes;
+      r.setReady(ready);
+      await r.pollAt(0, 'dead');
+      for (const id of [7, 8]) oc.open(id, 'dead-flap', r.now(), null);
+      r.zd.noteNodeRemoved(7);
+      if (gap) await r.pollAt(1, 'gone');
+      await r.pollAt(2, back);
+      assert.deepEqual(r.zd.openEpisodes()!.filter((e) => e.confounded === true).map((e) => e.nodeId), marked ? [7] : [], what);
+      assert.equal((r.zd as unknown as { otherDeviceAt: Map<number, number> }).otherDeviceAt.has(7), marked, what);
+    } finally { r.done(); }
+  }
+});
+
+test('a removal is served by the first poll that reads the id anything but Dead, an Unknown or Asleep one included, and never twice (v0.82.0 review)', async () => {
+  const up = { ...GAVE_UP };
+  for (const first of ['unknown', 'asleep'] as const) {
+    const r = await blinkRig();
+    try {
+      for (let m = 0; m < 60; m++) await r.step(m, m < 6 ? 'alive' : 'dead');
+      r.zd.noteNodeRemoved(7);
+      await r.step(60, first);
+      for (let m = 61; m <= 130; m++) await r.step(m, 'dead');
+      const had = { ...up, deadSinceMin: r.read().deadSinceMin };
+      assert.deepEqual(r.read(), had, `${first}: fixture guard, given up again`);
+      assert.deepEqual(await r.step(131, 'gone'), had, first);
+      assert.deepEqual(await r.step(132, 'dead'), had, first);
+    } finally { r.done(); }
+  }
+  // The next device on the id is Dead at every poll, so nothing but the first
+  // miss can serve the mark: served again, or noted once the node was evicted,
+  // it made a departure of that device's first blink.
+  for (const [what, before] of [['noted before the first poll without the node', true], ['noted after the eviction', false]] as const) {
+    const r = await blinkRig();
+    try {
+      for (let m = 0; m < 60; m++) await r.step(m, m < 6 ? 'alive' : 'dead');
+      if (before) r.zd.noteNodeRemoved(7);
+      const back = before ? 63 : 68;
+      for (let m = 60; m < back; m++) await r.step(m, 'gone');
+      if (!before) { assert.equal(r.evicted(), true); r.zd.noteNodeRemoved(7); r.relisten(); }
+      for (let m = back; m <= 135; m++) await r.step(m, 'dead');
+      const had = { ...up, deadSinceMin: r.read().deadSinceMin };
+      assert.deepEqual(r.read(), had, `${what}: fixture guard, given up again`);
+      assert.deepEqual(await r.step(136, 'gone'), had, what);
+      assert.deepEqual(await r.step(137, 'dead'), had, what);
+    } finally { r.done(); }
+  }
+});
+
+test('an action sent once the symptom has already gone is not credited with its end: the engine tells the ledger which episodes are confirming (v0.82.0 review)', async () => {
+  const r = await unjudgedRig();
+  try {
+    let sent = false;
+    for (let m = 9; m <= 60; m++) {
+      if (m === 12) r.bad.delete(5);
+      r.tick(m);
+      if (!sent && r.episode('5:return-path-degraded')?.confirming) { r.act('ping', m, m); sent = true; }
+    }
+    assert.equal(sent, true, 'fixture guard');
+    assert.equal(r.closed().length, 1);
+    assert.match(r.closed()[0], /\(confounded\) \(no action\)/);
+    assert.equal(r.zd.efficacyFor('return-path-degraded', 'ping')?.n ?? 0, 0);
+  } finally { r.done(); }
+});
+
+test('ENGINE says a kept row is off the roster at 80 columns when auto-ping has filed its node as talking too (v0.82.0 review)', async () => {
+  // The stale-flag bit of a node heard just before it died came first, and the
+  // reason for the row fell into the `+N` count under a header that read `dead 0`.
+  const r = await blinkRig();
+  try {
+    for (let m = 0; m < 60; m++) await r.step(m, m < 6 ? 'alive' : 'dead');
+    for (const m of [60, 61, 62, 63]) await r.step(m, 'gone');
+    const d = { ...r.d, autoPingState: () => { const s = r.d.autoPingState()!; return { ...s, nodes: s.nodes.map((n) => ({ ...n, talkingWhileDead: true })) }; } } as DataProvider;
+    const row = (cols: number) => blinkScreen({ ...r, d }, 'engine', cols).find((l) => /^ {2}#7 /.test(l));
+    assert.equal(row(80), '  #7 Node Seven  GAVE UP — needs a human · off the roster 3m · +4');
+    assert.equal(row(120), '  #7 Node Seven  GAVE UP — needs a human · off the roster 3m · reads Dead but TALKING — stale flag · DEAD 57m · +2');
   } finally { r.done(); }
 });

@@ -703,10 +703,12 @@ test('EDGE-CLUSTER: a mesh-wide event SUPPRESSES the cluster (mesh owns the stor
  *  0 %; `nak` serial NAKs a minute (none at 0). */
 const SUP_IDS = [2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14];
 const supNodes = (): NodeSnapshot[] => [node(1), ...SUP_IDS.map((i) => node(i, { stats: st([2, 3, 4].includes(i) ? [10] : []) }))];
+const nakCtrl = (now: number, nak: number) =>
+  (nak > 0 ? { ctrl: Array.from({ length: 10 }, (_, m) => ({ t: now - m * MIN, dMsgTx: 100, dMsgDroppedTx: 0, dNak: nak, dCan: 0, dTimeoutAck: 0, dTimeoutResponse: 0, fresh: true, bg0: null, bg1: null, bg2: null, bg3: null })) } : {});
 const supInput = (now: number, bad: number[], nak = 0): DetectInput => input({
   nodes: supNodes(),
   recent: new Map(SUP_IDS.map((i) => [i, window(now, 12, bad.includes(i) ? BAD : OK)] as [number, EvidenceSample[]])),
-  ...(nak > 0 ? { ctrl: Array.from({ length: 10 }, (_, m) => ({ t: now - m * MIN, dMsgTx: 100, dMsgDroppedTx: 0, dNak: nak, dCan: 0, dTimeoutAck: 0, dTimeoutResponse: 0, fresh: true, bg0: null, bg1: null, bg2: null, bg3: null })) } : {}),
+  ...nakCtrl(now, nak),
   now,
 });
 const kindsOf = (out: Symptom[]) => out.map((s) => s.kind).filter((k) => k === 'edge-cluster' || k === 'mesh-interference' || k === 'controller-degraded');
@@ -996,6 +998,20 @@ test('MESH: on the tick controller-degraded ends a held mesh-interference is jud
     const state = held();
     const told: string[] = [];
     const out = at(state, [5, 6, 7, 8, 9], told);
+    assert.equal(out.find((s) => s.kind === 'mesh-interference')?.sinceMs, T);
+    assert.deepEqual(told, []);
+  }
+  // 7 of 20: exactly the raise line (35 %) is at it.
+  {
+    const ids = Array.from({ length: 20 }, (_, i) => i + 2);
+    const of20 = (m: number, nak = 0): DetectInput => input({ nodes: [node(1), ...ids.map((i) => node(i, { stats: st([]) }))],
+      recent: new Map(ids.map((i) => [i, window(T + m * MIN, 12, i <= 8 ? BAD : OK)] as [number, EvidenceSample[]])), ...nakCtrl(T + m * MIN, nak), now: T + m * MIN });
+    const state: SymptomState = new Map();
+    for (let m = 0; m <= 5; m++) detectSymptoms(of20(m), state);
+    for (let m = 6; m <= 11; m++) detectSymptoms(of20(m, 2), state);
+    assert.equal(state.get('mesh:mesh-interference')?.held, true, 'fixture guard: held at 7 of 20');
+    const told: string[] = [];
+    const out = detectSymptoms({ ...of20(12), heldExpired: (k) => { told.push(k); } }, state);
     assert.equal(out.find((s) => s.kind === 'mesh-interference')?.sinceMs, T);
     assert.deepEqual(told, []);
   }
