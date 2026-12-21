@@ -623,12 +623,14 @@ required status check. Every job, CodeQL included, runs on a pinned
   from the code, `AMBIGUOUS` is an anchor that matches more than one site (so the
   mutation would land on a site nobody chose), `INVALID` is a mutant that does
   not compile — a broken build makes every test fail to load, so counting it as a
-  kill would prove nothing — and `RELABEL` is a mutant still marked equivalent
-  that the suite now kills, so its label is stale. All five fail the run; an
-  anchor pre-flight rejects `MISSING` and `AMBIGUOUS` before any mutant runs,
-  and the same pre-flight rejects `UNMAPPED` — a test name a mutant or
+  kill would prove nothing — `HUNG` is a mutant whose tests had to be stopped
+  after 15 minutes, which is no verdict, and `RELABEL` is a mutant still marked
+  equivalent that the suite now kills, so its label is stale. All six fail the
+  run; an anchor pre-flight rejects `MISSING` and `AMBIGUOUS` before any mutant
+  runs, and the same pre-flight rejects `UNMAPPED` — a test name a mutant or
   `SOURCE_TESTS` writes down that has no test file, which the targeted run
-  would otherwise drop without a word.
+  would otherwise drop without a word — and `DUPLICATE`, two entries that make
+  the same edit.
   It also checks the suite is green before it starts (on an already-red tree
   every mutant would falsely report `killed`) and refuses to run twice at once.
 - The browser console (`/console`) vendors xterm.js from `node_modules` — no CDN,

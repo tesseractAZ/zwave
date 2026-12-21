@@ -922,7 +922,8 @@ what each run proved, rather than listed per release.
 | the machine-readable boundary (v0.57, v0.65–v0.68) | engine conclusions as HA entities + enriched `/api/health`, from one shared builder; a blind statistics feed raises `degraded` (v0.65); a `published_at` heartbeat so a stopped publisher can be told apart from a healthy mesh (v0.66); `detectors_unmeasured` beside `detectors_ready` (v0.67); route failures as a fifth entity (v0.68) | what the engine concludes is reachable by something other than a person at a terminal |
 
 The verification gate grew with them: **mutation coverage** (`zwave_tui/server/scripts/mutation-check.mjs`)
-is now the release gate, with `MISSING`, `AMBIGUOUS`, `INVALID` and `RELABEL`
-(a mutant still marked equivalent that the suite now kills) all counted as
-failures and a pre-flight that refuses to run over a stale anchor or over a
-test name with no test file (`UNMAPPED`).
+is now the release gate, with `MISSING`, `AMBIGUOUS`, `INVALID`, `HUNG` (its
+tests were stopped after 15 minutes) and `RELABEL` (a mutant still marked
+equivalent that the suite now kills) all counted as failures and a pre-flight
+that refuses to run over a stale anchor, over a test name with no test file
+(`UNMAPPED`) or over two entries that make the same edit (`DUPLICATE`).

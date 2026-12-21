@@ -195,8 +195,9 @@ time, larger than anything in the phase table above.
 > child's CPU is charged to nobody. That is exactly why the `time -l` line above
 > is quoted beside it — the two together are what make the refutation safe.
 
-`SURVIVED`, `MISSING`, `AMBIGUOUS`, `INVALID` and `RELABEL` (a mutant still
-marked `equivalent` that the suite now kills) are all failures. An anchor
+`SURVIVED`, `MISSING`, `AMBIGUOUS`, `INVALID`, `HUNG` (its tests were stopped
+after 15 minutes) and `RELABEL` (a mutant still marked `equivalent` that the
+suite now kills) are all failures. An anchor
 pre-flight checks every mutant's target text against its file before any
 *mutant's* tests run — it runs after the baseline, so a stale entry costs the
 baseline (~14 s) rather than a full run (~43 minutes; 2596 s in the v0.71.0

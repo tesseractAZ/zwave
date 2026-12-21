@@ -14285,6 +14285,10 @@ prof.tscMs = 0; prof.tscN = 0; // charged to the baseline, not the per-mutant lo
 const baseT1 = Date.now();
 phaseBucket = 'full';
 const baselineRed = testsFail(allTestFiles());
+if (hung) {
+  console.log(`THE SUITE DID NOT END in ${TEST_LIMIT_MS / 60_000} minutes: a test waits with no limit, or failed with a timer or a server still open.`);
+  process.exit(2);
+}
 if (baselineRed != null) {
   // Name the files that failed, so a red baseline (a flake included) can be traced.
   console.log('SUITE IS ALREADY RED — every mutant would falsely report "killed".');
@@ -14409,7 +14413,8 @@ const restore = () => {
   if (bad.length) {
     console.log(`\nPre-flight failed (${bad.length} problem${bad.length === 1 ? '' : 's'} across ${run.length} mutants):`);
     for (const b of bad) console.log(`  ${b}`);
-    console.log('\nEvery anchor must match its file EXACTLY once, and every test a mutant names must exist.');
+    console.log('\nEvery anchor must match its file EXACTLY once, every test a mutant names must');
+    console.log('exist, and no two entries may make the same edit.');
     console.log('Fix these before running;');
     console.log('a run that skips mutants publishes a count it did not earn.\n');
     process.exit(2);
@@ -14460,7 +14465,7 @@ for (const m of run) {
         phaseBucket = 'targeted';
         red = caught != null;
         stuck = red && hung;
-        if (red && fast.length > 0) {
+        if (red && !stuck && fast.length > 0) {
           missedBy = { tried: fast.map((f) => basename(f, '.test.ts')).join(', '), caughtBy: caught.join(', ') };
         }
       }

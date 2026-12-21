@@ -199,6 +199,10 @@ function pushStats(ha: FakeHa, ev: Record<string, unknown>): void {
   for (const h of ha.handlers.get('zwave_js/subscribe_node_statistics') ?? []) h(ev as never);
 }
 
+/** Set once a boot has failed: the next one waits briefly, so a fault that
+ *  breaks every boot fails this file in about a minute, not in twenty. */
+let bootFailed = false;
+
 async function bootedZwaveData(ha: FakeHa, extra: Record<string, unknown> = {}): Promise<ZwaveData> {
   const zd = createZwaveData({
     client: ha, entryId: ENTRY, refreshMs: 60_000, routePollMs: 60_000,
@@ -210,8 +214,8 @@ async function bootedZwaveData(ha: FakeHa, extra: Record<string, unknown> = {}):
   // The caller has no handle to stop yet: a wait that fails stops it here, or
   // its timers keep the test file running for ever (v0.82.0 review).
   try {
-    await waitFor(() => (ha.subCount.get('zwave_js/subscribe_node_statistics') ?? 0) >= 1);
-  } catch (err) { zd.stop(); throw err; }
+    await waitFor(() => (ha.subCount.get('zwave_js/subscribe_node_statistics') ?? 0) >= 1, bootFailed ? 250 : 5000);
+  } catch (err) { bootFailed = true; zd.stop(); throw err; }
   return zd;
 }
 
@@ -385,8 +389,9 @@ test('s2WindowKnown: S2 counts only when the lane was watched since before the w
 
 const s2Line = (nodeId: number) => ({ source: 'driver', event: 'logging', level: 'info', message: 'failed to decode the message, retrying with SPAN extension...', context: { source: 'controller', type: 'node', nodeId, direction: 'none' } });
 
-test('a live S2 lane: a node\'s first sample is UNKNOWN, a watched window counts, and gaps reach the archive callback (v0.76.0)', async () => {
+test('a live S2 lane: a node\'s first sample is UNKNOWN, a watched window counts, and gaps reach the archive callback (v0.76.0)', async (t) => {
   const srv = await mockServer();
+  t.after(() => srv.close());
   const ha = fakeHa();
   const dir = mkdtempSync(join(tmpdir(), 'zwtui-s2w-'));
   const gaps: string[] = [];
@@ -411,8 +416,9 @@ test('a live S2 lane: a node\'s first sample is UNKNOWN, a watched window counts
   }
 });
 
-test('a node the driver log\'s node filter leaves out records UNKNOWN S2, never 0 (v0.76.0)', async () => {
+test('a node the driver log\'s node filter leaves out records UNKNOWN S2, never 0 (v0.76.0)', async (t) => {
   const srv = await mockServer({ nodeFilter: [6] });
+  t.after(() => srv.close());
   const ha = fakeHa();
   const dir = mkdtempSync(join(tmpdir(), 'zwtui-s2f-'));
   const gaps: string[] = [];
@@ -433,8 +439,9 @@ test('a node the driver log\'s node filter leaves out records UNKNOWN S2, never 
   }
 });
 
-test('a node-filter change starts a new S2 window, and a stretch below info reads unknown — at the data layer (v0.76.0 review)', async () => {
+test('a node-filter change starts a new S2 window, and a stretch below info reads unknown — at the data layer (v0.76.0 review)', async (t) => {
   const srv = await mockServer({ logLevel: 'info' });
+  t.after(() => srv.close());
   const ha = fakeHa();
   const dir = mkdtempSync(join(tmpdir(), 'zwtui-s2c-'));
   const gaps: string[] = [];
@@ -2442,13 +2449,14 @@ test('the re-arm REPLAY after a driver restart carries lastSeen, it does not res
   }
 });
 
-test('the driver-WS readings reach the engine through zwaveData, not only the client (v0.65.0 review)', async () => {
+test('the driver-WS readings reach the engine through zwaveData, not only the client (v0.65.0 review)', async (t) => {
   // The producer side of both v0.65.0 driver-WS readings had no test at all:
   // deleting `driverWsConnAt = Date.now()` from the handshake callback, or
   // returning null from either accessor, left the whole suite green. The
   // consumers were pinned with injected stubs, which prove the consumer and
   // nothing about the wiring — the "wire it to the production bridge" hole.
   const srv = await mockServer();          // homeId matches HOME, so the guard passes
+  t.after(() => srv.close());
   const ha = fakeHa();
   const zd = await bootedZwaveData(ha, { refreshMs: 60, driverWsUrl: srv.url });
   try {
@@ -2476,7 +2484,7 @@ test('the driver-WS readings reach the engine through zwaveData, not only the cl
   }
 });
 
-test('a sleeper\'s declared interval crosses the production hop into the missed-report watch (v0.73.0)', async () => {
+test('a sleeper\'s declared interval crosses the production hop into the missed-report watch (v0.73.0)', async (t) => {
   // Injected stubs prove the consumer, never the wiring: the dump's
   // declaration must reach sleeperWatches() through the real callback.
   const seen = new Date(Date.now() - 10 * 60_000).toISOString();
@@ -2484,6 +2492,7 @@ test('a sleeper\'s declared interval crosses the production hop into the missed-
     nodeId: 7, isListening: false, isFrequentListening: true, statistics: { lastSeen: seen },
     values: [{ commandClass: 112, endpoint: 0, property: 1, value: 70, metadata: { label: 'Heartbeat Interval', unit: 'minutes' } }],
   }] });
+  t.after(() => srv.close());
   const ha = fakeHa();
   const zd = await bootedZwaveData(ha, { refreshMs: 60, driverWsUrl: srv.url });
   let closed = false;
