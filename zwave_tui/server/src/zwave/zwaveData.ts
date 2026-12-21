@@ -1435,6 +1435,9 @@ class ZwaveDataImpl implements ZwaveData {
   private readonly uptimeMs: () => number;
   /** Node status from the previous poll — diffed to log alive/dead/wake events. */
   private prevStatus = new Map<number, NodeStatus>();
+  /** Node name as the roster last listed it (v0.82.0 review), kept as long as
+   *  `prevStatus` is. See `nodeName`. */
+  private readonly rosterName = new Map<number, string>();
   /** Event + command log ring (newest first), consumed by the Log screen. */
   private logRing: LogEvent[] = [];
   /** Monotonic event-id source (see pushEvent). Session-scoped; resets on boot. */
@@ -2241,8 +2244,10 @@ class ZwaveDataImpl implements ZwaveData {
       }
       // …and from the start too when the id became another device's (v0.82.0
       // review, `noteOtherDevice`) since the breach began, or within the longest
-      // window a detector reads (s2-desync's, a quiet weak-signal's) before it:
-      // the samples that raised it may be the failed device's.
+      // window of samples a scored detector reads (s2-desync's, a quiet
+      // weak-signal's) before it: the samples that raised it may be the failed
+      // device's. A rate-fallback's run has no window, so one that begins later
+      // on the failed device's 100k reading is not marked (DOCS §9.2).
       if (s.nodeId != null) {
         const other = this.otherDeviceAt.get(s.nodeId);
         if (other != null && since - other <= WEAK_EVENT_LOOKBACK_MS) oc.markConfounded(s.nodeId, s.kind);
@@ -3104,13 +3109,16 @@ class ZwaveDataImpl implements ZwaveData {
   }
 
   /** A node's name (v0.82.0 review): the roster's; for a node off the roster
-   *  that the data layer still holds (not yet evicted), the name the roster
-   *  gave it, from its registry device, as buildNode does; else null. */
+   *  that the data layer still holds (not yet evicted), its registry device's,
+   *  as buildNode does, so a rename shows; the name the roster last gave it
+   *  once Home Assistant lists no device for it (it deletes the device of a
+   *  node excluded, and any registry load in the eviction dwell then turned
+   *  the name of a kept summons into "Node N"); else null. */
   nodeName(nodeId: number): string | null {
     const on = this.lastNodes.find((n) => n.nodeId === nodeId);
     if (on != null) return on.name;
-    if (!this.prevStatus.has(nodeId)) return null;
-    return this.deviceByNodeId.get(nodeId)?.name ?? `Node ${nodeId}`;
+    const last = this.rosterName.get(nodeId);
+    return last == null ? null : this.deviceByNodeId.get(nodeId)?.name ?? last;
   }
 
   /** M6 interference view — memoized on the ~10s sample cadence. The diurnal
@@ -3632,6 +3640,7 @@ class ZwaveDataImpl implements ZwaveData {
       // statusSubbed gets none: it has no feed for the judge to read.
       if (this.statusSubbed.has(n.nodeId) && !heardSince) this.subStatus.set(n.nodeId, n.status);
       this.prevStatus.set(n.nodeId, n.status);
+      this.rosterName.set(n.nodeId, n.name);
     }
     this.rosterSentSeq = rosterSent;
     // Departed-node eviction (review): a node absent from the roster for 5+
@@ -3853,6 +3862,7 @@ class ZwaveDataImpl implements ZwaveData {
           this.nodeFeedSubs.delete(id);
           this.prevSampleSig.delete(id);
           this.prevStatus.delete(id);
+          this.rosterName.delete(id);
           this.prevReady.delete(id);
           this.missingSince.delete(id);
           this.returnedUnready.delete(id);
@@ -4077,6 +4087,7 @@ class ZwaveDataImpl implements ZwaveData {
         for (const id of this.prevStatus.keys()) this.departedNodes.add(id);
         this.removedNodes.clear();
         this.prevStatus.clear(); // else the first poll logs spurious status transitions
+        this.rosterName.clear();
         // The registry-derived maps (entityIndex/deviceByNodeId/…) are now stale:
         // the new network's entity_ids won't be in entityIndex, so the activity
         // log's value capture would go DARK. Force a full re-discovery + a clean

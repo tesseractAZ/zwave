@@ -312,6 +312,7 @@ test('an outage of the device on a handed-over id is dated from no earlier than 
   assert.equal(at(dead(7, old), dead(7, old)).deadSince.get(7), T + MIN, 'already Dead at the hand-over: from the hand-over');
   assert.equal(at(node(7, { ...old, status: NodeStatus.Unknown }), dead(7, old)).deadSince.get(7), T + MIN, 'Unknown is no sighting');
   assert.equal(at(dead(7, old), dead(7, seen(T + 1.5 * MIN))).deadSince.get(7), T + 1.5 * MIN, 'heard since the hand-over: from its own last word');
+  assert.equal(at(null, dead(7, old)).deadSince.get(7), T + MIN, 'off the roster at the hand-over (an operator\'s removal): from the hand-over all the same');
   assert.equal(at(null, node(7, old)).seenAlive.has(7), true);
   assert.equal(at(null, dead(7, { ...old, isListening: false })).deadSince.has(7), false);
   // The old device was seen alive: its mark goes unless this roster reads the

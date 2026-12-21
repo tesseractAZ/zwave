@@ -1345,7 +1345,8 @@ export function detectSymptoms(input: DetectInput, state: SymptomState): Symptom
       // stepped back must not send it through the dwell again (review: it was
       // withdrawn as "cleared").
       const raised = me?.raised === true;
-      const mw = missedReplyJudged(node, input.coarse(id), now, input.probeAnswerSpanMs ?? PROBE_ANSWER_SPAN_MS, raised);
+      const coarse = input.coarse(id);
+      const mw = missedReplyJudged(node, coarse, now, input.probeAnswerSpanMs ?? PROBE_ANSWER_SPAN_MS, raised);
       if (mw == null) {
         // Cannot judge (sleeping or FLiRS, Dead, listening flag unknown, clock
         // behind; to raise, too few sends or half-hours with a send; raised, none). An arming entry goes after the
@@ -1388,8 +1389,13 @@ export function detectSymptoms(input: DetectInput, state: SymptomState): Symptom
           const times = mw.timeouts === 1 ? 'once' : `${mw.timeouts} times`;
           const halves = mw.missedBuckets === 1 ? 'in one half-hour' : `in ${mw.missedBuckets} separate half-hours`;
           // The span the counts cover: a day only when every half-hour of it
-          // was recorded (a fresh install, a reset store, add-on downtime).
-          const whole = mw.recordedBuckets >= MISSED_REPLY_WINDOW_MS / COARSE_BUCKET_MS;
+          // was recorded (a fresh install, a reset store, add-on downtime). The
+          // open one has no bucket until the node's first sample in it, which
+          // the statistics settle rule can put off by a tick: at a half-hour
+          // boundary a whole day read "47 recorded half-hours" for that tick,
+          // and an onset maturing on it was logged so.
+          const openUnsampled = now - coarse[coarse.length - 1].t0 >= COARSE_BUCKET_MS;
+          const whole = mw.recordedBuckets + (openUnsampled ? 1 : 0) >= MISSED_REPLY_WINDOW_MS / COARSE_BUCKET_MS;
           const rec = mw.recordedBuckets === 1 ? 'one recorded half-hour' : `${mw.recordedBuckets} recorded half-hours`;
           const span = whole ? '24h' : rec;
           const spanText = whole ? 'in the last 24 hours' : `in the ${rec} of the last 24 hours`;

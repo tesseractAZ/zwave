@@ -145,7 +145,7 @@ export interface AutoPingState {
    * and `Unknown` is not evidence the node was up.
    */
   seenAlive: Set<number>;
-  /** When each id was last handed over as gone while on the roster (v0.82.0
+  /** When each id was last handed over as gone, on the roster or off it (v0.82.0
    *  review): an outage of the device on it now began no earlier. Its stats
    *  still carry the old device's `lastSeen`, and a replacement already Dead
    *  was dated from it: past the dwell a minute after it arrived. Never
@@ -1341,6 +1341,8 @@ export function trackEpisodes(state: AutoPingState, nodes: NodeSnapshot[], now: 
   // the id now was seen alive. Without the mark, a death before the next tick
   // (on the sweep this very tick sends it, for one) was dated from the old
   // device's `lastSeen`, and was not booked as the sweep's kill nor held after.
+  // The roster may be a refresh old: on one drained across a home-id change the
+  // reading is the old network's node's, and so is the mark kept.
   const aliveNow = new Set(nodes.filter((n) => isPingCandidate(n) && n.status === NodeStatus.Alive).map((n) => n.nodeId));
   for (const id of [...state.seenAlive]) if (!seen.has(id) && !aliveNow.has(id)) state.seenAlive.delete(id);
   // …and the probe-death mark (v0.64.4), for the same reason.

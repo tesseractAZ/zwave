@@ -99,6 +99,16 @@ test('missed-replies: its counts say "the last 24 hours" only when every half-ho
   assert.deepEqual(short.evidence.map((e) => e.label), ['missed replies (47 recorded half-hours)', 'half-hours with a miss', 'commands received (47 recorded half-hours)']);
   assert.match(short.narrative, /acknowledged 72 of the controller's transmissions in the 47 recorded half-hours of the last 24 hours, but 48 times/);
   assert.doesNotMatch(short.narrative, /in the last 24 hours/);
+  // At a half-hour boundary the oldest half-hour has left the day and the open
+  // one has no bucket until the node's first sample in it, which the settle
+  // rule can put off by a tick: the whole day was recorded all the same.
+  const opens = { ...input(T, {}), now: B0 };
+  const boundary = (...without: number[]) => {
+    const all = ring(...node16(), ...filler(without)).filter((b) => b.t0 < B0);
+    return mr(detectSymptoms({ ...opens, coarse: (id: number) => (id === 16 ? all : []) }, new Map([[KEY, matured()]])));
+  };
+  assert.equal(boundary()?.evidence[0].label, 'missed replies (24h)', 'the open half-hour not sampled yet');
+  assert.equal(boundary(46)?.evidence[0].label, 'missed replies (46 recorded half-hours)', 'a closed one missing');
   // The live shape as the fixture holds it: only its 18 half-hours.
   assert.equal(raises(node16())?.evidence[0].label, 'missed replies (18 recorded half-hours)');
   // A raised one judged on one recorded half-hour.

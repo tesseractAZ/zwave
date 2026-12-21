@@ -64,13 +64,13 @@ instead.
   event, though a mesh event or an edge cluster folds it under itself, as it
   does a return-path symptom, and it raises no summons.
 - Its counts state the span they cover: "in the last 24 hours" and "(24h)"
-  only when the node was sampled in every half-hour of the day; otherwise (a
-  fresh install, a reset, add-on downtime) they read "in the N recorded
-  half-hours of the last 24 hours" and "(N recorded half-hours)". The store
-  keeps every half-hour it sampled in the last day across a restart, quiet
-  ones included. A store written by 0.81.0 or earlier kept only the
-  half-hours that held traffic, so for a day after the upgrade the span
-  counts those.
+  only when the node was sampled in every closed half-hour of the day;
+  otherwise (a fresh install, a reset, add-on downtime) they read "in the N
+  recorded half-hours of the last 24 hours" and "(N recorded half-hours)". The
+  store keeps every half-hour it sampled in the last day across a restart,
+  quiet ones included. A store written by 0.81.0 or earlier kept only the
+  half-hours that held traffic, so for a day after the upgrade the span counts
+  those.
 - REMEDY shows three steps: a power-cycle, then the path, then a re-interview,
   blocked while replies go missing. The power-cycle step's first line is a
   value refresh from the Actions menu: its sends join the card's count at the

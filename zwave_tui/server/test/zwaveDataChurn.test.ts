@@ -70,13 +70,15 @@ const DEV_ID = 'dev-7';
 let entityRegistry: Array<Record<string, unknown>> | null = null;
 /** More rows for get_states (v0.72.0) — the owner's pause toggle. Reset in finally. */
 let extraStates: Array<Record<string, unknown>> = [];
+/** The device registry Home Assistant lists, when not node 7's device alone. */
+let deviceRegistry: Array<Record<string, unknown>> | null = null;
 
 function cannedResult(cmd: Record<string, unknown>): unknown {
   switch (cmd.type) {
     case 'config_entries/get':
       return [{ entry_id: ENTRY, domain: 'zwave_js', state: 'loaded', title: 'Z-Wave JS' }];
     case 'config/device_registry/list':
-      return [{ id: DEV_ID, identifiers: [['zwave_js', `${HOME}-7`]], name: 'Node Seven', manufacturer: 'T', model: 'M', area_id: null }];
+      return deviceRegistry ?? [{ id: DEV_ID, identifiers: [['zwave_js', `${HOME}-7`]], name: 'Node Seven', manufacturer: 'T', model: 'M', area_id: null }];
     case 'config/entity_registry/list':
       return entityRegistry ?? [{ entity_id: 'switch.node_seven', device_id: DEV_ID, disabled_by: null, platform: 'zwave_js', original_name: 'Node Seven Switch' }];
     case 'get_states':
@@ -6030,7 +6032,9 @@ async function blinkRig(o: { runnerLagMs?: number; verify?: boolean } = {}) {
   /** What node 7 reads for `ready` (v0.82.0 review): false is a device still
    *  being interviewed, a replacement or one never interviewed. */
   let sevenReady = true;
-  const roster = () => [...(seven === 'gone' ? [] : [{ ...NODE7, status: SEVEN_STATUS[seven], ready: sevenReady }]), NODE8];
+  /** A node included while the rig runs. */
+  let nine = false;
+  const roster = () => [...(seven === 'gone' ? [] : [{ ...NODE7, status: SEVEN_STATUS[seven], ready: sevenReady }]), NODE8, ...(nine ? [{ ...NODE8, node_id: 9, ready: false }] : [])];
   rosterNodes = roster();
   const zd = await bootedZwaveData(ha, {
     refreshMs: 60_000, routePollMs: 60_000, evidenceSampleMs: 60_000,
@@ -6070,7 +6074,7 @@ async function blinkRig(o: { runnerLagMs?: number; verify?: boolean } = {}) {
   zd.setAutoPingSnapshot(() => ap.snapshot());
   const d = { ...tdp.provider, nodeById: (id: number) => zd.snapshot().find((n) => n.nodeId === id) } as DataProvider;
   const bo = { writeActions: true, startedAt: T0 };
-  const done = () => { Date.now = realNow; homeOverride = null; failNetworkStatus = null; ap.stop(); tdp.stop(); rosterNodes = [NODE7]; zd.stop(); rmSync(dir, { recursive: true, force: true }); };
+  const done = () => { Date.now = realNow; homeOverride = null; failNetworkStatus = null; deviceRegistry = null; ap.stop(); tdp.stop(); rosterNodes = [NODE7]; zd.stop(); rmSync(dir, { recursive: true, force: true }); };
   const poll = async () => { if (priv.pollTimer) clearTimeout(priv.pollTimer); await priv.tick(); };
   /** What every surface reads at the current minute. */
   const read = () => {
@@ -6132,7 +6136,7 @@ async function blinkRig(o: { runnerLagMs?: number; verify?: boolean } = {}) {
   /** auto-ping's lines for node 7, oldest first. */
   const apLines = () => zd.events().filter((e) => e.nodeId === 7 && /^auto-ping/.test(e.text)).reverse().map((e) => e.text);
   return { zd, step, stepFail, pollAt, read, rec, giveUps, pings, misses, streak, evicted, done, relisten, setPaused: (p: boolean) => { paused = p; }, setReady: (b: boolean) => { sevenReady = b; }, T0,
-    ap, d, priv, probed, apLines, now: () => clock, setRunnerRoster: (ns: NodeSnapshot[] | null) => { runnerRoster = ns; } };
+    ap, d, priv, probed, apLines, now: () => clock, setRunnerRoster: (ns: NodeSnapshot[] | null) => { runnerRoster = ns; }, ha, joinNine: () => { nine = true; } };
 }
 
 /** REMEDY and ENGINE from a blink rig, their rows without colour, each checked
@@ -8692,5 +8696,131 @@ test('ENGINE says a kept row is off the roster at 80 columns when auto-ping has 
     const row = (cols: number) => blinkScreen({ ...r, d }, 'engine', cols).find((l) => /^ {2}#7 /.test(l));
     assert.equal(row(80), '  #7 Node Seven  GAVE UP — needs a human · off the roster 3m · +4');
     assert.equal(row(120), '  #7 Node Seven  GAVE UP — needs a human · off the roster 3m · reads Dead but TALKING — stale flag · DEAD 57m · +2');
+  } finally { r.done(); }
+});
+
+/* ── v0.82.0 review, round 39 ─────────────────────────────────────────── */
+
+test('a second replacement on the same id dates the id anew: an episode that opens on it from the first one\'s flaps feeds neither arm (v0.82.0 review)', async () => {
+  // A replacement by the same product shows no swap, so the first one's date
+  // stands for the run; kept over the second's, it judged the second on it.
+  const r = await blinkRig();
+  try {
+    const own = r.zd as unknown as { otherDeviceAt: Map<number, number>; symptomState: Map<string, { since: number }> };
+    const go = feeding(r);
+    let opened: { m: number; since: number; confounded: boolean } | null = null;
+    for (let m = 0; m <= 110; m++) {
+      if (m === 2 || m === 53) r.setReady(false);
+      if (m === 3 || m === 60) r.setReady(true);
+      await go(m, m === 1 || m === 52 ? 'gone' : m >= 48 && m < 52 && m % 2 === 0 ? 'dead' : 'alive');
+      if (m === 47) assert.deepEqual([own.otherDeviceAt.get(7), r.zd.openEpisodes()!.length], [r.T0 + 2 * 60_000, 0], 'fixture guard: the first replacement');
+      const e = r.zd.openEpisodes()!.find((x) => x.nodeId === 7 && x.kind === 'dead-flap');
+      if (e && opened == null) opened = { m, since: (own.symptomState.get('7:dead-flap')!.since - r.T0) / 60_000, confounded: e.confounded === true };
+    }
+    assert.equal(own.otherDeviceAt.get(7), r.T0 + 53 * 60_000);
+    assert.ok(opened != null && opened.m > 53 && opened.since > 32, `fixture guard: past the first's window, ${JSON.stringify(opened)}`);
+    assert.equal(opened.confounded, true);
+    assert.equal(r.zd.controlArm('dead-flap')?.n ?? 0, 0);
+  } finally { r.done(); }
+});
+
+test('a kept summons names its node as the roster last did when Home Assistant no longer lists the device, and by the registry when it does (v0.82.0 review)', async () => {
+  // Home Assistant deletes the device of a node excluded there, and any
+  // registry load inside the eviction dwell (a node joining, a reconnect)
+  // turned the name into "Node 7" on the sensor and both screens.
+  for (const [what, listed, name] of [['a node joins', false, 'Node Seven'], ['a reconnect', false, 'Node Seven'], ['renamed meanwhile', true, 'Hall Seven']] as const) {
+    const r = await blinkRig();
+    try {
+      for (let m = 0; m < 60; m++) await r.step(m, m < 6 ? 'alive' : 'dead');
+      await r.step(60, 'gone');
+      assert.deepEqual([r.rec().state, r.rec().node_name], ['summons', 'Node Seven'], `${what}: fixture guard`);
+      const dev = (id: string, node: number, as: string) => ({ id, identifiers: [['zwave_js', `${HOME}-${node}`]], name: as, manufacturer: 'T', model: 'M', area_id: null });
+      deviceRegistry = [...(listed ? [dev(DEV_ID, 7, 'Hall Seven')] : []), dev('dev-9', 9, 'New Nine')];
+      const own = r.zd as unknown as { deviceByNodeId: Map<number, { name: string }> };
+      if (what === 'a node joins') r.joinNine(); else r.ha.fireReady();
+      await r.step(61, 'gone');
+      await waitFor(() => own.deviceByNodeId.get(9)?.name === 'New Nine');
+      assert.equal(own.deviceByNodeId.has(7), listed, `${what}: fixture guard`);
+      for (let m = 62; m < 65; m++) {
+        await r.step(m, 'gone');
+        assert.deepEqual([r.rec().state, r.rec().node_name], ['summons', name], `${what}, minute ${m}`);
+        assert.ok(blinkScreen(r, 'engine').some((l) => l.startsWith(`  #7 ${name}  GAVE UP`)), what);
+        assert.ok(blinkScreen(r, 'remedy').some((l) => l.startsWith(`    #7 ${name} — off the roster`)), what);
+      }
+      for (let m = 65; m < 75 && !r.evicted(); m++) await r.step(m, 'gone');
+      assert.equal(r.evicted(), true, `${what}: fixture guard`);
+      assert.equal(r.zd.nodeName(7), null, `${what}: gone with the node`);
+    } finally { r.done(); }
+  }
+  // A home-id change: node 7 of the old network is no node of the new one.
+  const r = await blinkRig();
+  try {
+    await r.step(0, 'alive');
+    await r.step(1, 'gone');
+    assert.equal(r.zd.nodeName(7), 'Node Seven', 'fixture guard');
+    homeOverride = HOME + 1;
+    await r.pollAt(2, 'gone');
+    assert.equal(r.zd.nodeName(7), null);
+  } finally { r.done(); }
+});
+
+test('ENGINE says why a node its header counts Dead has no row: the pass that cleared a handed-over id\'s record timed no outage for it (v0.82.0 review)', async () => {
+  // The header read `dead 1` over "no node is in a dead episode" for up to a
+  // minute, until auto-ping's next pass.
+  const WHY = '  ○ 1 node read Dead has no row: the last pass cleared what was held for it.';
+  const lines = (r: Awaited<ReturnType<typeof blinkRig>>, cols = 80) => blinkScreen(r, 'engine', cols);
+  const calm = /no node is in a dead episode/;
+  for (const how of ['evicted and back', 'replaced', 'removed by the operator', 'a home-id change'] as const) {
+    const r = await blinkRig();
+    try {
+      let m = 0;
+      for (; m < 60; m++) await r.step(m, m < 6 ? 'alive' : 'dead');
+      if (how === 'evicted and back') { for (; !r.evicted(); m++) await r.pollAt(m, 'gone'); r.relisten(); await r.pollAt(m, 'dead'); }
+      else if (how === 'replaced') { await r.pollAt(60, 'gone'); r.setReady(false); await r.pollAt(60.5, 'dead'); }
+      else if (how === 'a home-id change') { homeOverride = HOME + 1; await r.pollAt(60, 'dead'); r.relisten(); await r.pollAt(60.5, 'dead'); }
+      else { r.setRunnerRoster(r.zd.snapshot()); r.zd.noteNodeRemoved(7); await r.pollAt(60, 'gone'); }
+      r.ap.tick();
+      const at = lines(r).findIndex((l) => /^ {2}candidates \d {2}dead 1 /.test(l));
+      assert.ok(at > 0, `${how}: fixture guard`);
+      assert.equal(lines(r)[at + 1], WHY, how);
+      assert.doesNotMatch(lines(r).join('\n'), calm, how);
+      assert.ok(lines(r, 60).includes('  ○ 1 read Dead has no row: its record was cleared'), how);
+      assert.ok(lines(r, 40).includes('  ○ 1 read Dead, record cleared'), how);
+      if (how === 'removed by the operator') continue;
+      // The next pass times the outage: its row is back, and nothing explains it.
+      await r.step(how === 'evicted and back' ? m + 1 : 62, 'dead');
+      assert.ok(lines(r).some((l) => /^ {2}#7 .* {2}DEAD /.test(l)), how);
+      assert.doesNotMatch(lines(r).join('\n'), /has no row|no node is in/, how);
+    } finally { r.done(); }
+  }
+  // Beside rows, and for more than one node; a node kept off the roster is not
+  // of the header's count and does not make up for one that is.
+  const r = await blinkRig();
+  try {
+    for (let m = 0; m < 60; m++) await r.step(m, m < 6 ? 'alive' : 'dead');
+    const as = (deadListening: number, over: object = {}) => ({ ...r, d: { ...r.d, autoPingState: () => { const s = r.d.autoPingState()!; return { ...s, deadListening, nodes: s.nodes.map((n) => ({ ...n, ...over })) }; } } as DataProvider });
+    const why = (x: typeof r, cols = 80) => blinkScreen(x, 'engine', cols).filter((l) => /read Dead/.test(l));
+    assert.deepEqual(why(as(1)), []);
+    assert.deepEqual(why(as(2)), [WHY]);
+    assert.deepEqual(why(as(3), 120), ['  ○ 2 nodes read Dead have no row: the last pass cleared what was held for them.']);
+    assert.deepEqual(why(as(3)), ['  ○ 2 nodes read Dead have no row: the last pass cleared what was held for them.']);
+    assert.deepEqual(why(as(3), 60), ['  ○ 2 read Dead have no row: their records were cleared']);
+    assert.deepEqual(why(as(3), 40), ['  ○ 2 read Dead, records cleared']);
+    assert.deepEqual(why(as(1, { offRosterSinceMs: r.now() })), [WHY]);
+    assert.deepEqual(why(as(0, { offRosterSinceMs: r.now() })), []);
+    // A row for a miss streak is no outage.
+    assert.deepEqual(why(as(1, { deadSinceMs: null, gaveUp: false, attempts: 0, missStreak: 1 })), [WHY]);
+  } finally { r.done(); }
+});
+
+test('ENGINE says a kept row is off the roster at 80 columns when auto-ping gave up on launches that never left (v0.82.0 review)', async () => {
+  const r = await blinkRig();
+  try {
+    for (let m = 0; m < 60; m++) await r.step(m, m < 6 ? 'alive' : 'dead');
+    const d = { ...r.d, autoPingState: () => { const s = r.d.autoPingState()!; return { ...s, nodes: s.nodes.map((n) => ({ ...n, gaveUp: false, launchGaveUp: true })) }; } } as DataProvider;
+    const row = (cols: number) => blinkScreen({ ...r, d }, 'engine', cols).find((l) => /^ {2}#7 /.test(l))!;
+    assert.match(row(80), /^ {2}#7 Node Seven {2}CANNOT SEND — our fault, not the node's · /);
+    for (const m of [60, 61, 62, 63]) await r.step(m, 'gone');
+    assert.equal(row(80), '  #7 Node Seven  CANNOT SEND — our fault · off the roster 3m · DEAD 57m · +3');
   } finally { r.done(); }
 });

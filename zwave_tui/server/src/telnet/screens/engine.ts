@@ -267,7 +267,12 @@ export function renderEngine(ctx: ScreenCtx): string[] {
       // v0.71.0: a node our own probe knocked Dead today, or one held from
       // measurement probes after such a death, is tracked too.
       (n.probeKills24h ?? 0) > 0 || (n.probeHeldUntilMs != null && n.probeHeldUntilMs > now));
-    if (tracked.length === 0) {
+    // Nodes the last pass counted Dead and holds no outage for (v0.82.0
+    // review): it cleared the record of an id handed over as another device's
+    // after it had read the roster, and times the outage from its next pass. No
+    // row, under a `dead` count that names one, read as an all-clear.
+    const cleared = ap.deadListening - ap.nodes.filter((n) => n.deadSinceMs != null && n.offRosterSinceMs == null).length;
+    if (tracked.length === 0 && cleared === 0) {
       // NOT an all-clear when the population is empty by construction
       // (v0.52.0): with the driver-WS flag dump missing, every node's
       // `isListening` is unknown, so the candidate set is empty and this line
@@ -297,7 +302,8 @@ export function renderEngine(ctx: ScreenCtx): string[] {
         // context that can be dropped with a disclosed count.
         const bits: string[] = [];
         if (n.gaveUp) bits.push(c.red('GAVE UP — needs a human'));
-        if (n.launchGaveUp) bits.push(c.red('CANNOT SEND — our fault, not the node\'s'));
+        // Shorter for a node off the roster, whose next bit says why it has a row.
+        if (n.launchGaveUp) bits.push(c.red(n.offRosterSinceMs != null ? 'CANNOT SEND — our fault' : 'CANNOT SEND — our fault, not the node\'s'));
         // A row kept for a node off the roster says so (v0.82.0 review): the
         // header's candidates and dead count the roster of auto-ping's last
         // pass, so without it `dead 0` sat over a DEAD row with nothing to say
@@ -324,6 +330,17 @@ export function renderEngine(ctx: ScreenCtx): string[] {
         push(fitBits('  ' + c.cyan(`#${n.nodeId} ${wide ? name : name.slice(0, 16)}`) + '  ', bits, view.cols));
       }
       if (tracked.length > 8) push('  ' + c.grey(`○ ${tracked.length - 8} more tracked node(s)`));
+      if (cleared > 0) {
+        push('  ' + c.grey(pick(view.cols - 2, cleared === 1 ? [
+          '○ 1 node read Dead has no row: the last pass cleared what was held for it.',
+          '○ 1 read Dead has no row: its record was cleared',
+          '○ 1 read Dead, record cleared',
+        ] : [
+          `○ ${cleared} nodes read Dead have no row: the last pass cleared what was held for them.`,
+          `○ ${cleared} read Dead have no row: their records were cleared`,
+          `○ ${cleared} read Dead, records cleared`,
+        ])));
+      }
     }
   }
 
