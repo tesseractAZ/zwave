@@ -583,8 +583,9 @@ export interface ZwaveData {
    *  holds its dwell, off the roster too (v0.82.0 review); null when none is
    *  raised. */
   nodeDownSince(nodeId: number): number | null;
-  /** A node's name: the roster's, else, for a node the data layer still holds
-   *  off the roster, its registry device's (v0.82.0 review); null otherwise. */
+  /** A node's name: the roster's; else, for a node the data layer still holds
+   *  off the roster, its own registry device's, or the one the roster last gave
+   *  it when Home Assistant lists none (v0.82.0 review); null otherwise. */
   nodeName(nodeId: number): string | null;
   /** Engine enabled + graduated-baseline count (M3 Remedy empty state). */
   engineStatus(): EngineStatus;
@@ -3109,16 +3110,18 @@ class ZwaveDataImpl implements ZwaveData {
   }
 
   /** A node's name (v0.82.0 review): the roster's; for a node off the roster
-   *  that the data layer still holds (not yet evicted), its registry device's,
-   *  as buildNode does, so a rename shows; the name the roster last gave it
-   *  once Home Assistant lists no device for it (it deletes the device of a
-   *  node excluded, and any registry load in the eviction dwell then turned
-   *  the name of a kept summons into "Node N"); else null. */
+   *  that the data layer still holds (not yet evicted), its own registry
+   *  device's, so a rename shows; the name the roster last gave it once Home
+   *  Assistant lists no such device (it deletes the device of a node excluded,
+   *  and any registry load in the eviction dwell then turned the name of a kept
+   *  summons into "Node N", or into the name of an orphan an earlier
+   *  replacement left on the id, which takes the slot); else null. */
   nodeName(nodeId: number): string | null {
     const on = this.lastNodes.find((n) => n.nodeId === nodeId);
     if (on != null) return on.name;
     const last = this.rosterName.get(nodeId);
-    return last == null ? null : this.deviceByNodeId.get(nodeId)?.name ?? last;
+    const dev = this.deviceByNodeId.get(nodeId);
+    return last == null ? null : dev?.main === true ? dev.name : last;
   }
 
   /** M6 interference view — memoized on the ~10s sample cadence. The diurnal

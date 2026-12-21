@@ -883,8 +883,18 @@ export function renderRemedy(ctx: ScreenCtx): string[] {
       const confirming = openEps.filter((e) => e.confirming).length;
       const n = openEps.length;
       const plural = n === 1 ? '' : 's';
-      const long = confirming > 0 ? ` (${confirming} in the confirmation window)` : '';
-      const short = confirming > 0 ? ` (${confirming} confirming)` : '';
+      // Nor "scoring" an episode nothing is judging (v0.82.0 review): its node
+      // is off the roster or being interviewed, ENGINE's row reads "not
+      // judged", and it is in no confirmation window, so this line called it
+      // scored and gave no reason for the one it left out of the count.
+      const idle = openEps.filter((e) => e.unjudged != null).length;
+      const held = (window: string): string => {
+        const parts = [...(confirming > 0 ? [`${confirming} ${window}`] : []), ...(idle > 0 ? [`${idle} not judged`] : [])];
+        return parts.length > 0 ? ` (${parts.join(', ')})` : '';
+      };
+      const long = held('in the confirmation window');
+      const short = held('confirming');
+      const least = `    ◷ ${n} open, ${idle > 0 ? `${idle} not judged` : `${confirming} confirming`} — ENGINE.`;
       // SHEDS PROSE, NEVER THE TWO LOAD-BEARING TOKENS (v0.55.0): the
       // confirming count, and the pointer to the screen that holds the
       // episodes. Built at 120 columns and never rendered at the modal 80,
@@ -906,13 +916,19 @@ export function renderRemedy(ctx: ScreenCtx): string[] {
         `    ◷ ${n} open episode${plural}${short}; ${un} — see ENGINE.`,
         `    ◷ ${n} open episode${plural}${short}, ${unscored} unscoreable — see ENGINE.`,
         `    ◷ ${n} open${short}, ${unscored} unscoreable — ENGINE.`,
-        `    ◷ ${n} open, ${confirming} confirming — ENGINE.`,
+        least,
+      ] : idle > 0 ? [
+        `    ◷ The ledger has ${n} open episode${plural}${long} — see ENGINE.`,
+        `    ◷ The ledger has ${n} open episode${plural}${short} — see ENGINE.`,
+        `    ◷ ${n} open episode${plural}${short} — see ENGINE.`,
+        `    ◷ ${n} open${short} — ENGINE.`,
+        least,
       ] : [
         `    ◷ The ledger is still scoring ${n} episode${plural}${long} — see ENGINE.`,
         `    ◷ The ledger is still scoring ${n} episode${plural}${short} — see ENGINE.`,
         `    ◷ Ledger scoring ${n} episode${plural}${short} — see ENGINE.`,
         `    ◷ Scoring ${n} episode${plural}${short} — ENGINE.`,
-        `    ◷ ${n} open, ${confirming} confirming — ENGINE.`,
+        least,
       ];
       return [c.grey(clipWords(forms.find((f) => f.length <= W) ?? forms[forms.length - 1], W))];
     };

@@ -106,7 +106,7 @@ export function buildRecommendation(i: RecommendationInput): Recommendation {
     const a = base();
     const node = s.nodeId == null ? undefined : i.nodeOf(s.nodeId);
     a.node_id = s.nodeId;
-    // The registry's name where the roster has none (v0.82.0 review): a node
+    // The data layer's name where the roster has none (v0.82.0 review): a node
     // blinking off the roster read null for a tick, and back again.
     a.node_name = node?.name ?? (s.nodeId == null ? null : i.nameOf?.(s.nodeId) ?? null);
     a.symptom = s.kind;

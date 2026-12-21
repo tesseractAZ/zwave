@@ -724,9 +724,10 @@ export interface MissedReplyWindow {
   /** Start of the newest answered bucket. */
   newestAnsweredAt: number | null;
   /** Half-hours in the window the add-on recorded (a bucket exists when the
-   *  node was sampled in it); 48 is the whole day. The served text says "the
-   *  last 24 hours" only then (v0.82.0 review: on a younger store it stated a
-   *  day's total for the hours it held). */
+   *  node was sampled in it); 48 is the whole day, and so is 47 while the open
+   *  half-hour has no bucket yet. The served text says "the last 24 hours" only
+   *  then (v0.82.0 review: on a younger store it stated a day's total for the
+   *  hours it held). */
   recordedBuckets: number;
 }
 export function missedReplyScan(buckets: readonly CoarseBucket[], now: number, settleMs = PROBE_ANSWER_SPAN_MS): MissedReplyWindow | null {

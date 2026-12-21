@@ -233,10 +233,11 @@ instead.
   the engine tick that reads the node Dead, with its narrative and evidence,
   not on the roster refresh before it.
 - With an episode open of a kind whose recovery metric is `none`, REMEDY's
-  open-episode line, drawn while no symptom is shown, reads `◷ The ledger has 3
-  open episodes (3 in the confirmation window); none can be scored — see
+  open-episode line, drawn while no symptom is shown, reads `◷ The ledger has
+  3 open episodes (3 in the confirmation window); none can be scored — see
   ENGINE.`, or counts the unscoreable ones beside scored episodes, where it
-  read `The ledger is still scoring 3 episodes`.
+  read `The ledger is still scoring 3 episodes`. One nothing is judging is
+  counted as `not judged` there too.
 
 ### Changed — CONTROLLER, ENGINE and INTERFERENCE
 

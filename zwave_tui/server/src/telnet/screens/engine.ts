@@ -295,7 +295,7 @@ export function renderEngine(ctx: ScreenCtx): string[] {
         n.gaveUp || n.launchGaveUp ? 0 : n.deadSinceMs != null ? 1 : n.missStreak > 0 ? 2 : 3;
       tracked.sort((a, b) => rank(a) - rank(b) || a.nodeId - b.nodeId);
       for (const n of tracked.slice(0, 8)) {
-        // Off the roster, the registry's name (v0.82.0 review).
+        // Off the roster, the name the data layer still holds (v0.82.0 review).
         const name = data.nodeById?.(n.nodeId)?.name ?? data.nodeName?.(n.nodeId) ?? `node ${n.nodeId}`;
         // ALARMS FIRST. These two are the only rows that ask for a human, so
         // they must survive a narrow terminal; everything after them is

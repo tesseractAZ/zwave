@@ -465,6 +465,23 @@ test('the open-episode line does not say the ledger is scoring an episode of a k
   for (const cols of [60, 65, 80, 120]) assert.doesNotMatch(at(cols, mixed), /scoring|clos/, `${cols}`);
   assert.match(at(120, mixed.slice(1)), /\n {4}◷ The ledger has 2 open episodes \(1 in the confirmation window\); none can be scored — see ENGINE\.\n/);
   assert.match(at(120, mixed.slice(0, 2)), /\n {4}◷ The ledger has 2 open episodes \(1 in the confirmation window\); 1 cannot be scored — see ENGINE\.\n/);
+  // An episode nothing is judging is not being scored either: counted, by the
+  // word ENGINE's row uses, at every width.
+  const idle = (key: string, kind: string) => ({ ...e(key, kind, false), unjudged: 'interview' });
+  const alone = [idle('7:rtt-degraded', 'rtt-degraded')];
+  assert.match(at(120, alone), /\n {4}◷ The ledger has 1 open episode \(1 not judged\) — see ENGINE\.\n/);
+  assert.match(at(60, alone), /\n {4}◷ 1 open episode \(1 not judged\) — see ENGINE\.\n/);
+  assert.match(at(40, alone), /\n {4}◷ 1 open \(1 not judged\) — ENGINE\.\n/);
+  const beside = [...alone, e('8:rtt-degraded', 'rtt-degraded', true), e('9:rtt-degraded', 'rtt-degraded', false)];
+  assert.match(at(120, beside), /\n {4}◷ The ledger has 3 open episodes \(1 in the confirmation window, 1 not judged\) — see ENGINE\.\n/);
+  assert.match(at(80, beside), /\n {4}◷ The ledger has 3 open episodes \(1 confirming, 1 not judged\) — see ENGINE\.\n/);
+  assert.match(at(65, beside), /\n {4}◷ 3 open episodes \(1 confirming, 1 not judged\) — see ENGINE\.\n/);
+  assert.match(at(55, beside), /\n {4}◷ 3 open \(1 confirming, 1 not judged\) — ENGINE\.\n/);
+  assert.match(at(40, beside), /\n {4}◷ 3 open, 1 not judged — ENGINE\.\n/);
+  const both = [idle('7:ghost-suspect', 'ghost-suspect'), e('8:rtt-degraded', 'rtt-degraded', true)];
+  assert.match(at(120, both), /\n {4}◷ The ledger has 2 open episodes \(1 in the confirmation window, 1 not judged\); 1 cannot be scored — see ENGINE\.\n/);
+  assert.match(at(40, both), /\n {4}◷ 2 open, 1 not judged — ENGINE\.\n/);
+  assert.match(at(40, mixed), /\n {4}◷ 3 open, 2 confirming — ENGINE\.\n/);
   // Control: scored kinds alone keep "still scoring".
   assert.match(at(120, [e('7:rtt-degraded', 'rtt-degraded', true)]), /◷ The ledger is still scoring 1 episode \(1 in the confirmation window\) — see ENGINE\./);
 });
@@ -1622,6 +1639,8 @@ test('a given-up node that reads Alive, Awake or Asleep needs no human: REMEDY k
   assert.match(both[1], /  needs a human$/);
   assert.equal(both[3], '    ✗ No symptoms, but 1 node needs a human — no card shows it:');
   assert.equal(both[7], '    (auto-ping\'s summons of #7 is from its last pass; it reads alive now.)');
+  // The note counts the nodes that are back, not the one with rows above it.
+  assert.equal(render(80, NodeStatus.Alive, [7, 8, 9])[7], '    (auto-ping\'s summons of 2 nodes is from its last pass; none reads dead now.)');
   assert.doesNotMatch(render(80, NodeStatus.Alive, [7], {}, [sym()]).join('\n'), /✗ #7|last pass|need/);
 });
 

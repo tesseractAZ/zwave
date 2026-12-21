@@ -46,9 +46,10 @@ const runningAutoPing = (): AutoPingSnapshot => ({
   nodes: [],
 });
 async function waitFor(cond: () => boolean, ms = 5000): Promise<void> {
-  const t0 = Date.now();
+  // Not Date.now, which the blink rig holds still: there the wait never ended.
+  const t0 = performance.now();
   while (!cond()) {
-    if (Date.now() - t0 > ms) throw new Error('waitFor: condition not met in time');
+    if (performance.now() - t0 > ms) throw new Error('waitFor: condition not met in time');
     await sleep(20);
   }
 }
@@ -8752,6 +8753,50 @@ test('a kept summons names its node as the roster last did when Home Assistant n
       assert.equal(r.zd.nodeName(7), null, `${what}: gone with the node`);
     } finally { r.done(); }
   }
+  // An earlier replacement left an orphan on the id: with the node's own device
+  // deleted it takes the id's slot in the registry, and its name was served.
+  const dev = (id: string, as: string, ...ids: string[]) => ({ id, identifiers: ids.map((x) => ['zwave_js', x]), name: as, manufacturer: 'T', model: 'M', area_id: null });
+  const orphan = dev('dev-old', 'Old Lamp', `${HOME}-7-1:2:3`);
+  const nine = dev('dev-9', 'New Nine', `${HOME}-9`);
+  const own7 = (as: string) => dev(DEV_ID, as, `${HOME}-7`, `${HOME}-7-9:9:9`);
+  for (const [what, before, after, name] of [
+    ['excluded beside an orphan', [orphan, own7('Hall Plug')], [orphan, nine], 'Hall Plug'],
+    ['excluded beside an orphan listed last', [own7('Hall Plug'), orphan], [nine, orphan], 'Hall Plug'],
+    ['renamed beside an orphan', [orphan, own7('Hall Plug')], [orphan, own7('Hall Seven'), nine], 'Hall Seven'],
+  ] as const) {
+    deviceRegistry = [...before];
+    const q = await blinkRig();
+    try {
+      const own = q.zd as unknown as { deviceByNodeId: Map<number, { name: string }> };
+      for (let m = 0; m < 60; m++) await q.step(m, m < 6 ? 'alive' : 'dead');
+      await q.step(60, 'gone');
+      assert.deepEqual([q.rec().state, q.rec().node_name], ['summons', 'Hall Plug'], `${what}: fixture guard`);
+      deviceRegistry = [...after];
+      q.joinNine();
+      await q.step(61, 'gone');
+      await waitFor(() => own.deviceByNodeId.get(9)?.name === 'New Nine');
+      assert.equal(own.deviceByNodeId.get(7)?.name, name === 'Hall Plug' ? 'Old Lamp' : name, `${what}: fixture guard`);
+      await q.step(62, 'gone');
+      assert.deepEqual([q.rec().state, q.rec().node_name], ['summons', name], what);
+    } finally { q.done(); }
+  }
+  // Renamed while on the roster, then excluded: the last name, not the first.
+  const s = await blinkRig();
+  try {
+    const own = s.zd as unknown as { deviceByNodeId: Map<number, { name: string }> };
+    for (let m = 0; m < 60; m++) await s.step(m, m < 6 ? 'alive' : 'dead');
+    deviceRegistry = [own7('Hall Seven')];
+    s.ha.fireReady();
+    await waitFor(() => own.deviceByNodeId.get(7)?.name === 'Hall Seven');
+    await s.step(60, 'dead');
+    assert.equal(s.rec().node_name, 'Hall Seven', 'fixture guard');
+    deviceRegistry = [nine];
+    s.joinNine();
+    await s.step(61, 'gone');
+    await waitFor(() => own.deviceByNodeId.has(9) && !own.deviceByNodeId.has(7));
+    await s.step(62, 'gone');
+    assert.deepEqual([s.rec().state, s.rec().node_name], ['summons', 'Hall Seven']);
+  } finally { s.done(); }
   // A home-id change: node 7 of the old network is no node of the new one.
   const r = await blinkRig();
   try {
@@ -8802,6 +8847,8 @@ test('ENGINE says why a node its header counts Dead has no row: the pass that cl
     const why = (x: typeof r, cols = 80) => blinkScreen(x, 'engine', cols).filter((l) => /read Dead/.test(l));
     assert.deepEqual(why(as(1)), []);
     assert.deepEqual(why(as(2)), [WHY]);
+    const under = lines(as(2));
+    assert.ok(under.indexOf(WHY) > under.findIndex((l) => /^ {2}#7 /.test(l)), 'under the rows that need a human');
     assert.deepEqual(why(as(3), 120), ['  ○ 2 nodes read Dead have no row: the last pass cleared what was held for them.']);
     assert.deepEqual(why(as(3)), ['  ○ 2 nodes read Dead have no row: the last pass cleared what was held for them.']);
     assert.deepEqual(why(as(3), 60), ['  ○ 2 read Dead have no row: their records were cleared']);
@@ -8822,5 +8869,25 @@ test('ENGINE says a kept row is off the roster at 80 columns when auto-ping gave
     assert.match(row(80), /^ {2}#7 Node Seven {2}CANNOT SEND — our fault, not the node's · /);
     for (const m of [60, 61, 62, 63]) await r.step(m, 'gone');
     assert.equal(row(80), '  #7 Node Seven  CANNOT SEND — our fault · off the roster 3m · DEAD 57m · +3');
+  } finally { r.done(); }
+});
+
+/* ── v0.82.0 review, round 40 ─────────────────────────────────────────── */
+
+test('REMEDY\'s open-episode line does not say the ledger is scoring an episode ENGINE\'s row calls not judged (v0.82.0 review)', async () => {
+  const r = await unjudgedRig();
+  try {
+    const line = () => rigScreen(r, renderRemedy, 'remedy', 80, 30).split('\n').filter((l) => /◷ .*(ledger|open)/i.test(l));
+    const row = () => rigScreen(r, renderEngine, 'engine', 120, 60).split('\n').find((l) => /#5 return-path-degraded/.test(l)) ?? '';
+    const IDLE = ['    ◷ The ledger has 1 open episode (1 not judged) — see ENGINE.'];
+    r.leave();
+    r.bad.delete(5);
+    for (let m = 9; m <= 25; m++) {
+      if (m === 11) r.back(false);
+      if (m === 25) r.back(true);
+      r.tick(m);
+      if (m < 25) assert.match(row(), m < 11 ? /not judged — node off the roster/ : /not judged — node being interviewed/, `fixture guard, minute ${m}`);
+      assert.deepEqual(line(), m < 25 ? IDLE : ['    ◷ The ledger is still scoring 1 episode (1 confirming) — see ENGINE.'], `minute ${m}`);
+    }
   } finally { r.done(); }
 });
