@@ -28,6 +28,7 @@
  */
 
 import { execFileSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import { existsSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { basename, dirname, join, normalize } from 'node:path';
@@ -2310,12 +2311,6 @@ const MUTANTS = [
     find: '      .filter((x) => {\n        const last = input.state.lastStaleAt.get(x.id);\n        return last == null || now - last >= config.staleMs;\n      })',
     repl: '      .filter((x) => x.seen == null || now - x.seen >= config.staleMs)\n      .filter((x) => {\n        const last = input.state.lastStaleAt.get(x.id);\n        return last == null || now - last >= config.staleMs;\n      })',
     what: 'the liveness sweep asks EVERY listening node, not only the quiet ones' },
-  { id: 'sweep-cadence-gate-holds', file: 'src/zwave/autoPing.ts', tests: ['autoPing'],
-    // Drops the only remaining gate: an unreachable node never refreshes
-    // lastSeen, stays permanently due, and is re-probed on EVERY tick.
-    find: '        const last = input.state.lastStaleAt.get(x.id);\n        return last == null || now - last >= config.staleMs;',
-    repl: '        return true;',
-    what: 'a node is not re-probed within one cadence interval' },
   { id: 'selfproven-measured-vs-cadence', file: 'src/zwave/autoPing.ts', tests: ['autoPing'],
     // The bug found while building this: comparing against the previous PROBE
     // time after noteStale has overwritten it compares against NOW, and nothing
@@ -6881,8 +6876,8 @@ const MUTANTS = [
   { id: 'probe-answer-from-evidence', file: 'src/zwave/autoPing.ts', tests: ['autoPing'],
     // Calls every probe answered regardless of whether lastSeen moved —
     // restoring the v0.35 state where an unanswered probe was unobservable.
-    find: '    const answered = seen != null && seen >= at;',
-    repl: '    const answered = true;',
+    find: '      const answered = seen != null && seen >= at;',
+    repl: '      const answered = seen != null;',
     what: 'a probe is judged answered only when the node lastSeen actually advanced' },
   { id: 'probe-answer-waits-grace', file: 'src/zwave/autoPing.ts', tests: ['autoPing'],
     // Judges a probe before the round trip could possibly have completed, so
@@ -11767,8 +11762,8 @@ const MUTANTS = [
     repl: "const roster = eng.total === 0 ? '1 node'",
     what: "one node reads 1 node" },
   { id: "remedy-notjudged-episodes", file: "src/telnet/screens/remedy.ts", tests: ["remedyScreen"],
-    find: "        body.push(...episodeLine());\n      } else if (eng.timeoutReady === 0 && eng.rttReady === 0) {",
-    repl: "      } else if (eng.timeoutReady === 0 && eng.rttReady === 0) {",
+    find: "        body.push(...episodeLine());\n      } else if (kept.length > 0) {",
+    repl: "      } else if (kept.length > 0) {",
     what: "the ledger's open episodes show before the first tick too" },
   { id: "remedy-notjudged-reflow", file: "src/telnet/screens/remedy.ts", tests: ["remedyScreen"],
     find: "        body.push(...para([\n          `    The roster holds",
@@ -11928,11 +11923,11 @@ const MUTANTS = [
     what: "a cluster shown again after an event is no longer flagged held" },
   { id: "mesh-held-under-ctrl", file: "src/zwave/symptoms.ts", tests: ["symptoms", "zwaveDataChurn"],
     find: "  if (controllerEvent && meshBreach && meshShown) {",
-    repl: "  if (false) {",
+    repl: "  if (controllerEvent && meshBreach && meshShown && now < 0) {",
     what: "a shown mesh-interference whose breach goes on is held under controller-degraded, not reset" },
   { id: "mesh-held-not-arming", file: "src/zwave/symptoms.ts", tests: ["symptoms"],
     find: "  if (controllerEvent && meshBreach && meshShown) {",
-    repl: "  if (controllerEvent && meshBreach) {",
+    repl: "  if (controllerEvent && meshBreach && meshEntry != null) {",
     what: "a mesh-interference still arming under controller-degraded is reset" },
   { id: "mesh-held-ends-with-breach", file: "src/zwave/symptoms.ts", tests: ["symptoms"],
     find: "  if (controllerEvent && meshBreach && meshShown) {",
@@ -11968,11 +11963,11 @@ const MUTANTS = [
     what: "a quiet-node shown at exactly its dwell is held at the next Dead reading" },
   { id: "quiet-handed-at-raise", file: "src/zwave/symptoms.ts", tests: ["symptoms", "zwaveDataChurn"],
     find: "      if (quietToDown != null) {\n        if (since != null) {",
-    repl: "      if (quietToDown != null) {\n        if (false) {",
+    repl: "      if (quietToDown != null) {\n        if (since != null && now < 0) {",
     what: "a held quiet-node is dropped on the tick node-down is raised, never shown beside it" },
   { id: "quiet-held-until-raise", file: "src/zwave/symptoms.ts", tests: ["symptoms", "zwaveDataChurn"],
-    find: "      if (quietToDown != null) {\n        if (since != null) {",
-    repl: "      if (quietToDown != null) {\n        if (true) {",
+    find: "      if (quietToDown != null) {\n        if (since != null) {\n          state.delete(quietToDown.key);\n          input.handedOver?.(quietToDown.key, 'node-down');\n          state.get(nk)!",
+    repl: "      if (quietToDown != null) {\n        if (now > 0) {\n          state.delete(quietToDown.key);\n          input.handedOver?.(quietToDown.key, 'node-down');\n          if (since != null) state.get(nk)!",
     what: "a held quiet-node stays shown until node-down is raised" },
   { id: "quiet-handed-told", file: "src/zwave/symptoms.ts", tests: ["symptoms", "zwaveDataChurn"],
     find: "          input.handedOver?.(quietToDown.key, 'node-down');\n",
@@ -12723,8 +12718,8 @@ const MUTANTS = [
     repl: "",
     what: "E1. A held burst goes when its node's last open episode closes: sent after the closure it served no episode (a node back after a dead-flap closed was sent all five)." },
   { id: "verify-closure-only-held", file: "src/zwave/zwaveData.ts", tests: ["zwaveDataChurn"],
-    find: "      if (id == null || st?.heldAt == null || st.confirm) continue;",
-    repl: "      if (id == null || st == null || st.confirm) continue;",
+    find: "      if (id == null || st?.heldAt == null || st.confirm) continue;\n      if (oc.openEpisodes().some((ep) => ep.nodeId === id)) continue;\n      if (this.trial?.view(now).open?.nodeId === id) continue;\n      this.withdrawHeldVerification(id, st, 'its last open episode closed', Math.max(0, now - st.heldAt));",
+    repl: "      if (id == null || st == null || st.confirm) continue;\n      if (oc.openEpisodes().some((ep) => ep.nodeId === id)) continue;\n      if (this.trial?.view(now).open?.nodeId === id) continue;\n      this.withdrawHeldVerification(id, st, 'its last open episode closed', Math.max(0, now - (st.heldAt ?? now)));",
     what: "a burst being sent at its node's last closure is left to finish, as before" },
   { id: "verify-closure-skips-confirmations", file: "src/zwave/zwaveData.ts", tests: ["zwaveDataChurn"],
     find: "      if (id == null || st?.heldAt == null || st.confirm) continue;",
@@ -13407,8 +13402,8 @@ const MUTANTS = [
     repl: "  const downCards = new Set(symptoms.map((s) => s.nodeId));",
     what: "a card of another kind on the node does not stand for its summons" },
   { id: "remedy-summons-state-open-episodes", file: "src/telnet/screens/remedy.ts", tests: ["remedyScreen"],
-    find: "        body.push(...backNote());\n        body.push(...episodeLine());\n      } else if (eng.timeoutReady === 0 && eng.rttReady === 0) {",
-    repl: "        body.push(...backNote());\n      } else if (eng.timeoutReady === 0 && eng.rttReady === 0) {",
+    find: "        body.push(...backNote());\n        body.push(...episodeLine());\n      } else if (unshown.length > 0) {",
+    repl: "        body.push(...backNote());\n      } else if (unshown.length > 0) {",
     what: "the summons state says what the ledger still has open" },
   { id: "remedy-no-nodes-error-wraps", file: "src/telnet/screens/remedy.ts", tests: ["remedyScreen"],
     find: "        if (err) body.push(...wrapWords(`Last error: ${err}`, Math.max(8, W - 4))",
@@ -13794,6 +13789,18 @@ const MUTANTS = [
     find: "    if (nodeId == null) return 'back';\n",
     repl: "    if (nodeId == null) return 'off-roster';\n",
     what: "a symptom of the mesh is on no node to be off the roster" },
+  { id: "ladder-refund-later-outage", file: "src/zwave/autoPing.ts", tests: ["autoPing"],
+    find: "        if ((outage.get(nodeId) ?? 0) !== episode) return;",
+    repl: "        if ((outage.get(nodeId) ?? 0) !== 0) return;",
+    what: "a ladder ping that never leaves is given back in a node's second outage too" },
+  { id: "read-refund-later-outage", file: "src/zwave/autoPing.ts", tests: ["autoPing"],
+    find: "        if ((outage.get(nodeId) ?? 0) !== readEpisode) return;",
+    repl: "        if ((outage.get(nodeId) ?? 0) !== 0) return;",
+    what: "a routed read that never leaves is given back in a node's second outage too" },
+  { id: "outage-number-counts", file: "src/zwave/autoPing.ts", tests: ["autoPing"],
+    find: "    for (const [id, since] of deadBefore) if (state.deadSince.get(id) !== since) outage.set(id, (outage.get(id) ?? 0) + 1);",
+    repl: "    for (const [id, since] of deadBefore) if (state.deadSince.get(id) !== since) outage.set(id, 1);",
+    what: "a launch of the second outage that fails after it ended gives nothing back either" },
   { id: "mrp-pct-multiply-first", file: "src/zwave/symptoms.ts", tests: ["missedReplies"],
     find: "          const pct = Math.round((100 * mw.timeouts) / sends);",
     repl: "          const pct = Math.round((mw.timeouts / sends) * 100);",
@@ -14114,6 +14121,11 @@ const TEST_DIR = join(ROOT, 'test');
 const allTestFiles = () =>
   readdirSync(TEST_DIR).filter((f) => f.endsWith('.test.ts')).sort().map((f) => join(TEST_DIR, f));
 
+/** No run of the tests takes this long: the whole suite is about a minute. */
+const TEST_LIMIT_MS = 15 * 60_000;
+/** Set when the last `testsFail` was stopped at that limit. */
+let hung = false;
+
 /**
  * Run an explicit set of test files.
  *
@@ -14124,6 +14136,7 @@ const allTestFiles = () =>
  */
 const testsFail = (files) => {
   const t = Date.now();
+  hung = false;
   const charge = () => {
     const dt = Date.now() - t;
     if (phaseBucket === 'full') { prof.fullMs += dt; prof.fullN += 1; }
@@ -14131,11 +14144,12 @@ const testsFail = (files) => {
   };
   try {
     execFileSync(process.execPath, ['--import', 'tsx', '--test', ...files],
-      { cwd: ROOT, encoding: 'utf8', stdio: 'pipe' });
+      { cwd: ROOT, encoding: 'utf8', stdio: 'pipe', timeout: TEST_LIMIT_MS });
     charge();
     return null; // exit 0 → green
   } catch (e) {
     charge();
+    hung = e.code === 'ETIMEDOUT';
     const out = `${e.stdout ?? ''}${e.stderr ?? ''}`;
     // Failure stacks point back into the test file that raised them.
     const seen = [...out.matchAll(/test\/([A-Za-z0-9_.-]+)\.test\.ts/g)].map((m) => m[1]);
@@ -14292,6 +14306,7 @@ const equivalent = [];
 const missing = [];
 const ambiguous = [];
 const invalid = [];
+const hangs = [];
 const relabel = [];
 const mappingMisses = []; // kill-fast guessed wrong; only a speed signal, never a verdict
 
@@ -14362,10 +14377,21 @@ const restore = () => {
 // waiting out the whole suite to be told the run was void.
 {
   const bad = [];
+  /** file + the text an entry leaves it with → the entry. */
+  const edits = new Map();
   for (const m of run) {
     const src = readFileSync(join(ROOT, m.file), 'utf8');
     const n = src.split(m.find).length - 1;
     if (n !== 1) bad.push(`${n === 0 ? 'MISSING  ' : `AMBIGUOUS(${n})`} ${m.id} — ${m.file}`);
+    // Two entries that leave the file the same are one mutant counted twice,
+    // and what the second was written for has none (v0.82.0 review): a branch
+    // added above a line moved two anchors onto a third entry's.
+    else {
+      const edit = `${m.file}\0${createHash('sha256').update(src.replace(m.find, m.repl)).digest('hex')}`;
+      const twin = edits.get(edit);
+      if (twin != null) bad.push(`DUPLICATE ${m.id} — makes the same edit as ${twin}`);
+      else edits.set(edit, m.id);
+    }
     // A test name somebody WROTE must exist (2026-09-22). `fastTestsFor`
     // drops unresolvable names without a word, so a typo or a renamed test
     // silently turned a targeted mutant into a full-suite fallback — the
@@ -14419,6 +14445,7 @@ for (const m of run) {
   writeFileSync(path, original.replace(m.find, m.repl));
   let red;
   let valid;
+  let stuck = false; // stopped at the time limit: no verdict
   let missedBy = null; // fast set that failed to catch a mutant the full suite killed
   try {
     valid = compiles();
@@ -14429,12 +14456,14 @@ for (const m of run) {
       const fast = fastTestsFor(m);
       phaseBucket = 'targeted';
       red = fast.length > 0 && testsFail(fast) != null;
+      stuck = red && hung;
       // Green (or nothing to run) proves nothing: SURVIVED must face everything.
       if (!red) {
         phaseBucket = 'full';
         const caught = testsFail(allTestFiles());
         phaseBucket = 'targeted';
         red = caught != null;
+        stuck = red && hung;
         if (red && fast.length > 0) {
           missedBy = { tried: fast.map((f) => basename(f, '.test.ts')).join(', '), caughtBy: caught.join(', ') };
         }
@@ -14447,6 +14476,14 @@ for (const m of run) {
   if (!valid) {
     invalid.push(m);
     console.log(`INVALID   ${m.id.padEnd(26)} — the mutant does not compile; a broken build is not a kill`);
+    continue;
+  }
+  if (stuck) {
+    // Until v0.82.0 nothing ended such a run: a test that waits with no limit,
+    // or fails while its timers are still open, held the harness for ever.
+    // Stopping it is not a kill: a slow machine would count as one.
+    hangs.push(m);
+    console.log(`HUNG      ${m.id.padEnd(26)} — the tests did not end in ${TEST_LIMIT_MS / 60_000} minutes; bound the wait, or stop the timers`);
     continue;
   }
   if (red && m.equivalent) {
@@ -14467,7 +14504,7 @@ for (const m of run) {
 }
 
 console.log(`\n${killed} killed · ${survived.length} survived · ${equivalent.length} equivalent · ` +
-  `${missing.length} missing · ${ambiguous.length} ambiguous · ${invalid.length} invalid · ${relabel.length} relabel`);
+  `${missing.length} missing · ${ambiguous.length} ambiguous · ${invalid.length} invalid · ${hangs.length} hung · ${relabel.length} relabel`);
 if (mappingMisses.length) {
   // NOT a failure — every verdict above is unchanged. It only means these
   // mutants paid for the full suite because their targeted file did not catch
@@ -14512,13 +14549,13 @@ if (PROFILE) {
   console.log('  cost is invisible from inside the parent process.');
 }
 
-if (survived.length || missing.length || ambiguous.length || invalid.length || relabel.length) {
+if (survived.length || missing.length || ambiguous.length || invalid.length || hangs.length || relabel.length) {
   console.log('\nA SURVIVED entry is a fix no test protects. A MISSING entry means this');
   console.log('file has drifted from the code. An AMBIGUOUS entry is an anchor that matches');
   console.log('more than one site, so its mutation would land on one nobody chose. An INVALID');
   console.log('entry is a mutant that does not compile — it would be counted as killed');
-  console.log('while proving nothing. All four are failures, as is RELABEL (an `equivalent`');
-  console.log('entry that is now actually covered): do not claim the release is');
-  console.log('mutation-checked until clean.');
+  console.log('while proving nothing. A HUNG entry is one whose tests had to be stopped. All');
+  console.log('five are failures, as is RELABEL (an `equivalent` entry that is now actually');
+  console.log('covered): do not claim the release is mutation-checked until clean.');
   process.exit(1);
 }

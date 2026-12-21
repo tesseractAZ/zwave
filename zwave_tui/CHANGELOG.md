@@ -249,8 +249,8 @@ instead.
   open-episode line, drawn while no symptom is shown, reads `◷ The ledger has
   3 open episodes (3 in the confirmation window); none can be scored — see
   ENGINE.`, or counts the unscoreable ones beside scored episodes, where it
-  read `The ledger is still scoring 3 episodes`. One nothing is judging is
-  counted as `not judged` there too.
+  read `The ledger is still scoring 3 episodes`. One whose ENGINE row reads
+  `not judged` is counted by that word there too.
 
 ### Changed — CONTROLLER, ENGINE and INTERFERENCE
 
@@ -282,11 +282,13 @@ instead.
   `confirming — symptom absent, scoring · no action — control arm`.
 - An open episode whose node is off the roster, or back on it with its
   interview not finished, stays open while the Log keeps its symptom, its
-  ENGINE row reading `not judged — node off the roster` or `not judged —
-  interview unfinished` (`node just interviewed` until the registry load after
-  its ready has run), unless the symptom is still shown on the id. Through
-  0.81.0 it entered its confirmation window, so a roster blink read
-  `confirming — symptom absent` with nothing having judged the symptom ended.
+  ENGINE row reading `not judged — node off the roster`, `interview
+  unfinished`, `node just interviewed` (until the registry load after its ready
+  has run) or `node back on the roster` (until the next engine tick), unless
+  the symptom is still shown on the id or is an edge cluster the node heads,
+  which is judged on its members. Through 0.81.0 it entered its confirmation
+  window, so a roster blink read `confirming — symptom absent` with nothing
+  having judged the symptom ended.
 - That span counts neither as time the symptom was live nor for an action sent
   in it. An episode open when its node comes back from a roster gap not ready
   (a replacement), or opened later on a breach that began before the return or
@@ -423,7 +425,7 @@ instead.
 
 ### Tests
 
-- 2,424 tests. 3,160 mutation-harness entries (21 labelled equivalent).
+- 2,425 tests. 3,162 mutation-harness entries (21 labelled equivalent).
 
 ## 0.81.0
 

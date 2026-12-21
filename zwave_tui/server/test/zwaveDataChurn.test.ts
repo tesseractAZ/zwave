@@ -207,7 +207,11 @@ async function bootedZwaveData(ha: FakeHa, extra: Record<string, unknown> = {}):
   } as never);
   zd.start();
   ha.fireReady();
-  await waitFor(() => (ha.subCount.get('zwave_js/subscribe_node_statistics') ?? 0) >= 1);
+  // The caller has no handle to stop yet: a wait that fails stops it here, or
+  // its timers keep the test file running for ever (v0.82.0 review).
+  try {
+    await waitFor(() => (ha.subCount.get('zwave_js/subscribe_node_statistics') ?? 0) >= 1);
+  } catch (err) { zd.stop(); throw err; }
   return zd;
 }
 
@@ -3180,7 +3184,10 @@ async function rerouteZd(prefix: string, extra: Record<string, unknown> = {}) {
     outcomesPath: join(dir, 'outcomes.json'), driverWsUrl: null,
     log: (m: string) => { logged.push(m); }, ...extra,
   });
-  await waitFor(() => zd.snapshot().some((n: NodeSnapshot) => n.nodeId === 7), 4000);
+  const stop = () => { zd.stop(); rmSync(dir, { recursive: true, force: true }); };
+  try {
+    await waitFor(() => zd.snapshot().some((n: NodeSnapshot) => n.nodeId === 7), 4000);
+  } catch (err) { stop(); throw err; }
   const priv = zd as unknown as {
     ourTxReport: Map<number, { until: number }>;
     noteDeadCrossing: (id: number, died: boolean) => void;
@@ -3209,8 +3216,7 @@ async function rerouteZd(prefix: string, extra: Record<string, unknown> = {}) {
     pushStats(ha, statsEvent({ commands_tx: tx, commands_rx: tx, lwr }));
   };
   route(direct);                                                       // the first event is a replay: the baseline route
-  return { ha, dir, zd, priv, logged, route, split, direct, failedOver, quietChange,
-    stop: () => { zd.stop(); rmSync(dir, { recursive: true, force: true }); } };
+  return { ha, dir, zd, priv, logged, route, split, direct, failedOver, quietChange, stop };
 }
 
 test('rtt-degraded is told when our probe last left and how long its answer can take: the probe stamp and the settle span the episode guard uses (v0.80.3)', async () => {
@@ -5668,7 +5674,10 @@ async function offRosterRig() {
     evidencePath: join(dir, 'evidence.json'), baselinesPath: join(dir, 'baselines.json'),
     outcomesPath: join(dir, 'outcomes.json'), driverWsUrl: null, evictAfterMs: 50,
   });
-  await waitFor(() => [7, 70].every((id) => zd.snapshot().some((n: NodeSnapshot) => n.nodeId === id)), 4000);
+  const done = () => { rosterNodes = [NODE7]; zd.stop(); rmSync(dir, { recursive: true, force: true }); };
+  try {
+    await waitFor(() => [7, 70].every((id) => zd.snapshot().some((n: NodeSnapshot) => n.nodeId === id)), 4000);
+  } catch (err) { done(); throw err; }
   const priv = zd as unknown as { runEngine: (now: number) => void; tick: () => Promise<void>; pollTimer: ReturnType<typeof setTimeout> | null;
     lastNodes: NodeSnapshot[]; evidenceStore: { coarseForNode: (id: number) => CoarseBucket[] };
     loggedSymptomKeys: Map<string, { severity: string; nodeId: number | null; kind: string }> };
@@ -5681,7 +5690,6 @@ async function offRosterRig() {
   const lines = (id: number) => zd.events().filter((e) => e.kind === 'symptom' && e.nodeId === id).reverse()
     .map((e) => (/^[a-z0-9-]+: /.test(e.text) ? `onset ${e.text.slice(0, e.text.indexOf(':'))}` : e.text));
   const keysOf = (id: number) => [...priv.loggedSymptomKeys.keys()].filter((k) => k.startsWith(`${id}:`));
-  const done = () => { rosterNodes = [NODE7]; zd.stop(); rmSync(dir, { recursive: true, force: true }); };
   return { zd, priv, poll, T0, shapes, listening, lines, keysOf, done, NODE70 };
 }
 const cleanRing = (bs: CoarseBucket[]) => bs.map((b) => ({ ...b, dTimeout: 0 }));
@@ -8129,8 +8137,10 @@ async function unjudgedRig() {
   const inner = r.zd as unknown as { baselines: object; returnedUnready: Map<number, Set<string>>; unjudgedSince: Map<string, unknown> };
   inner.baselines = Object.assign(Object.create(Object.getPrototypeOf(inner.baselines)), inner.baselines, { timeoutNormal: () => ({ rate: 0.02, trials: 500, ready: true, days: 5 }) });
   r.bad.add(5);
-  for (let m = 0; m <= 8; m++) r.tick(m);
-  assert.equal(r.episode('5:return-path-degraded')?.confirming, false, 'fixture guard: open');
+  try {
+    for (let m = 0; m <= 8; m++) r.tick(m);
+    assert.equal(r.episode('5:return-path-degraded')?.confirming, false, 'fixture guard: open');
+  } catch (err) { r.done(); throw err; }
   const n5 = r.roster.get(5)!;
   /** Off the roster; back not ready, its replacement being interviewed; ready, its registry load run. */
   const poll = () => { (r.zd as unknown as { lastNodes: NodeSnapshot[] }).lastNodes = [...r.roster.values()]; };

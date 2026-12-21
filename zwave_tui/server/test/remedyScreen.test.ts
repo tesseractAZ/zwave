@@ -637,7 +637,7 @@ test('an engine with an EMPTY roster does not render an all-clear (v0.43.1)', ()
   for (const [label, mk, guard] of [['no roster', noRosterCtx, /No nodes yet/], ['controller only', engCtx, /No devices besides the controller/]] as const) {
     const joined = plain(renderRemedy(mk(120, 30, ZERO)));
     assert.doesNotMatch(joined, /All clear/, `${label}: nothing measured cannot be cleared`);
-    assert.doesNotMatch(joined, /graduated timeout, rtt and rssi/, `${label}: nor claimed as graduated`);
+    assert.doesNotMatch(joined, /graduated timeout and rtt/, `${label}: nor claimed as graduated`);
     assert.match(joined, guard, label);
     for (const [cols, rows] of [[40, 12], [200, 50]] as const) {
       const lines = renderRemedy(mk(cols, rows, ZERO));

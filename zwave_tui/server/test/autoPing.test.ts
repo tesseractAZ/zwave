@@ -799,8 +799,10 @@ test('a ladder ping or routed read that fails after the tick that ended its outa
   // outage's attempt count and booked a launch failure on the id, so the next
   // device's ladder began at {attempts: 2, launchFailures: 1}.
   const { startAutoPing } = await import('../src/zwave/autoPing');
+  // Round 45: the second outage of a node too, its number one more than the
+  // first's, not a mark that one has ended.
   const got: Record<string, unknown> = {};
-  for (const [end, lane] of [['handed', 'ping'], ['handed', 'read'], ['alive', 'ping']] as const) {
+  for (const [end, lane, nth] of [['handed', 'ping', 1], ['handed', 'read', 1], ['alive', 'ping', 1], ['handed', 'ping', 2], ['handed', 'read', 2]] as const) {
     {
       let clock = T;
       let seven: NodeSnapshot = dead(7);
@@ -818,8 +820,14 @@ test('a ladder ping or routed read that fails after the tick that ended its outa
       const tickAt = async (m: number) => { clock = T + m * MIN; h.tick(); await new Promise((r) => setImmediate(r)); };
       try {
         let m = 0;
+        if (nth === 2) {
+          for (; m <= 4; m++) await tickAt(m);
+          seven = node(7);
+          await tickAt(m++);
+          seven = dead(7);
+        }
         for (; parked.length === 0 && m <= 200; m++) await tickAt(m);
-        assert.equal(parked.length, 1, `${end} ${lane}: one in flight`);
+        assert.equal(parked.length, 1, `${end} ${lane} ${nth}: one in flight`);
         if (end === 'handed') departed = [7];
         else seven = node(7);
         await tickAt(m);
@@ -828,11 +836,53 @@ test('a ladder ping or routed read that fails after the tick that ended its outa
         const n7 = h.snapshot().nodes.find((n) => n.nodeId === 7);
         // Recovered, the node keeps its miss streak (an answer resets it), and
         // nothing of the ladder.
-        got[`${end} ${lane}`] = end === 'alive' ? [n7?.attempts, n7?.launchFailures] : n7 ?? null;
+        got[`${end} ${lane} ${nth}`] = end === 'alive' ? [n7?.attempts, n7?.launchFailures] : n7 ?? null;
       } finally { h.stop(); }
     }
   }
-  assert.deepEqual(got, { 'handed ping': null, 'handed read': null, 'alive ping': [0, 0] });
+  assert.deepEqual(got, { 'handed ping 1': null, 'handed read 1': null, 'alive ping 1': [0, 0], 'handed ping 2': null, 'handed read 2': null });
+});
+
+test('a ladder ping or routed read that never leaves is given back in a node\'s second outage as in its first: the give-up claims only what was sent (v0.82.0 review)', async () => {
+  // Round 45: the refund guard was tested only on failures it must refuse. One
+  // that refused every failure after a node's first outage passed the suite,
+  // and the add-on would have said the node ignored three pings none of which
+  // left.
+  const { startAutoPing } = await import('../src/zwave/autoPing');
+  const got: Record<string, unknown> = {};
+  for (const lane of ['ping', 'read'] as const) {
+    for (const nth of [1, 2]) {
+      let clock = T;
+      let seven: NodeSnapshot = dead(7);
+      const lines: string[] = [];
+      const refused = async () => ({ ok: false }) as never;
+      const taken = async () => true as never;
+      const h = startAutoPing({
+        nodes: () => mesh(20, [seven]), controller: () => null, ready: () => true,
+        ping: lane === 'ping' ? refused : taken, read: lane === 'read' ? refused : taken, canRead: (n) => n === 7,
+        departed: () => [], log: (_l, n, text) => { if (n === 7) lines.push(text); },
+        config: cfg({ staleMs: 10_000 * MIN }), tickMs: 1_000_000, now: () => clock, setTimer: (fn) => fn(),
+      });
+      const tickAt = async (m: number) => { clock = T + m * MIN; h.tick(); await new Promise((r) => setImmediate(r)); };
+      try {
+        let m = 0;
+        if (nth === 2) {
+          for (; m <= 4; m++) await tickAt(m);
+          seven = node(7);
+          await tickAt(m++);
+          seven = dead(7);
+        }
+        for (; m <= 600; m++) await tickAt(m);
+        const n7 = h.snapshot().nodes.find((n) => n.nodeId === 7)!;
+        got[`${lane} ${nth}`] = [n7.attempts, n7.launchFailures, n7.gaveUp, n7.launchGaveUp,
+          lines.filter((l) => /giving up|never left/.test(l)).map((l) => l.slice(0, l.indexOf(' — ')))];
+      } finally { h.stop(); }
+    }
+  }
+  const pings = [0, 3, false, true, ['auto-ping: node 7 could not be probed 3× in a row']];
+  // "3 pings", not "3 pings or 3 routed reads": no read left.
+  const reads = [3, 0, true, false, ['auto-ping: node 7 did not answer 3 pings']];
+  assert.deepEqual(got, { 'ping 1': pings, 'ping 2': pings, 'read 1': reads, 'read 2': reads });
 });
 
 test('the runner does not probe until the roster is ready', async () => {
