@@ -788,12 +788,15 @@ export function missedReplyWindow(buckets: readonly CoarseBucket[], now: number,
 
 /** The window a node's missed-replies verdict reads now (v0.82.0), or null
  *  when it cannot be judged. To RAISE, the window must be able to hold a raise;
- *  a raised one is judged on any acknowledged send, so a node read four times
- *  a day does not drop out each time its oldest read leaves the day (review:
- *  it hid four times a day). */
+ *  a raised one is judged on any half-hour that gave a verdict, so a node read
+ *  four times a day does not drop out each time its oldest read leaves the day
+ *  (review: it hid four times a day). A window whose every half-hour gave none
+ *  (sends that owe no reply: Sets, a sweep's NoOp pings) judges nothing: it
+ *  rates no node, and a raised one is held, not cleared (review). */
 function missedReplyJudged(node: NodeSnapshot, buckets: readonly CoarseBucket[], now: number, settleMs: number, raised: boolean): MissedReplyWindow | null {
   if (!missedReplyEligible(node)) return null;
-  return raised ? missedReplyScan(buckets, now, settleMs) : missedReplyWindow(buckets, now, settleMs);
+  const w = raised ? missedReplyScan(buckets, now, settleMs) : missedReplyWindow(buckets, now, settleMs);
+  return w == null || w.judgedBuckets === 0 ? null : w;
 }
 
 
@@ -1350,9 +1353,10 @@ export function detectSymptoms(input: DetectInput, state: SymptomState): Symptom
       const mw = missedReplyJudged(node, coarse, now, input.probeAnswerSpanMs ?? PROBE_ANSWER_SPAN_MS, raised);
       if (mw == null) {
         // Cannot judge (sleeping or FLiRS, Dead, listening flag unknown, clock
-        // behind; to raise, too few sends or half-hours with a send; raised, none). An arming entry goes after the
-        // dwell; a raised one is HELD (not shown, still live) for a day after
-        // it was last judged, then goes.
+        // behind; no half-hour that gave a verdict; to raise, too few sends or
+        // half-hours with a send). An arming entry goes after the dwell; a
+        // raised one is HELD (not shown, still live) for a day after it was
+        // last judged, then goes.
         if (me) {
           if (raised && now - me.lastSeen > MISSED_REPLY_WINDOW_MS) input.heldExpired?.(mk);
           if (now - me.lastSeen > (raised ? MISSED_REPLY_WINDOW_MS : DWELL_MS)) state.delete(mk);

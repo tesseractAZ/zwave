@@ -2155,6 +2155,8 @@ test('a symptom the Log holds open that no card shows gives REMEDY a state of it
   assert.deepEqual([40, 50, 60].map((cols) => at(cols, [head])[0]), ['    ◷ None shown, but 1 not seen to end:', '    ◷ None shown, but 1 not seen to end:', '    ◷ No symptom is shown, but 1 has not been seen to end:']);
   assert.equal(at(38, Array.from({ length: 10 }, (_, i) => ({ ...head, nodeId: 10 + i })))[0], '    ◷ 10 not seen to end:');
   // In node order, then by kind; the reason outlasts the name, the kind the reason.
+  // The MESH row is defensive: a held mesh-interference always has the
+  // controller-degraded card beside it, and beside a card no row is drawn.
   const two: Open = [{ nodeId: 11, kind: 's2-desync', why: 'held' }, { nodeId: 10, kind: 'return-path-degraded', why: 'off-roster' }, head, { nodeId: null, kind: 'mesh-interference', why: 'held' }];
   assert.deepEqual(at(80, two).slice(0, 7), ['    ◷ No symptom is shown, but 4 have not been seen to end:', '    MESH — mesh-interference (cannot be judged now)', '    #10 Hall Repeater — edge-cluster (off the roster)',
     '    #10 Hall Repeater — return-path-degraded (off the roster)', '    #11 Node 11 — s2-desync (cannot be judged now)', '    They were raised earlier and no end has been logged, so this is not', '    an all-clear.']);
@@ -2173,12 +2175,16 @@ test('a symptom the Log holds open that no card shows gives REMEDY a state of it
   const none = render(80, [head], { total: 0, timeoutReady: 0, rttReady: 0, rssiReady: 0 });
   assert.ok(none[1].endsWith('  not seen to end'));
   assert.doesNotMatch(none.join('\n'), /No devices|0\/0/);
-  // A node-down whose node answers now ends at the engine's next tick.
-  const down = (nodeId: number): Open[number] => ({ nodeId, kind: 'node-down', why: 'off-roster' });
-  assert.ok(render(80, [down(7)])[1].endsWith('  all clear'));
-  assert.ok(render(80, [down(10)])[1].endsWith('  not seen to end'));
-  // Another kind on a node back on the roster waits for that tick.
-  assert.equal(at(80, [{ nodeId: 7, kind: 'rtt-degraded', why: 'off-roster' }])[1], '    #7 Node 7 Longish Name — rtt-degraded (back, not judged yet)');
+  // A node-down whose node answers now is open until a tick judges it: the
+  // next one, or for a replacement the first after its interview.
+  const down = (nodeId: number, why: Open[number]['why'] = 'off-roster'): Open[number] => ({ nodeId, kind: 'node-down', why });
+  for (const [why, text] of [['back', 'back, not judged yet'], ['interview', 'being interviewed'], ['registry', 'just interviewed'], ['off-roster', 'off the roster']] as const) {
+    const r = render(80, [down(7, why)]);
+    assert.ok(r[1].endsWith('  not seen to end'), `${why}: ${r[1]}`);
+    assert.equal(at(80, [down(7, why)])[1], `    #7 Node 7 Longish Name — node-down (${text})`);
+    assert.doesNotMatch(r.join('\n'), /All clear|firing/, why);
+  }
+  assert.ok(render(80, [])[1].endsWith('  all clear'));
   // Under a kept summons: its own node-down is not listed twice, and the
   // heading does not say there are no symptoms.
   const gave: Partial<DataProvider> = { autoPingState: () => apSnap([apNode({ nodeId: 10, deadSinceMs: now - 90 * 60_000, attempts: 3, gaveUp: true, offRosterSinceMs: now - 2 * 60_000 })]) };
@@ -2188,8 +2194,12 @@ test('a symptom the Log holds open that no card shows gives REMEDY a state of it
   const i = s.indexOf('    Not shown, and not seen to end:');
   assert.ok(i > 5, s.join('\n'));
   assert.deepEqual(s.slice(i + 1, i + 3).map((l) => l.trimEnd()), ['    #11 Node 11 — rtt-degraded (off the roster)', '']);
+  // Another kind on the kept node itself has no row above, so it has one here.
+  const same = render(80, [down(10), { nodeId: 10, kind: 'rtt-degraded', why: 'off-roster' }], {}, gave);
+  assert.deepEqual(same.filter((l) => /\(off the roster\)/.test(l)).map((l) => l.trimEnd()), ['    #10 Hall Repeater — rtt-degraded (off the roster)']);
   const alone = render(80, [down(10)], {}, gave);
-  assert.equal(alone[3], '    ✗ No symptoms, but 1 node needs a human — no card shows it:');
+  assert.equal(alone[3], '    ✗ 1 node needs a human — no card shows it:');
+  assert.equal(render(80, [], {}, gave)[3], '    ✗ No symptoms, but 1 node needs a human — no card shows it:');
   assert.doesNotMatch(alone.join('\n'), /seen to end/);
   // Beside a card, which makes no claim of health, nothing is added.
   assert.doesNotMatch(render(80, [head], {}, {}, [sym()]).join('\n'), /seen to end/);
@@ -2208,4 +2218,23 @@ test('a re-interview is blocked on every card of a node whose replies go missing
   assert.match(row([chatty(6), missed]), /⊘ replies lost — an interview needs them/);
   assert.doesNotMatch(row([chatty(7), missed]), /⊘/);
   assert.doesNotMatch(row([chatty(6)]), /⊘/);
+});
+
+test('with no fresh data the unrated nodes are not called quiet, at every width; a card names a node off the roster as the Log does (v0.82.0 review)', () => {
+  // With the statistics feed or the engine stopped, every node is unrated
+  // whatever its traffic, and "too quiet, asleep or Dead" is not why.
+  const at = (cols: number, over: Partial<typeof ENG>): string => {
+    const lines = renderRemedy(engCtx(cols, 30, { ...ENG, total: 38, timeoutReady: 38, rttReady: 38, rssiReady: 38, timeoutWindowBlind: 38, stale: true, ...over }));
+    fits(lines, cols, `${cols}`);
+    return plain(lines);
+  };
+  const line = (t: string, re: RegExp): string => t.split('\n').find((l) => re.test(l))?.trimEnd() ?? '';
+  assert.deepEqual([80, 60, 40].map((cols) => line(at(cols, {}), /\(38/)), ['    (38 of 38: not rated on timeouts — no fresh data in 10 min.)',
+    '    (38 of 38: no fresh data to rate timeouts.)', '    (38/38 not rated on timeouts.)']);
+  assert.deepEqual([80, 60, 50, 40].map((cols) => line(at(cols, { rttReady: 1 }), /timeout: 38/)), ['    timeout: 38 not rated — no fresh data in the last 10 min.',
+    '    timeout: 38 not rated — no fresh data.', '    timeout: 38 not rated — no fresh data.', '    timeout: 38 not rated.']);
+  for (const cols of [40, 60, 80, 120]) assert.doesNotMatch(at(cols, {}) + at(cols, { rttReady: 1 }), /too quiet/);
+  const card = plain(renderRemedy(ctxWith(80, 30, [sym({ nodeId: 10, kind: 'node-down', narrative: 'Down.' })], { nodeById: () => undefined, nodeName: (id) => (id === 10 ? 'Hall Seven' : null) })));
+  assert.match(card, /#10 Hall Seven/);
+  assert.doesNotMatch(card, /Node 10/);
 });

@@ -1005,20 +1005,31 @@ test('missed-replies: the evidence row counts every answered half-hour of the ne
   assert.equal(s?.evidence[1].value, '3; the newest 4 answered');
 });
 
-test('missed-replies rated: a node not raised is rated exactly when its window can hold a raise (review)', () => {
-  // A raised one is rated on any window with an acknowledged send (the scan); see 'thin, raised' above.
+test('missed-replies rated: a node not raised is rated exactly when its window can hold a raise and some half-hour gave a verdict (review)', () => {
+  // A raised one is rated on any half-hour that gave a verdict (the scan); see 'thin, raised' above.
   const rated = (coarse: CoarseBucket[], over: Partial<NodeSnapshot> = {}) => {
     const ids: number[] = [];
     detectSymptoms({ ...input(T, { 16: coarse }, { nodes: [node(1), node(16, over)] }), missedReplyRated: (id) => { ids.push(id); } }, new Map());
     return ids;
   };
-  assert.deepEqual(rated(ring(bucket(3, { tx: 2 }), bucket(2, { tx: 2 }), bucket(1, { tx: 2 }))), [16], 'Set-only sends, 6 in 3 half-hours: rated');
+  // Sends that owe no reply, Sets or the sweep's NoOp pings of a node with no
+  // value to read, judge nothing: v0.81.0 counted such a node unmeasured.
+  assert.deepEqual(rated(ring(bucket(3, { tx: 2 }), bucket(2, { tx: 2 }), bucket(1, { tx: 2 }))), [], 'Set-only sends, 6 in 3 half-hours: not rated');
+  assert.deepEqual(rated(ring(bucket(3, { tx: 2 }), bucket(2, { tx: 2, rx: 2 }), bucket(1, { tx: 2 }))), [16], 'one half-hour answered: rated');
+  assert.deepEqual(rated(ring(bucket(3, { tx: 2 }), bucket(2, { tx: 2, to: 1 }), bucket(1, { tx: 2 }))), [16], 'one half-hour missed: rated');
   const thin = ring(bucket(3, { tx: 1, to: 1 }), bucket(2, { tx: 1, to: 1, rx: 2 }), bucket(1, { tx: 1, to: 1 }));
   assert.deepEqual(rated(thin), [], 'thin, with received commands: not rated');
   assert.deepEqual(rated(thin, { isLongRange: true }), [], 'thin, Long-Range: not rated');
   const state: SymptomState = new Map([[KEY, matured()]]);
-  detectSymptoms(input(T, { 16: ring(bucket(5, { tx: 3 }), bucket(3, { tx: 3 })) }), state);
-  assert.equal(state.has(KEY), false, 'raised, Set-only sends, no miss: cleared, not held');
+  // No reply came back in it, so it is no evidence that they do: held, as with
+  // no sends at all, and withdrawn a day after it was last judged.
+  const expired: string[] = [];
+  const at = (now: number, coarse: CoarseBucket[]) => detectSymptoms({ ...input(now, { 16: coarse }), heldExpired: (k) => { expired.push(k); } }, state);
+  assert.equal(mr(at(T, ring(bucket(5, { tx: 3 }), bucket(3, { tx: 3 })))), undefined, 'raised, Set-only sends, no miss: not shown');
+  const e = state.get(KEY);
+  assert.deepEqual([e?.raised, e?.held, expired], [true, true, []], 'held, not cleared');
+  at(e!.lastSeen + 24 * 3_600_000 + 1, ring());
+  assert.deepEqual([state.has(KEY), expired], [false, [KEY]], 'withdrawn, not cleared');
 });
 
 test('missed-replies eligibility: Unknown status and a failed interview blind neither the raise nor a raised one (review)', () => {

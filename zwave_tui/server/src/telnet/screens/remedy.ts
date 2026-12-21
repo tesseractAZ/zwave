@@ -781,6 +781,7 @@ const UNSHOWN_TEXT: Record<UnshownSymptom['why'], string> = {
   'off-roster': 'off the roster',
   interview: 'being interviewed',
   registry: 'just interviewed',
+  back: 'back, not judged yet',
   held: 'cannot be judged now',
 };
 /** Rows of them REMEDY draws before it counts the rest. */
@@ -809,7 +810,7 @@ export function renderRemedy(ctx: ScreenCtx): string[] {
   const W = view.cols;
   const now = Date.now();
   const symptoms = data.symptoms();
-  const nameOf = (id: number): string => data.nodeById(id)?.name ?? `Node ${id}`;
+  const nameOf = (id: number): string => data.nodeById(id)?.name ?? data.nodeName?.(id) ?? `Node ${id}`;
   const nodeOf = (id: number): NodeSnapshot | undefined => data.nodeById(id);
   // An auto-ping runner exists (v0.79.9): its snapshot is null exactly when
   // index.ts started none. A CAPABILITY, so it stays true while paused or
@@ -853,15 +854,15 @@ export function renderRemedy(ctx: ScreenCtx): string[] {
     keptSummonsRows(n, nodeOf(n.nodeId)?.name ?? data.nodeName?.(n.nodeId) ?? `Node ${n.nodeId}`, nodeOf(n.nodeId) != null, now, W, lead, '      ');
 
   // Symptoms the Log holds open that no card shows (v0.82.0 review): held, or
-  // on a node the engine did not judge. The list is the last tick's, so a
-  // node-down whose node answers now is left out, as its summons is above; a
-  // kept summons' own rows stand for its node-down.
-  const unshown = (data.unshownSymptoms?.() ?? [])
-    .filter((u) => u.kind !== 'node-down' || u.nodeId == null || !(answers({ nodeId: u.nodeId }) || kept.some((n) => n.nodeId === u.nodeId)))
+  // on a node the engine did not judge. A kept summons' own rows stand for its
+  // node-down.
+  const open = data.unshownSymptoms?.() ?? [];
+  const unshown = open
+    .filter((u) => u.kind !== 'node-down' || !kept.some((n) => n.nodeId === u.nodeId))
     .sort((a, b) => (a.nodeId ?? 0) - (b.nodeId ?? 0) || a.kind.localeCompare(b.kind));
   const unshownRows = (): string[] => {
     const rows = unshown.slice(0, UNSHOWN_ROWS).map((u) => {
-      const why = u.why === 'off-roster' && u.nodeId != null && nodeOf(u.nodeId) != null ? 'back, not judged yet' : UNSHOWN_TEXT[u.why];
+      const why = UNSHOWN_TEXT[u.why];
       const id = u.nodeId == null ? 'MESH' : `#${u.nodeId}`;
       const name = u.nodeId == null ? '' : ` ${nodeOf(u.nodeId)?.name ?? data.nodeName?.(u.nodeId) ?? `Node ${u.nodeId}`}`;
       const forms = [`    ${id}${name} — ${u.kind} (${why})`, `    ${id} — ${u.kind} (${why})`, `    ${id} — ${u.kind}`];
@@ -1045,9 +1046,8 @@ export function renderRemedy(ctx: ScreenCtx): string[] {
       const counts = (): string[] => [
         c.grey(`      timeouts ${eng.timeoutReady}/${eng.total}`),
         // v0.80.0: nodes no timeout detector can RATE (v0.82.0: under 20 sends
-        // in 10 min AND no 24 h missed-replies verdict — too few sends or
-        // half-hours with a send, sleeping, FLiRS or Dead, listening flag
-        // unknown, or a clock stepped back) —
+        // in 10 min AND no 24 h missed-replies verdict; the reasons are at
+        // EngineStatus.timeoutWindowBlind) —
         // `timeouts 33/39` alone read as 33 nodes judged. Its own field
         // beside the series it qualifies.
         ...(eng.timeoutWindowBlind > 0 ? [c.grey(`unmeasured ${eng.timeoutWindowBlind}`)] : []),
@@ -1086,7 +1086,11 @@ export function renderRemedy(ctx: ScreenCtx): string[] {
       // v0.82.0: no timeout detector rates them — missed-replies judges a
       // quiet listening node over 24 h, so only the truly unrated are counted.
       const unmeasuredNote = (): string[] => (eng.timeoutWindowBlind > 0
-        ? [c.grey(fitForm([
+        ? [c.grey(fitForm(eng.stale ? [
+          `    timeout: ${eng.timeoutWindowBlind} not rated — no fresh data in the last 10 min.`,
+          `    timeout: ${eng.timeoutWindowBlind} not rated — no fresh data.`,
+          `    timeout: ${eng.timeoutWindowBlind} not rated.`,
+        ] : [
           `    timeout: ${eng.timeoutWindowBlind} not rated — too quiet, asleep or Dead; no timeout detector judges them.`,
           `    timeout: ${eng.timeoutWindowBlind} not rated — too quiet, asleep or Dead; timeout detectors skip them.`,
           `    timeout: ${eng.timeoutWindowBlind} too quiet, asleep or Dead — timeout detectors skip them.`,
@@ -1147,8 +1151,9 @@ export function renderRemedy(ctx: ScreenCtx): string[] {
         const needs = k === 1 ? 'needs' : 'need';
         // With no learned yardstick at all, "no symptoms" would describe the
         // instrument, as the learning state below says of itself; and with one
-        // not seen to end it would be false.
-        const but = unshown.length > 0 || (eng.timeoutReady === 0 && eng.rttReady === 0) ? '' : 'No symptoms, but ';
+        // open in the Log, the kept node's own node-down included, it would be
+        // false.
+        const but = open.length > 0 || (eng.timeoutReady === 0 && eng.rttReady === 0) ? '' : 'No symptoms, but ';
         body.push(c.red(clipWords(pickHead([
           `    ✗ ${but}${k} node${k === 1 ? '' : 's'} ${needs} a human — no card shows ${k === 1 ? 'it' : 'them'}:`,
           `    ✗ ${but}${k} ${needs} a human:`,
@@ -1277,8 +1282,13 @@ export function renderRemedy(ctx: ScreenCtx): string[] {
         if (eng.timeoutWindowBlind > 0) {
           const b = eng.timeoutWindowBlind;
           const forms = [
-            `    (${b} of ${eng.total}: not rated on timeouts — too quiet, asleep or Dead.)`,
-            `    (${b} of ${eng.total}: too quiet, asleep or Dead to rate timeouts.)`,
+            ...(eng.stale ? [
+              `    (${b} of ${eng.total}: not rated on timeouts — no fresh data in 10 min.)`,
+              `    (${b} of ${eng.total}: no fresh data to rate timeouts.)`,
+            ] : [
+              `    (${b} of ${eng.total}: not rated on timeouts — too quiet, asleep or Dead.)`,
+              `    (${b} of ${eng.total}: too quiet, asleep or Dead to rate timeouts.)`,
+            ]),
             `    (${b}/${eng.total} not rated on timeouts.)`,
           ];
           body.push(c.grey(clipWords(forms.find((f) => visLen(f) <= W) ?? forms[forms.length - 1], W)));

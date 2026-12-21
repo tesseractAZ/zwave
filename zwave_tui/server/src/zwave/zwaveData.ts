@@ -97,8 +97,9 @@ export interface OpenEpisodeSummary extends OpenEpisodeView {
 export type Unjudged = 'off-roster' | 'interview' | 'registry';
 
 /** A symptom the Log holds open that the last engine tick did not show, and
- *  why: its node was not judged, or the detector holds it (v0.82.0 review). */
-export interface UnshownSymptom { nodeId: number | null; kind: SymptomKind; why: Unjudged | 'held' }
+ *  why as of now: its node is not judged, or is again from the next tick
+ *  ('back'), or the detector holds it (v0.82.0 review). */
+export interface UnshownSymptom { nodeId: number | null; kind: SymptomKind; why: Unjudged | 'back' | 'held' }
 import { computeInterference } from './interference';
 
 /**
@@ -1250,6 +1251,9 @@ class ZwaveDataImpl implements ZwaveData {
   private lastSymptoms: Symptom[] = [];
   /** Nodes missed-replies judged on the tick that produced lastSymptoms (v0.82.0). */
   private missedReplyRatedIds: ReadonlySet<number> = new Set();
+  /** The engine's first and last tick since start (v0.82.0 review). */
+  private firstEngineAt: number | null = null;
+  private lastEngineAt: number | null = null;
   /** The degraded alarm's node-down hold (v0.80.1), judged once per engine
    *  tick, and what it held on the last one. It reads the engine's node-down
    *  dwells (v0.82.0), so a counted node-down stays counted while its dwell
@@ -1261,8 +1265,8 @@ class ZwaveDataImpl implements ZwaveData {
    *  because a Set cannot tell a `watch` that became `crit` from one that never
    *  moved, and cannot name the node when the symptom later clears. */
   private loggedSymptomKeys = new Map<string, LoggedSymptom>();
-  /** See unshownSymptoms. */
-  private lastUnshown: UnshownSymptom[] = [];
+  /** See unshownSymptoms; `held` by the detector, its node judged. */
+  private lastUnshown: { key: string; nodeId: number | null; kind: SymptomKind; held: boolean }[] = [];
   /** M5 outcome LEDGER (learned efficacy vs the no-action control arm). */
   private readonly outcomes: OutcomeStore | null;
   /** Symptom key → first tick it went absent, for the confirmation-window before
@@ -2035,6 +2039,8 @@ class ZwaveDataImpl implements ZwaveData {
     );
     this.lastSymptoms = symptoms;
     this.missedReplyRatedIds = mrRated;
+    this.firstEngineAt ??= now;
+    this.lastEngineAt = now;
     this.lastNodeDownHeld = this.nodeDownHold.judge(symptoms, this.autoPingState(), now);
     // v0.79.3: a raised node-down, a start death or a driver restart seen —
     // what a crash restart or a power cut must not lose — reaches disk within
@@ -2081,15 +2087,9 @@ class ZwaveDataImpl implements ZwaveData {
     const { next, events } = diffSymptomLog(this.loggedSymptomKeys, symptoms, unjudged, expired, handed);
     this.loggedSymptomKeys = next;
     for (const e of events) this.pushEvent('net', e.severity, 'symptom', e.nodeId, e.text);
-    // Why no judged tick shows a node's key: it is off the roster, or back and
-    // not judged yet.
-    const unjudgedWhy = (nodeId: number | null): Unjudged => {
-      const n = this.lastNodes.find((x) => x.nodeId === nodeId);
-      return n == null ? 'off-roster' : n.ready ? 'registry' : 'interview';
-    };
     const shownKeys = new Set(symptoms.map((s) => `${s.nodeId ?? 'mesh'}:${s.kind}`));
-    this.lastUnshown = [...next].filter(([k]) => !shownKeys.has(k)).map(([k, was]) => ({ nodeId: was.nodeId, kind: was.kind,
-      why: notJudged(k, was.nodeId, was.kind) || (was.nodeId != null && !onRoster.has(was.nodeId)) ? unjudgedWhy(was.nodeId) : 'held' }));
+    this.lastUnshown = [...next].filter(([k]) => !shownKeys.has(k)).map(([k, was]) => ({ key: k, nodeId: was.nodeId, kind: was.kind,
+      held: !notJudged(k, was.nodeId, was.kind) && (was.nodeId == null || onRoster.has(was.nodeId)) }));
     // M5: advance the outcome ledger's episode lifecycle off the same signal.
     // The ledger follows the Log (v0.82.0 review): an open episode whose symptom
     // is not judged this tick goes on, held. It entered its confirmation window
@@ -2101,7 +2101,7 @@ class ZwaveDataImpl implements ZwaveData {
     // it raises it, or its detector still reads the failed device's samples. A
     // HELD one is not: an edge cluster is never waiting, and s2-desync's flag,
     // its node not judged, is what the last judged tick left.
-    for (const ep of waiting) this.unjudgedSince.set(ep.key, { at: this.unjudgedSince.get(ep.key)?.at ?? now, why: unjudgedWhy(ep.nodeId) });
+    for (const ep of waiting) this.unjudgedSince.set(ep.key, { at: this.unjudgedSince.get(ep.key)?.at ?? now, why: this.unjudgedWhy(ep.nodeId) });
     this.updateEpisodes(symptoms, now, [...held, ...waiting]);
     const waitingKeys = new Set(waiting.map((ep) => ep.key));
     for (const k of [...this.unjudgedSince.keys()]) if (shownKeys.has(k) || !(waitingKeys.has(k) || this.pendingResolve.has(k))) this.unjudgedSince.delete(k);
@@ -3111,9 +3111,22 @@ class ZwaveDataImpl implements ZwaveData {
    *  tick did not show (v0.82.0 review): held, or on a node it did not judge.
    *  With one of these an empty symptom list is no all-clear. An eviction, a
    *  device swap or a home-id change since the tick takes the Log's keys, and
-   *  these with them. */
+   *  these with them. Why each is not shown is read now, not at the tick: the
+   *  node may have left, come back or finished its interview since. */
   unshownSymptoms(): UnshownSymptom[] {
-    return this.lastUnshown.filter((u) => this.loggedSymptomKeys.has(`${u.nodeId ?? 'mesh'}:${u.kind}`));
+    return this.lastUnshown.filter((u) => this.loggedSymptomKeys.has(u.key)).map(({ key, nodeId, kind, held }) => {
+      const gone = nodeId != null && !this.lastNodes.some((n) => n.nodeId === nodeId);
+      // An edge cluster is judged on its members, whatever its head reads.
+      const waits = nodeId != null && kind !== 'edge-cluster' && this.returnedUnready.get(nodeId)?.has(key) === true;
+      return { nodeId, kind, why: gone || waits ? this.unjudgedWhy(nodeId) : held ? 'held' : 'back' };
+    });
+  }
+
+  /** Why no tick judges a node's logged keys: it is off the roster, or back and
+   *  not judged yet. */
+  private unjudgedWhy(nodeId: number | null): Unjudged {
+    const n = this.lastNodes.find((x) => x.nodeId === nodeId);
+    return n == null ? 'off-roster' : n.ready ? 'registry' : 'interview';
   }
 
   /** When the problem behind a node's RAISED node-down began (v0.82.0
@@ -3277,11 +3290,21 @@ class ZwaveDataImpl implements ZwaveData {
     // on a recent failed delivery instead. The two return-path detectors still
     // need a rate and still skip.) Since v0.82.0 a node counts only when no
     // timeout detector rates it: its 10-minute window too thin AND no 24 h
-    // missed-replies verdict (too few sends or half-hours with a send,
-    // sleeping, FLiRS or Dead, listening flag unknown, or a clock stepped back). The verdict is the one the detector
+    // missed-replies verdict (too few sends or half-hours with a send, no
+    // half-hour that gave a verdict, sleeping, FLiRS or Dead, listening flag
+    // unknown, or a clock stepped back). The verdict is the one the detector
     // reached on the tick whose symptoms are shown (missedReplyRated), not one
     // recomputed now against a roster polled since: a node it shows is never
     // also counted (review: a node read Dead between ticks was both).
+    // It judges the day up to the newest statistics, so with none for 10 min,
+    // or no engine tick (the roster poll failing), it says nothing of now: only
+    // the nodes it is shown for are rated then (review: the count read 0 for a
+    // day, or without end, where v0.81.0 counted every node).
+    const old = (t: number | null): boolean => t != null && now - t > STATS_FEED_DEAD_MS;
+    const stale = old(this.lastEngineAt) || old(this.lastStatsAt ?? this.firstEngineAt);
+    const rated = stale
+      ? new Set(this.lastSymptoms.filter((s) => s.kind === 'missed-replies').map((s) => s.nodeId))
+      : this.missedReplyRatedIds;
     let timeoutWindowBlind = 0;
     let total = 0;
     for (const n of this.lastNodes) {
@@ -3293,10 +3316,10 @@ class ZwaveDataImpl implements ZwaveData {
       else if (rttYardstick(rn, this.rttConfirmable(n))?.basis === 'ceiling') rttCeiling += 1;
       if (this.baselines.rssiNormal(n.nodeId, now)?.ready) rssiReady += 1;
       if (windowTimeoutRate(this.evidence(n.nodeId), now) == null
-        && !this.missedReplyRatedIds.has(n.nodeId)) timeoutWindowBlind += 1;
+        && !rated.has(n.nodeId)) timeoutWindowBlind += 1;
     }
     // An engine with no evidence store never runs: nothing to wait for.
-    return { enabled: true, ready: timeoutReady, total, timeoutReady, timeoutWindowBlind, rttReady, rttCeiling, rssiReady, band, bands: N_BANDS, ran: this.carryTaken || this.evidenceStore == null };
+    return { enabled: true, ready: timeoutReady, total, timeoutReady, timeoutWindowBlind, rttReady, rttCeiling, rssiReady, band, bands: N_BANDS, ran: this.carryTaken || this.evidenceStore == null, stale };
   }
 
   /** Fold each node's since-last-tick interval mean into its coarse ring. */

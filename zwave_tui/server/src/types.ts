@@ -241,10 +241,11 @@ export interface EngineStatus {
   timeoutReady: number;
   /** Nodes no timeout detector could rate this tick: the 10-minute window
    *  held fewer than the minimum transmissions AND missed-replies gives no
-   *  24 h verdict (too few sends or half-hours with a send, sleeping, FLiRS or Dead,
-   *  listening flag unknown, or
-   *  a clock stepped back; v0.82.0). They are NOT clear — they are unmeasured. `weak-signal` falls back to a recent
-   *  failed delivery (v0.67.0, v0.69.0). */
+   *  24 h verdict (too few sends or half-hours with a send, no half-hour that
+   *  gave a verdict, sleeping, FLiRS or Dead, listening flag unknown, a clock
+   *  stepped back, or `stale`; v0.82.0). They are NOT clear — they are
+   *  unmeasured. `weak-signal` falls back to a recent failed delivery (v0.67.0,
+   *  v0.69.0). */
   timeoutWindowBlind: number;
   /** Nodes whose RTT baseline has graduated in `band`. */
   rttReady: number;
@@ -263,6 +264,9 @@ export interface EngineStatus {
    *  the first tick — so Home Assistant is not sent the states yet. Absent
    *  reads as true. */
   ran?: boolean;
+  /** No statistics, or no engine tick, for over 10 minutes (v0.82.0 review):
+   *  a 24 h verdict reached before that rates no node now. */
+  stale?: boolean;
 }
 
 /** M5 learned efficacy of an action against a symptom kind — read by the planner

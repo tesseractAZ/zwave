@@ -8132,9 +8132,11 @@ async function unjudgedRig() {
   assert.equal(r.episode('5:return-path-degraded')?.confirming, false, 'fixture guard: open');
   const n5 = r.roster.get(5)!;
   /** Off the roster; back not ready, its replacement being interviewed; ready, its registry load run. */
-  const leave = () => { r.roster.delete(5); };
+  const poll = () => { (r.zd as unknown as { lastNodes: NodeSnapshot[] }).lastNodes = [...r.roster.values()]; };
+  const leave = () => { r.roster.delete(5); poll(); };
   const back = (ready: boolean, held = !ready) => {
     r.roster.set(5, { ...n5, ready } as NodeSnapshot);
+    poll();
     if (held) inner.returnedUnready.set(5, new Set(['5:return-path-degraded'])); else inner.returnedUnready.delete(5);
   };
   const act = (kind: 'ping' | 'healNode', from: number, to: number) => {
@@ -8989,19 +8991,26 @@ test('a symptom not seen to end says why by where its node stands, and goes with
     const why = () => r.zd.unshownSymptoms().map((u) => `${u.nodeId} ${u.kind} ${u.why}`);
     r.leave();
     r.bad.delete(5);
+    // Each reason is as of the frame: before the engine's next tick, and after it.
+    const text = { 'off-roster': 'off the roster', interview: 'being interviewed', registry: 'just interviewed', back: 'back, not judged yet' };
+    const reads = (w: keyof typeof text, when: string) => {
+      assert.deepEqual(why(), [`5 return-path-degraded ${w}`], when);
+      assert.ok(rigScreen(r, renderRemedy, 'remedy', 80, 30).includes(`\n    #5 Node 5 — return-path-degraded (${text[w]})\n`), when);
+    };
     r.tick(9);
-    assert.deepEqual(why(), ['5 return-path-degraded off-roster']);
-    // Back on the roster between two ticks: the tick's reason is stale.
+    reads('off-roster', 'left');
     r.back(false);
-    assert.match(rigScreen(r, renderRemedy, 'remedy', 80, 30), /\n {4}#5 Node 5 — return-path-degraded \(back, not judged yet\)\n/);
+    reads('interview', 'back not ready, before a tick');
     r.tick(10);
-    assert.deepEqual(why(), ['5 return-path-degraded interview']);
-    assert.match(rigScreen(r, renderRemedy, 'remedy', 80, 30), /\n {4}#5 Node 5 — return-path-degraded \(being interviewed\)\n/);
+    reads('interview', 'back not ready');
+    r.leave();
+    reads('off-roster', 'left again, before a tick');
     r.back(true, true);
+    reads('registry', 'ready, its load not run, before a tick');
     r.tick(11);
-    assert.deepEqual(why(), ['5 return-path-degraded registry']);
-    assert.match(rigScreen(r, renderRemedy, 'remedy', 80, 30), /\n {4}#5 Node 5 — return-path-degraded \(just interviewed\)\n/);
+    reads('registry', 'ready, its load not run');
     r.back(true);
+    reads('back', 'its load run, before a tick');
     r.tick(12);
     assert.deepEqual([why(), r.lines().at(-1)], [[], '5 return-path-degraded cleared'], 'judged again, and seen to end');
   } finally { r.done(); }
@@ -9014,4 +9023,154 @@ test('a symptom not seen to end says why by where its node stands, and goes with
     assert.deepEqual(q.zd.unshownSymptoms(), [], 'evicted by the poll');
     assert.doesNotMatch(blinkScreen(q, 'remedy', 80).join('\n'), /seen to end|#7/);
   } finally { q.done(); }
+});
+
+/* ── v0.82.0 review, round 42 ─────────────────────────────────────────── */
+
+test('a replaced node\'s node-down is not seen to end until its interview is over and a tick judges it: REMEDY lists it all that time, from the poll that brings it back (v0.82.0 review)', async () => {
+  // Round 41 left out a node-down whose node reads Alive, as one the next tick
+  // ends. Nothing judges a replacement's id until a registry load after its
+  // interview, so REMEDY read "All clear" for the whole of it, beside an onset
+  // with no end in the Log and ENGINE's "see REMEDY".
+  const learned = { enabled: true, ready: 2, total: 2, timeoutReady: 2, timeoutWindowBlind: 0, rttReady: 2, rttCeiling: 0, rssiReady: 2, band: 3, bands: 6 };
+  for (const gaveUp of [false, true]) {
+    const r = await blinkRig();
+    try {
+      const d = { ...r.d, engineStatus: () => learned } as DataProvider;
+      const last = gaveUp ? 60 : 20;
+      const log = () => r.zd.events().filter((e) => e.kind === 'symptom' && e.nodeId === 7).map((e) => e.text.replace(/:.*/s, '')).reverse();
+      const reads = (why: string, when: string) => {
+        const what = `${gaveUp ? 'given up' : 'worked'}, ${when}`;
+        const t = blinkScreen({ ...r, d }, 'remedy', 80);
+        assert.deepEqual(log(), ['node-down'], `${what}: fixture guard, open`);
+        assert.ok(t[1].endsWith('  not seen to end'), `${what}: ${t[1]}`);
+        assert.ok(t.some((l) => l.trimEnd() === `    #7 Node Seven — node-down (${why})`), `${what}: ${t.join('\n')}`);
+        assert.match(blinkScreen({ ...r, d }, 'engine', 120).join('\n'), /○ no open episodes — see REMEDY\./, what);
+      };
+      for (let m = 0; m < last; m++) await r.step(m, m < 6 ? 'alive' : 'dead');
+      await r.step(last, 'gone');
+      await r.step(last + 1, 'gone');
+      r.setReady(false);
+      await r.pollAt(last + 1.5, 'alive');
+      reads('being interviewed', 'back, before a tick');
+      for (let m = last + 2; m <= last + 40; m++) {
+        await r.step(m, 'alive');
+        if (m % 6 === 0 || m === last + 2) reads('being interviewed', `minute ${m}`);
+      }
+      r.setReady(true);
+      let m = last + 41;
+      for (; m < last + 50 && log().length === 1; m++) await r.step(m, 'alive');
+      assert.deepEqual(log(), ['node-down', 'node-down cleared'], 'its end is logged once it is judged');
+      assert.ok(blinkScreen({ ...r, d }, 'remedy', 80)[1].endsWith('  all clear'));
+    } finally { r.done(); }
+  }
+});
+
+test('a home-id change takes the old network\'s open symptoms: none is listed as not seen to end, and none is logged as cleared (v0.82.0 review)', async () => {
+  const r = await blinkRig();
+  try {
+    for (let m = 0; m < 20; m++) await r.step(m, m < 6 ? 'alive' : 'dead');
+    await r.step(20, 'gone');
+    assert.deepEqual(r.zd.unshownSymptoms(), [{ nodeId: 7, kind: 'node-down', why: 'off-roster' }], 'fixture guard');
+    homeOverride = HOME + 1;
+    await r.pollAt(20.5, 'gone');
+    assert.deepEqual(r.zd.unshownSymptoms(), [], 'at the poll');
+    for (let m = 21; m <= 40; m++) await r.step(m, 'gone');
+    assert.deepEqual(r.zd.unshownSymptoms(), [], 'and after it');
+    assert.doesNotMatch(blinkScreen(r, 'remedy', 80).join('\n'), /#7|seen to end/);
+    assert.equal(r.zd.events().some((e) => /^node-down (cleared|withdrawn)/.test(e.text)), false);
+  } finally { r.done(); }
+});
+
+test('with no statistics or no engine tick for over 10 minutes every node but one shown with missed-replies is unmeasured, whatever the last day held (v0.82.0 review)', async () => {
+  // The day's verdict was reached before the outage: the count read 0 for a
+  // day with the feed dead, and without end with the roster poll failing,
+  // beside "statistics feed silent, the engine is blind".
+  const r = await blinkRig();
+  try {
+    const inner = r.zd as unknown as { evidenceStore: { coarseForNode: (id: number) => CoarseBucket[] }; lastStatsAt: number | null; lastEngineAt: number | null };
+    const M = 60_000;
+    const day = missedReplyRing(r.T0);
+    const answered = day.map((b) => ({ ...b, dTimeout: 0, dRx: 4 }));
+    inner.evidenceStore.coarseForNode = (id) => (id === 7 ? day : id === 8 ? answered : []);
+    const count = () => { const e = r.zd.engineStatus(); return [e.timeoutWindowBlind, e.stale]; };
+    const published = () => buildStates(r.d, r.now(), { writeActions: true, startedAt: r.T0 }).find((x) => x.attrs.detectors_unmeasured !== undefined)!.attrs.detectors_unmeasured;
+    // Never delivered since start: dated from the engine's first tick.
+    assert.equal(inner.lastStatsAt, null, 'fixture guard');
+    for (let m = 0; m <= 10; m++) await r.step(m, 'alive');
+    assert.ok(r.zd.symptoms().some((s) => s.kind === 'missed-replies' && s.nodeId === 7), 'fixture guard: shown');
+    assert.deepEqual(count(), [0, false], 'at exactly 10 minutes');
+    await r.step(11, 'alive');
+    assert.deepEqual(count(), [1, true], 'node 8, not node 7, whose card is shown');
+    assert.equal(published(), 1);
+    assert.match(blinkScreen(r, 'remedy', 120).join('\n') + blinkScreen({ ...r, d: { ...r.d, symptoms: () => [] } as DataProvider }, 'remedy', 120).join('\n'), /1 not rated — no fresh data|1 of 2: not rated on timeouts — no fresh data/);
+    // The feed delivers: rated again; then it stops.
+    inner.lastStatsAt = r.now();
+    assert.deepEqual(count(), [0, false]);
+    for (let m = 12; m <= 21; m++) await r.step(m, 'alive');
+    assert.deepEqual(count(), [0, false], 'silent for exactly 10 minutes');
+    await r.step(22, 'alive');
+    assert.deepEqual(count(), [1, true], 'silent for longer');
+    // Statistics arriving, but no engine tick.
+    inner.lastStatsAt = r.now();
+    assert.deepEqual(count(), [0, false]);
+    await r.pollAt(32, 'alive');
+    inner.lastStatsAt = r.now();
+    assert.equal(r.now() - inner.lastEngineAt!, 10 * M, 'fixture guard');
+    assert.deepEqual(count(), [0, false], 'no tick for exactly 10 minutes');
+    await r.pollAt(32.1, 'alive');
+    inner.lastStatsAt = r.now();
+    assert.deepEqual(count(), [1, true], 'for longer');
+  } finally { r.done(); }
+});
+
+test('through the real engine: a node sent only pings is unmeasured, and pings alone do not clear a raised missed-replies: held, then withdrawn (v0.82.0 review)', async () => {
+  // The sweep pings a node with no value to read. A ping owes no reply, so a
+  // day of them judges nothing, but it rated the node, and logged "cleared"
+  // for one that never answered.
+  const r = await supersedeRig();
+  try {
+    const inner = r.zd as unknown as { evidenceStore: { coarseForNode: (id: number) => CoarseBucket[]; forNode: (id: number) => EvidenceSample[] } };
+    inner.evidenceStore.forNode = () => [];
+    const day = missedReplyRing(r.T0);
+    const pings = day.map((b) => ({ ...b, dTx: 1, dTimeout: 0, dRx: 0 }));
+    const answered = day.map((b) => ({ ...b, dTx: 1, dTimeout: 0, dRx: 1 }));
+    let five = day;
+    inner.evidenceStore.coarseForNode = (id) => (id === 5 ? five : id === 6 ? pings : answered);
+    for (let m = 0; m <= 6; m++) r.tick(m);
+    assert.deepEqual(r.lines(), ['5 onset missed-replies'], 'fixture guard');
+    assert.equal(r.zd.engineStatus().timeoutWindowBlind, 1, 'node 6, sent only pings');
+    five = pings;
+    r.tick(7);
+    assert.deepEqual([r.lines().length, r.zd.symptoms(), r.zd.unshownSymptoms()], [1, [], [{ nodeId: 5, kind: 'missed-replies', why: 'held' }]]);
+    assert.equal(r.zd.engineStatus().timeoutWindowBlind, 2);
+    r.tick(6 + 24 * 60);
+    assert.equal(r.lines().length, 1, 'held for a day since it was last judged');
+    r.tick(6 + 24 * 60 + 1);
+    assert.match(r.lines().at(-1)!, /^5 missed-replies withdrawn unjudged/);
+    assert.deepEqual(r.zd.unshownSymptoms(), []);
+  } finally { r.done(); }
+});
+
+test('an edge cluster whose head is back is judged at the next tick on its members, ready or not: REMEDY says back, neither interviewed nor held (v0.82.0 review)', async () => {
+  const r = await supersedeRig();
+  try {
+    const inner = r.zd as unknown as { baselines: object; lastNodes: NodeSnapshot[]; returnedUnready: Map<number, Set<string>>; evidenceStore: { forNode: (id: number) => EvidenceSample[] } };
+    inner.baselines = Object.assign(Object.create(Object.getPrototypeOf(inner.baselines)), inner.baselines, { timeoutNormal: () => ({ rate: 0.06, trials: 500, ready: true, days: 5 }) });
+    const all = inner.evidenceStore.forNode;
+    inner.evidenceStore.forNode = (id) => all(id).map((s) => ({ ...s, dTimeout: s.dTimeout ? 16 : 0 }));
+    [2, 3, 4].forEach((i) => r.bad.add(i));
+    for (let m = 0; m <= 6; m++) r.tick(m);
+    const head = r.roster.get(10)!;
+    r.roster.delete(10);
+    r.tick(7);
+    assert.deepEqual(r.zd.unshownSymptoms(), [{ nodeId: 10, kind: 'edge-cluster', why: 'off-roster' }], 'fixture guard');
+    // The poll that brings it back, not ready: a replacement, interviewed.
+    r.roster.set(10, { ...head, ready: false } as NodeSnapshot);
+    inner.lastNodes = [...r.roster.values()];
+    inner.returnedUnready.set(10, new Set(['10:edge-cluster']));
+    assert.deepEqual(r.zd.unshownSymptoms(), [{ nodeId: 10, kind: 'edge-cluster', why: 'back' }]);
+    r.tick(8);
+    assert.deepEqual([r.zd.unshownSymptoms(), r.shown('edge-cluster')?.nodeId], [[], 10], 'judged at that tick, and shown');
+  } finally { r.done(); }
 });

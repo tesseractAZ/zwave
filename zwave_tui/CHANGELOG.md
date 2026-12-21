@@ -21,8 +21,8 @@ instead.
   newest run of misses, the newest 2 closed judged half-hours each missing at
   least half their sends, with the hold rule true on the same window. A raise
   never rests on one lightly missed half-hour, and the hold does not clear it
-  on the window it raised on. Once raised it is judged on any acknowledged
-  send in the 24 hours, so a node read only a few times a day does not drop
+  on the window it raised on. Once raised it is judged on any half-hour of the
+  day that gave a verdict, so a node read only a few times a day does not drop
   out between reads.
 - It holds while, per half-hour that gave a verdict, at least 15 % of the
   half-hour's sends missed on average, or its newest judged half-hour missed
@@ -46,18 +46,21 @@ instead.
   the average leave the day.
 - Limits: the counters cannot tell a reply from a report, so a device that
   reports its state after each Set, or supervises its reports, and is switched
-  between reads around the clock can keep it from raising; heavy traffic that
-  expects no reply dilutes the share a raise needs, and the hold only by the
-  half-hours it fills or where it falls in the same half-hours as the reads;
-  after a day of answered half-hours, a device that misses under half the
-  sends of each half-hour, or one whose every read misses after an earlier
-  miss that day, raises only once its misses average 15 % per judged
-  half-hour, which can take most of a day (in simulation, up to 19 to 22 hours
-  after the first miss with reads every 1 to 4 hours); a node that only a
-  sweep of 8 hours or slower reads is never raised; and a replacement the
-  add-on cannot tell from the old device (the same product, or one swapped
-  while the add-on was stopped) can show the old device's missed replies,
-  usually for 6 hours or more after the last one and for a day at most.
+  between reads around the clock can keep it from raising; the add-on's sweep
+  pings a device with no switch or light value to read, and beside a report
+  the device sends by itself such a ping reads as an answer, which can clear
+  it or keep it from raising; heavy traffic that expects no reply dilutes the
+  share a raise needs, and the hold only by the half-hours it fills or where
+  it falls in the same half-hours as the reads; after a day of answered
+  half-hours, a device that misses under half the sends of each half-hour, or
+  one whose every read misses after an earlier miss that day, raises only once
+  its misses average 15 % per judged half-hour, which can take most of a day
+  (in simulation, up to 19 to 22 hours after the first miss with reads every 1
+  to 4 hours); a node that only a sweep of 8 hours or slower reads is never
+  raised; and a replacement the add-on cannot tell from the old device (the
+  same product, or one swapped while the add-on was stopped) can show the old
+  device's missed replies, usually for 6 hours or more after the last one and
+  for a day at most.
 - Severity warn. It opens no ledger episode of its own, so it queues no
   verification reads to a node whose replies to them go missing (another
   episode on the node can still owe some). It does not count toward a mesh
@@ -89,10 +92,13 @@ instead.
 - `detectors_unmeasured` and REMEDY's `unmeasured N` count a node only when no
   timeout detector rates it: under 20 sends in 10 minutes and no 24-hour
   verdict from `missed-replies` either (too few sends or half-hours with a
-  send, the node sleeping, FLiRS or Dead, its listening flag unknown, or the
-  clock stepped back). On a quiet mesh it had counted almost every node. It
-  reads the verdicts of the engine tick whose symptoms are shown, so a node
-  shown with `missed-replies` is never also counted.
+  send, only sends that owe no reply, the node sleeping, FLiRS or Dead, its
+  listening flag unknown, or the clock stepped back). With no statistics or no
+  engine tick for over 10 minutes every node is counted but those shown with
+  `missed-replies`, and REMEDY's lines read "no fresh data". On a quiet mesh
+  it had counted almost every node. It reads the verdicts of the engine tick
+  whose symptoms are shown, so a node shown with `missed-replies` is never
+  also counted.
 - REMEDY's unmeasured lines name the causes, "too quiet, asleep or Dead"
   ("not rated — too quiet, asleep or Dead" where the width allows; the
   all-clear's count reads "not rated on timeouts — too quiet, asleep or
@@ -202,12 +208,12 @@ instead.
   0.81.0 the all-clear and partial-coverage states said no symptom was firing
   while a `node-down` raised before the restart came back a tick later. Home
   Assistant already waited for the tick.
-- While the Log holds a symptom open that no card shows, REMEDY reads `◷ No
-  symptom is shown, but 1 has not been seen to end:` (title `not seen to end`)
-  and lists each with its reason: its node is off the roster or being
-  interviewed, or it cannot be judged now. ENGINE's empty ledger then points
-  to REMEDY. Through 0.81.0 a faulty node that dropped off the roster for a
-  moment read `✓ All clear`.
+- With no symptom card to show while the Log holds a symptom open, REMEDY
+  reads `◷ No symptom is shown, but 1 has not been seen to end:` (title `not
+  seen to end`) and lists each with its reason: its node is off the roster or
+  being interviewed, or it cannot be judged now. ENGINE's empty ledger then
+  points to REMEDY. Through 0.81.0 a faulty node that dropped off the roster
+  for a moment read `✓ All clear`.
 - A card of a kind the ledger never scores (`node-down`, `missed-report`,
   `repeated-frames`, `missed-replies`) no longer says its node's owed
   verification probes leave a score pending. Those probes belong to another
