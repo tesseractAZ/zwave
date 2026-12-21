@@ -869,7 +869,8 @@ function missedReplyHeavyPair(w: MissedReplyWindow): boolean {
  *  before its next read missed again (review). A run of three answered reads
  *  that reaches 6 h past the last miss is what a working device produces; one
  *  losing every other pair never does. No recency rule to hold: the next sweep
- *  may be hours off. */
+ *  may be hours off. The window has a judged half-hour (`missedReplyJudged`
+ *  gives none without), so with no miss the share is 0 and nothing holds. */
 function missedReplyHolds(w: MissedReplyWindow): boolean {
   const recovered = w.answeredInARow >= MISSED_REPLY_CLEAR_IN_A_ROW
     && (w.newestMissAt == null || (w.newestAnsweredAt != null && w.newestAnsweredAt - w.newestMissAt >= MISSED_REPLY_CLEAR_AFTER_MS));
@@ -883,7 +884,7 @@ function missedReplyHolds(w: MissedReplyWindow): boolean {
   // share). The newest half-hour's own share keeps it while it still misses
   // after old misses leave the day (review: a raise resting on a burst at the
   // 24 h edge cleared the next tick).
-  return w.timeouts > 0 && !recovered
+  return !recovered
     && (w.missShareSum >= TIMEOUT_RATE_ABS * w.judgedBuckets - SHARE_SUM_TOLERANCE || w.newestShare >= TIMEOUT_RATE_ABS);
 }
 

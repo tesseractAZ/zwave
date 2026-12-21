@@ -9,7 +9,12 @@ const realNow = Date.now.bind(Date);
 export let skip = 0;
 export function addSkip(ms: number): void { skip += ms; }
 
-export async function waitFor(cond: () => boolean, ms = 15_000, why?: () => string): Promise<void> {
+/** How long a wait may last before it fails its test. Boot with a held
+ *  subscribe takes 10.6 s on its own: at 15 s, a machine that stalled for five
+ *  seconds, or slept, failed a test of working code. */
+const WAIT_MS = 60_000;
+
+export async function waitFor(cond: () => boolean, ms = WAIT_MS, why?: () => string): Promise<void> {
   const t0 = performance.now();
   while (!cond()) {
     if (performance.now() - t0 > ms) throw new Error(`waitFor: condition not met in time${why ? ` — ${why()}` : ''}`);
@@ -92,7 +97,7 @@ export async function withHa(body: (r: Run) => Promise<void>, o: Opts = {}): Pro
   const quiet = () => !priv.ticking && priv.registriesInFlight == null && priv.entryIdInFlight == null && !priv.rebuildInFlight && priv.statsSubscribed
     && !priv.nodeSubsBusy && client.ready() && cpriv.pending.size === 0 && cpriv.readyWaiters.size === 0 && !m.busy()
     && m.current() != null;
-  const settle = async (ms = Number(process.env.SETTLE_MS ?? 15_000)) => {
+  const settle = async (ms = Number(process.env.SETTLE_MS ?? WAIT_MS)) => {
     // Twice, apart: a release fired-and-forgotten lands after a first quiet read.
     await waitFor(quiet, ms, () => `not quiet: ${JSON.stringify({ reg: priv.registriesInFlight != null, rb: priv.rebuildInFlight, ss: priv.statsSubscribed, busy: priv.nodeSubsBusy, ready: client.ready(), pend: cpriv.pending.size, wait: cpriv.readyWaiters.size, mbusy: m.busy() })} | ${logs.slice(-12).join(' | ')}`);
     await sleep(30);
@@ -118,9 +123,9 @@ export async function withHa(body: (r: Run) => Promise<void>, o: Opts = {}): Pro
   try {
     client.start();
     zd.start();
-    if (o.bootWait) { await waitFor(() => o.bootWait!(priv, logs), 30_000, () => logs.join(' | ')); await waitFor(() => !priv.ticking && !priv.rebuildInFlight, 30_000); }
-    else if (o.bootPolled === false) await waitFor(quiet, 15_000, () => logs.join(' | '));
-    else await waitFor(() => zd.snapshot().length > 0 && priv.lastHomeId != null && quiet(), 15_000, () => logs.join(' | '));
+    if (o.bootWait) { await waitFor(() => o.bootWait!(priv, logs), WAIT_MS, () => logs.join(' | ')); await waitFor(() => !priv.ticking && !priv.rebuildInFlight, WAIT_MS); }
+    else if (o.bootPolled === false) await waitFor(quiet, WAIT_MS, () => logs.join(' | '));
+    else await waitFor(() => zd.snapshot().length > 0 && priv.lastHomeId != null && quiet(), WAIT_MS, () => logs.join(' | '));
     if (!o.bootWait) await settle();
     await body(run);
   } finally {

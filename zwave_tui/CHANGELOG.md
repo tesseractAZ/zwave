@@ -425,7 +425,7 @@ instead.
 
 ### Tests
 
-- 2,425 tests. 3,162 mutation-harness entries (21 labelled equivalent).
+- 2,425 tests. 3,161 mutation-harness entries (21 labelled equivalent).
 
 ## 0.81.0
 

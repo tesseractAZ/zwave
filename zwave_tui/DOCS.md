@@ -3017,8 +3017,7 @@ raise    = timeouts >= MISSED_REPLY_MIN_TIMEOUTS (4)
         && hold                                                   // on the same window
 share(b) = b missed ? min(1, b.timeouts ÷ max(1, b.sends)) : 0     // per judged half-hour; an answered one counts once, as 0
                                                                   // Σ share is held to the line with a 1e-9 tolerance (SHARE_SUM_TOLERANCE): a sum exactly on it, such as twenty shares of 3/20, is not lost to float rounding (v0.82.0 review)
-hold     = timeouts > 0
-        && (Σ share(b) over judged half-hours >= TIMEOUT_RATE_ABS (0.15) × judgedBuckets
+hold     = (Σ share(b) over judged half-hours >= TIMEOUT_RATE_ABS (0.15) × judgedBuckets   // at least one is judged
             || share(newest judged half-hour) >= TIMEOUT_RATE_ABS)
         && !(answeredInARow >= MISSED_REPLY_CLEAR_IN_A_ROW (3)
              && newestAnsweredAt − newestMissAt >= MISSED_REPLY_CLEAR_AFTER_MS (6 h))
