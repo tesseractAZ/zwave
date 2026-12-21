@@ -39,6 +39,14 @@ import { REFUSAL_INDICTS } from '../../zwave/planner';
 import { metricOf } from '../../zwave/outcomes';
 import { frame } from '../chrome';
 import type { ScreenCtx, SymptomKind, ActionKind } from '../../types';
+import type { Unjudged } from '../../zwave/zwaveData';
+
+/** Why nothing judges an open episode's node, as its row says it. */
+const UNJUDGED_TEXT: Record<Unjudged, string> = {
+  'off-roster': 'node off the roster',
+  interview: 'node being interviewed',
+  registry: 'node just interviewed',
+};
 
 /** Kinds worth a LEARNED row — the ledger only scores these. */
 const SCORED_KINDS: SymptomKind[] = [
@@ -486,6 +494,15 @@ export function renderEngine(ctx: ScreenCtx): string[] {
       '○ no open episodes — no engine tick since start.',
       '○ no open episodes.',
     ])));
+  } else if (open.length === 0 && data.symptoms().length > 0) {
+    // Not the healthy steady state while a symptom is shown (v0.82.0 review):
+    // node-down, missed-report, repeated-frames and missed-replies open no
+    // episode, nor does any kind on a node no lane may probe.
+    push('  ' + c.grey(pick(view.cols - 2, [
+      '○ no open episodes — no live symptom has one; see REMEDY.',
+      '○ no open episodes — see REMEDY.',
+      '○ no open episodes.',
+    ])));
   } else if (open.length === 0) {
     // Two forms (v0.52.0). At the modal 80 columns the long one came back as
     // `...(this is the healthy steady stat` — `push` blind-truncates, and a
@@ -537,9 +554,15 @@ export function renderEngine(ctx: ScreenCtx): string[] {
       // episode, a control point and an action arm still read apart:
       // `confounded`, `control arm`, and `action: X` → `X` → `action`. The
       // first rung that survives is used; the last is shed like any bit.
-      const life = ep.confirming ? c.green('confirming') : c.yellow('degraded');
+      // An episode open only because nothing judges its symptom claims neither
+      // (v0.82.0 review): `degraded — symptom live` stood for a node off the
+      // roster, and for a healthy replacement through its whole interview.
+      const life = ep.confirming ? c.green('confirming') : ep.unjudged != null ? c.cyan('not judged') : c.yellow('degraded');
       const scoring = !unscored ? 'scoring' : ep.actionRefused === true ? `${ep.actionKind} refused` : 'unscoreable';
-      const long = fitBits(head, [ep.confirming ? c.green(`confirming — symptom absent, ${scoring}`) : c.yellow('degraded — symptom live'), arm, ...rest], view.cols);
+      const lifeLong = ep.confirming ? c.green(`confirming — symptom absent, ${scoring}`)
+        : ep.unjudged != null ? c.cyan(`not judged — ${UNJUDGED_TEXT[ep.unjudged]}`)
+          : c.yellow('degraded — symptom live');
+      const long = fitBits(head, [lifeLong, arm, ...rest], view.cols);
       const short = fitBits(head, [life, arm, ...rest], view.cols);
       const armShort = ep.confounded ? [c.grey('confounded')]
         : ep.actionKind && unscored ? [c.white(`action: ${ep.actionKind} — no arm`), c.white(`${ep.actionKind} — no arm`), c.white('no arm')]

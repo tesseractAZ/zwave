@@ -6023,7 +6023,10 @@ async function blinkRig(o: { runnerLagMs?: number; verify?: boolean } = {}) {
   const dir = mkdtempSync(join(tmpdir(), 'zwtui-blink-'));
   const NODE8 = { node_id: 8, status: 4, ready: true, is_routing: true, is_secure: false };
   let seven: 'alive' | 'dead' | 'gone' = 'alive';
-  const roster = () => [...(seven === 'gone' ? [] : [{ ...NODE7, status: seven === 'dead' ? 3 : 4 }]), NODE8];
+  /** What node 7 reads for `ready` (v0.82.0 review): false is a device still
+   *  being interviewed, a replacement or one never interviewed. */
+  let sevenReady = true;
+  const roster = () => [...(seven === 'gone' ? [] : [{ ...NODE7, status: seven === 'dead' ? 3 : 4, ready: sevenReady }]), NODE8];
   rosterNodes = roster();
   const zd = await bootedZwaveData(ha, {
     refreshMs: 60_000, routePollMs: 60_000, evidenceSampleMs: 60_000,
@@ -6124,7 +6127,7 @@ async function blinkRig(o: { runnerLagMs?: number; verify?: boolean } = {}) {
   const relisten = () => priv.driverListening.set(7, { isListening: true, isFrequentListening: false });
   /** auto-ping's lines for node 7, oldest first. */
   const apLines = () => zd.events().filter((e) => e.nodeId === 7 && /^auto-ping/.test(e.text)).reverse().map((e) => e.text);
-  return { zd, step, stepFail, pollAt, read, rec, giveUps, pings, misses, streak, evicted, done, relisten, setPaused: (p: boolean) => { paused = p; }, T0,
+  return { zd, step, stepFail, pollAt, read, rec, giveUps, pings, misses, streak, evicted, done, relisten, setPaused: (p: boolean) => { paused = p; }, setReady: (b: boolean) => { sevenReady = b; }, T0,
     ap, d, priv, probed, apLines, now: () => clock, setRunnerRoster: (ns: NodeSnapshot[] | null) => { runnerRoster = ns; } };
 }
 
@@ -6215,10 +6218,10 @@ test('a summons kept through a roster blink is on REMEDY and ENGINE: never "All 
     await r.step(60, 'gone');
     assert.deepEqual(await r.step(61, 'gone'), GAVE_UP);
     const want: Record<number, string[]> = {
-      60: ['    ✗ No symptoms, but 1 needs a human:', '', '    #7 Node Seven — off the roster 60s', '      Node is DOWN — auto-ping gave up after 3 attempts'],
-      80: ['    ✗ No symptoms, but 1 node needs a human — no card shows it:', '',
+      60: ['    ✗ 1 node needs a human — no card shows it:', '', '    #7 Node Seven — off the roster 60s', '      Node is DOWN — auto-ping gave up after 3 attempts'],
+      80: ['    ✗ 1 node needs a human — no card shows it:', '',
         '    #7 Node Seven — off the roster 60s; the engine does not judge it there', '      Node is DOWN — auto-ping gave up after 3 unanswered attempts'],
-      120: ['    ✗ No symptoms, but 1 node needs a human — no card shows it:', '',
+      120: ['    ✗ 1 node needs a human — no card shows it:', '',
         '    #7 Node Seven — off the roster 60s; the engine does not judge it there', '      Node is DOWN — auto-ping gave up after 3 unanswered attempts'],
     };
     for (const cols of [60, 80, 120]) {
@@ -6381,9 +6384,8 @@ test('a verification burst owed to a node blinking off the roster is held owed, 
 
 test('a home-id change auto-ping drains on a tick that still lists the old network leaves no burst owed for ever to an id the new one lacks (v0.82.0 review)', async () => {
   // The runner drains the hand-over live and reads the provider's roster, up to
-  // 2 s old. The id was marked off the roster at the next tick; no second
-  // hand-over comes, so its burst stayed owed, and `verify-owed` read 1, for as
-  // long as the add-on ran.
+  // 2 s old. The home-id change clears what the old network's nodes were owed,
+  // and a burst held for an id off the roster is withdrawn at VERIFY_HELD_MS.
   const r = await blinkRig({ verify: true });
   try {
     for (let m = 0; m < 6; m++) await r.step(m, 'alive');
@@ -6421,7 +6423,7 @@ test('an exclusion: the data layer evicts the node past its default dwell, ROSTE
     assert.equal(r.evicted(), true, 'the first poll past it evicts the node');
     assert.deepEqual(await r.step(65, 'gone'), FORGOTTEN, 'handed to auto-ping: gone at its next tick');
     assert.deepEqual(r.apLines().filter((l) => /forgotten/.test(l)),
-      ['auto-ping: node 7 forgotten — the data layer handed it over as gone (evicted, replaced, removed, or on another network); its summons ends']);
+      ['auto-ping: node 7 forgotten — the data layer handed it over as gone (evicted, replaced or filed as another device, removed, or on another network); its summons ends']);
     // A removal reported for an id the roster no longer lists marks nothing:
     // the next device on the id is not handed over at its first blink.
     r.zd.noteNodeRemoved(7);
@@ -7937,4 +7939,334 @@ test('a burst held for a node auto-ping does not probe goes when the node\'s LAS
     assert.equal(R.zd.verifyOwedFor(7), 5, 'kept for the trial, bounded by the span');
     assert.equal(closures().filter((l) => /withdrawn/.test(l)).length, 1, 'only the first case withdrew anything');
   } finally { R.stop(); }
+});
+
+/* ── v0.82.0 review, round 36 ─────────────────────────────────────────── */
+
+for (const gap of [1, 3]) {
+  test(`a replacement back Alive and still being interviewed after ${gap} poll(s) without the id is not judged on the failed device's ladder ping: auto-ping forgets the failed device at its first tick back (v0.82.0 review)`, async () => {
+    // Round 36: the ping was judged against the replacement, which had never
+    // been pinged ("did NOT answer its probe (1st consecutive miss…)"), and its
+    // miss stayed on the replacement's streak.
+    const r = await blinkRig();
+    try {
+      let m = 0;
+      for (; r.pings().length === 0; m++) await r.step(m, m < 6 ? 'alive' : 'dead');
+      for (const end = m + gap; m < end; m++) assert.equal((await r.step(m, 'gone')).attempts, 1, 'kept through the gap');
+      r.setReady(false);
+      assert.deepEqual(await r.step(m, 'alive'), FORGOTTEN);
+      assert.deepEqual([r.streak(), r.misses()], [0, []]);
+      assert.match(r.apLines().at(-1)!, /^auto-ping: node 7 forgotten — the data layer handed it over as gone \(evicted, replaced or filed/);
+      // Its own death, after one Alive tick: its own ping comes first.
+      const n = m + 1;
+      for (m = n; m <= n + 12; m++) await r.step(m, 'dead');
+      assert.deepEqual(r.pings(), ['1', '1'], 'a new ladder');
+      assert.deepEqual(r.misses(), ['1st info']);
+    } finally { r.done(); }
+  });
+}
+
+test('auto-ping forgets a given-up node that was ready before a gap and is back not ready, Dead or not; one never ready that is back Dead keeps its give-up (v0.82.0 review)', async () => {
+  // Another node object is on the id: a same-product replacement kept the
+  // failed device's read revivals and miss streak, so its own outage got no
+  // routed read. One never ready reads the same after a plain blink.
+  for (const [ready, back, want] of [[true, 'dead', FORGOTTEN], [true, 'alive', FORGOTTEN], [false, 'dead', GAVE_UP], [false, 'alive', FORGOTTEN]] as const) {
+    const r = await blinkRig();
+    const what = `ready ${ready} before the gap, back ${back}`;
+    try {
+      r.setReady(ready);
+      for (let m = 0; m < 60; m++) await r.step(m, m < 6 ? 'alive' : 'dead');
+      assert.deepEqual(r.read(), GAVE_UP, what);
+      await r.step(60, 'gone');
+      r.setReady(false);
+      const v = await r.step(61, back);
+      assert.deepEqual([v.summons, v.attempts, v.gaveUp], [want.summons, want.attempts, want.gaveUp], what);
+      assert.equal(r.streak(), want === GAVE_UP ? 3 : 0, what);
+      // The mark is the gap's: a later blink that comes back as it left is one.
+      if (want === GAVE_UP) {
+        await r.step(62, 'gone');
+        assert.deepEqual(await r.step(63, 'dead'), GAVE_UP, what);
+      }
+    } finally { r.done(); }
+  }
+});
+
+test('ready before one gap is not ready before the next: a replacement never interviewed, given up on, keeps its give-up through a blink (v0.82.0 review)', async () => {
+  const r = await blinkRig();
+  try {
+    for (let m = 0; m < 6; m++) await r.step(m, 'alive');
+    await r.step(6, 'gone');
+    r.setReady(false);
+    for (let m = 7; m < 80; m++) await r.step(m, m < 12 ? 'alive' : 'dead');
+    const up = { ...GAVE_UP, deadSinceMin: 12 };
+    assert.deepEqual(r.read(), up);
+    await r.step(80, 'gone');
+    assert.deepEqual(await r.step(81, 'dead'), up);
+  } finally { r.done(); }
+});
+
+test('a home-id change whose next roster polls fail leaves no node of the old network with auto-ping: the roster it was drained on, read again, is no newer (v0.82.0 review)', async () => {
+  // Round 36: the second tick on that roster cleared the mark that times the
+  // id out, and ENGINE kept `#7 … off the roster 89m · DEAD 1.5h`.
+  for (const fails of [0, 1, 2]) {
+    const r = await blinkRig();
+    try {
+      for (let m = 0; m < 6; m++) await r.step(m, 'alive');
+      homeOverride = HOME + 1;
+      await r.step(6, 'dead');            // the first poll with the new home id still lists it
+      for (const id of [7, 8]) r.priv.driverListening.set(id, { isListening: true, isFrequentListening: false });
+      for (let m = 7; m < 7 + fails; m++) await r.stepFail(m);
+      for (let m = 7 + fails; m <= 16 + fails; m++) await r.step(m, 'gone');
+      assert.equal(r.ap.snapshot().nodes.some((n) => n.nodeId === 7), false, `${fails} failed polls`);
+      assert.doesNotMatch(blinkScreen(r, 'engine', 120).join('\n'), /#7 /);
+    } finally { r.done(); }
+  }
+});
+
+test('the operator\'s removal of a node whose replacement no poll saw arrive is served once: a later roster blink of the replacement keeps its give-up (v0.82.0 review)', async () => {
+  // Round 36: the mark outlived the swap, and the replacement's first blink was
+  // handed over as a departure: its summons went and its ladder ran again.
+  for (const how of ['another device', 'the same product'] as const) {
+    const r = await blinkRig();
+    try {
+      for (let m = 0; m < 60; m++) await r.step(m, m < 6 ? 'alive' : 'dead');
+      r.zd.noteNodeRemoved(7);          // remove_failed_node answered ok
+      if (how === 'another device') (r.zd as unknown as { forgetSwappedDevice: (id: number, now: number) => void }).forgetSwappedDevice(7, Date.now());
+      else r.setReady(false);           // included on the id again before the next poll
+      assert.deepEqual(await r.step(60, 'alive'), FORGOTTEN, how);
+      r.setReady(true);
+      for (let m = 61; m <= 130; m++) await r.step(m, m <= 70 ? 'alive' : 'dead');
+      const up = { ...GAVE_UP, deadSinceMin: 71 };
+      assert.deepEqual(r.read(), up, how);
+      assert.deepEqual(await r.step(131, 'gone'), up, how);
+      assert.deepEqual(await r.step(132, 'dead'), up, how);
+    } finally { r.done(); }
+  }
+});
+
+test('the recommendation sensor keeps a summons\' date on the engine tick that reads its node alive, until auto-ping\'s next tick ends it (v0.82.0 review)', async () => {
+  // The node-down's dwell went on that tick, and the summons fell back to
+  // auto-ping's Dead time, half a minute later here; after a hand-over from a
+  // quiet-node, later by the quiet-node's whole head start.
+  const r = await blinkRig({ runnerLagMs: 30_000 });
+  try {
+    for (let m = 0; m < 60; m++) await r.step(m, m < 6 ? 'alive' : 'dead');
+    const on = r.rec();
+    assert.equal(on.state, 'summons');
+    await r.pollAt(60, 'alive');
+    r.priv.runEngine(r.now());
+    assert.deepEqual(r.zd.symptoms(), [], 'fixture guard: the node-down ended');
+    assert.deepEqual(r.rec(), on);
+    await r.pollAt(60.5, 'alive');
+    r.ap.tick();
+    assert.equal(r.rec().state, 'none');
+    assert.equal(r.zd.nodeDownSince(7), r.T0 + 6 * 60_000, 'kept for the one engine tick');
+    r.priv.runEngine(r.now() + 30_000);
+    assert.equal(r.zd.nodeDownSince(7), null);
+  } finally { r.done(); }
+  // Served with a hand-over's start, it keeps that one; a home-id change drops it.
+  const q = await blinkRig();
+  try {
+    const own = q.zd as unknown as { lastSymptoms: unknown[]; endedDownSince: Map<number, number> };
+    own.lastSymptoms = [{ kind: 'node-down', nodeId: 7, sinceMs: 5000, problemSinceMs: 2000 }, { kind: 'dead-flap', nodeId: 7, sinceMs: 9000 }];
+    await q.step(1, 'alive');
+    assert.equal(q.zd.nodeDownSince(7), 2000);
+    homeOverride = HOME + 1;
+    await q.pollAt(2, 'gone');
+    assert.equal(q.zd.nodeDownSince(7), null);
+  } finally { q.done(); }
+});
+
+/** A supersedeRig whose node 5 has a `return-path-degraded` episode open since
+ *  minute 5, shown until minute 8, its timeouts learned at 2 %. */
+async function unjudgedRig() {
+  const r = await supersedeRig();
+  const inner = r.zd as unknown as { baselines: object; returnedUnready: Map<number, Set<string>>; unjudgedSince: Map<string, unknown> };
+  inner.baselines = Object.assign(Object.create(Object.getPrototypeOf(inner.baselines)), inner.baselines, { timeoutNormal: () => ({ rate: 0.02, trials: 500, ready: true, days: 5 }) });
+  r.bad.add(5);
+  for (let m = 0; m <= 8; m++) r.tick(m);
+  assert.equal(r.episode('5:return-path-degraded')?.confirming, false, 'fixture guard: open');
+  const n5 = r.roster.get(5)!;
+  /** Off the roster; back not ready, its replacement being interviewed; ready, its registry load run. */
+  const leave = () => { r.roster.delete(5); };
+  const back = (ready: boolean, held = !ready) => {
+    r.roster.set(5, { ...n5, ready } as NodeSnapshot);
+    if (held) inner.returnedUnready.set(5, new Set(['5:return-path-degraded'])); else inner.returnedUnready.delete(5);
+  };
+  const act = (kind: 'ping' | 'healNode', from: number, to: number) => {
+    const at = r.T0 + from * 60_000;
+    r.zd.noteActionLaunched(kind, 5, 'you', at, true);
+    r.zd.noteActionSettled(kind, 5, 'you', at, r.T0 + to * 60_000);
+    r.zd.recordActionOutcome(kind, 5, true, undefined, 'you', at, true);
+  };
+  const closed = () => r.lines().filter((l) => / closed /.test(l));
+  const scored = () => r.zd.liveSpan('return-path-degraded')?.scored ?? null;
+  return { ...r, inner, leave, back, act, closed, scored };
+}
+
+test('an action sent while nothing judges a returned node\'s symptom is not credited with its end: the device on the id may be a replacement (v0.82.0 review)', async () => {
+  // Round 36: the held episode was in no confirmation window, the only thing
+  // the attribution guard read, so a ping of a healthy replacement closed the
+  // failed device's episode "improved after ping (you)" and taught its arm.
+  for (const [what, from, to, ready] of [['a ping while it is interviewed', 16, 16, 25], ['a heal that answers after the interview', 16, 27, 25], ['a ping off the roster', 9, 9, 25]] as const) {
+    const r = await unjudgedRig();
+    try {
+      r.leave();
+      r.tick(9);
+      if (to === 9) r.act('ping', 9, 9);
+      r.bad.delete(5);
+      for (let m = 10; m <= 50; m++) {
+        if (m === 10) r.back(false);
+        if (m === ready) r.back(true);
+        r.tick(m);
+        if (m === to) r.act(to === from ? 'ping' : 'healNode', from, to);
+        if (m === 24) assert.equal(r.episode('5:return-path-degraded')?.confirming, false, 'fixture guard: held, not confirming');
+      }
+      assert.equal(r.closed().length, 1, what);
+      assert.doesNotMatch(r.closed()[0], / after /, `${what}: ${r.closed()[0]}`);
+      assert.equal(r.zd.efficacyFor('return-path-degraded', from === to ? 'ping' : 'healNode')?.n ?? 0, 0, what);
+      assert.equal(r.inner.unjudgedSince.size, 0, 'nothing kept past the close');
+    } finally { r.done(); }
+  }
+  // Control: a symptom the returned device still shows is live, and an action
+  // against it is credited as before.
+  const r = await unjudgedRig();
+  try {
+    r.leave();
+    r.tick(9);
+    r.back(false);
+    for (let m = 10; m <= 50; m++) {
+      if (m === 25) r.back(true);
+      if (m === 31) r.bad.delete(5);
+      r.tick(m);
+      if (m === 20) r.act('ping', 20, 20);
+    }
+    assert.equal(r.closed().length, 1);
+    assert.match(r.closed()[0], / after ping \(you\)/);
+  } finally { r.done(); }
+});
+
+test('the span nothing judged is not counted as time the symptom was live: a roster blink or an interview ends it where it was last seen (v0.82.0 review)', async () => {
+  // Round 36: a five-minute blink closed `live=14m` for a symptom last seen at
+  // nine minutes, in the ≥10m bucket, and an interview of an hour in the last.
+  for (const [what, back, ready] of [['a plain roster blink', 14, 14], ['a replacement\'s interview', 12, 75]] as const) {
+    const r = await unjudgedRig();
+    try {
+      r.leave();
+      r.bad.delete(5);
+      for (let m = 9; m <= ready + 11; m++) {
+        if (m === back) r.back(ready === back);
+        if (m === ready) r.back(true);
+        r.tick(m);
+      }
+      assert.equal(r.closed().length, 1, what);
+      assert.deepEqual(r.scored(), [1, 0, 0, 0], what);
+    } finally { r.done(); }
+  }
+  // Shown again after a blink, it was live through it.
+  const r = await unjudgedRig();
+  try {
+    r.leave();
+    for (let m = 9; m <= 11; m++) r.tick(m);
+    r.back(true);
+    for (let m = 12; m <= 14; m++) r.tick(m);
+    r.bad.delete(5);
+    for (let m = 15; m <= 26; m++) r.tick(m);
+    assert.deepEqual(r.scored(), [0, 1, 0, 0]);
+  } finally { r.done(); }
+});
+
+test('ENGINE says an open episode whose symptom nothing judges is not judged, and why; one the device on the id shows is live, and one confirming its end reads so (v0.82.0 review)', async () => {
+  // Round 36: `degraded — symptom live` for a node off the roster, and for a
+  // healthy replacement through its whole interview, beside REMEDY's "No
+  // symptoms".
+  const r = await unjudgedRig();
+  try {
+    const row = (cols: number) => rigScreen(r, renderEngine as never, 'engine', cols, 60).split('\n').find((l) => /^ {2}#5 return-path-degraded/.test(l))!
+      .replace(/ · open \S+/, ' · open X');
+    const rows = (life: string, short: string) => {
+      assert.equal(row(120), `  #5 return-path-degraded  ${life} · no action — control arm · open X · fresh=12`);
+      assert.match(row(60), new RegExp(`^  #5 return-path-degraded  ${short} · `));
+      for (const cols of [60, 80, 100, 120]) assert.ok(row(cols).length <= cols, `${cols}`);
+    };
+    rows('degraded — symptom live', 'degraded');
+    r.leave();
+    r.tick(9);
+    assert.deepEqual(r.zd.symptoms(), []);
+    rows('not judged — node off the roster', 'not judged');
+    r.back(false);
+    r.tick(10);
+    assert.equal(r.shown('return-path-degraded')?.nodeId, 5, 'fixture guard: the device on the id shows it');
+    rows('degraded — symptom live', 'degraded');
+    r.bad.delete(5);
+    r.tick(11);
+    rows('not judged — node being interviewed', 'not judged');
+    r.back(true, true);
+    r.tick(12);
+    rows('not judged — node just interviewed', 'not judged');
+    r.back(true);
+    r.tick(13);
+    rows('confirming — symptom absent, scoring', 'confirming');
+    assert.equal(r.episode('5:return-path-degraded')?.unjudged, undefined);
+  } finally { r.done(); }
+});
+
+test('a Start fresh answer and a home-id change forget what no detector judged with the episodes they discard (v0.82.0 review)', async () => {
+  const r = await blinkRig();
+  try {
+    const own = r.zd as unknown as { unjudgedSince: Map<string, unknown>; readyAtLoss: Set<number>; pendingIdentity: () => unknown; outcomes: { resolveIdentity: (c: string) => boolean };
+      baselines: unknown; historyStore: unknown; resolveIdentityDecision: (c: string) => boolean };
+    await r.step(0, 'alive');
+    await r.step(1, 'gone');
+    assert.deepEqual([...own.readyAtLoss], [7]);
+    own.unjudgedSince.set('7:rtt-degraded', { at: 1, why: 'off-roster' });
+    homeOverride = HOME + 1;
+    await r.pollAt(2, 'gone');
+    assert.deepEqual([own.unjudgedSince.size, own.readyAtLoss.size], [0, 0]);
+    own.unjudgedSince.set('7:rtt-degraded', { at: 1, why: 'off-roster' });
+    own.pendingIdentity = () => ({});
+    own.outcomes.resolveIdentity = () => true;
+    own.baselines = null;
+    own.historyStore = null;
+    own.resolveIdentityDecision('keep');
+    assert.equal(own.unjudgedSince.size, 1, 'keep: the episodes stay');
+    own.resolveIdentityDecision('fresh');
+    assert.equal(own.unjudgedSince.size, 0);
+  } finally { r.done(); }
+});
+
+test('a quiet-node of the device that left is handed to the node-down of the device back on its id, on the tick that is raised, and logged so (v0.82.0 review)', async () => {
+  // The held key is reported on the tick of its hand-over, as on any judged
+  // one: without that, the quiet-node's episode stayed open for ever.
+  const r = await supersedeRig();
+  try {
+    const silent = r.T0 - 7 * 3_600_000;
+    const n7 = { ...r.roster.get(7)!, stats: r.link([], silent) } as NodeSnapshot;
+    r.roster.set(7, n7);
+    for (let m = 0; m <= 6; m++) r.tick(m);
+    assert.deepEqual(r.lines(), ['7 onset quiet-node'], 'fixture guard');
+    r.roster.delete(7);
+    r.tick(7);
+    (r.zd as unknown as { returnedUnready: Map<number, Set<string>> }).returnedUnready.set(7, new Set(['7:quiet-node']));
+    r.roster.set(7, { ...n7, ready: false, status: NodeStatus.Dead } as NodeSnapshot);
+    for (let m = 8; m <= 40; m++) r.tick(m);
+    assert.deepEqual(r.lines().slice(1, 3), ['7 onset node-down', '7 quiet-node handed to node-down — the problem did not end']);
+    assert.equal(r.episode('7:quiet-node'), undefined, 'and its episode closed after its window');
+  } finally { r.done(); }
+});
+
+test('ENGINE calls an empty ledger the healthy steady state only while no symptom is shown (v0.82.0 review)', async () => {
+  // A kind that opens no episode (node-down, missed-replies…) stood on REMEDY
+  // beside "Nothing is being measured (this is the healthy steady state)".
+  const r = await supersedeRig();
+  try {
+    const row = (cols: number) => rigScreen(r, renderEngine as never, 'engine', cols, 60).split('\n').find((l) => /○ no open episodes/.test(l));
+    r.tick(0);
+    assert.match(row(80)!, /healthy steady state/);
+    r.roster.set(7, { ...r.roster.get(7)!, status: NodeStatus.Dead } as NodeSnapshot);
+    for (let m = 1; m <= 7; m++) r.tick(m);
+    assert.equal(r.haState(), '1 node-down');
+    assert.deepEqual(r.zd.openEpisodes(), []);
+    assert.deepEqual([40, 60, 80, 120].map((cols) => row(cols)), ['  ○ no open episodes — see REMEDY.', ...Array.from({ length: 3 }, () => '  ○ no open episodes — no live symptom has one; see REMEDY.')]);
+  } finally { r.done(); }
 });

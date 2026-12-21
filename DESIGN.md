@@ -390,7 +390,8 @@ verbatim where one exists — §3.5):
   quorum, with the healthy-head gate): shown from its first since, withdrawn, or
   ended. An `edge-cluster` whose head leaves the roster is held the same way
   (its head cannot be gated, its members can): one shown is held, judged on
-  its members alone, until the head is back or evicted; one arming is
+  its members alone, until the head is back, evicted or replaced by another
+  device, or its members fall below the quorum; one arming is
   dropped. Holding is not suppressing: it
   keeps a problem that did not end from being logged as ended and announced
   again. The same holds across kinds on one

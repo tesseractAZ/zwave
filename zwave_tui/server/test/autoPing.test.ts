@@ -310,7 +310,7 @@ test('with the data layer\'s departures wired, only an id handed over while the 
   // The runner drains the hand-over live and reads a roster up to a refresh
   // old, so a home-id change can be drained on a tick that still lists the old
   // network. Marked off the roster at the next tick, with no second hand-over
-  // to come, the id kept its mark, and its owed verification burst, for ever.
+  // to come, the id kept its mark, and the runner what it held for it, for ever.
   const off = (s: AutoPingState) => s.offRosterSince.has(7);
   const s = createAutoPingState();
   trackEpisodes(s, mesh(20, [node(7)]), T, [], false);
@@ -321,7 +321,19 @@ test('with the data layer\'s departures wired, only an id handed over while the 
   assert.deepEqual([off(s), s.lastStaleAt.has(7)], [true, true], 'off for exactly the dwell');
   trackEpisodes(s, mesh(20), T + 2 * MIN + ROSTER_DEPART_MS + 1, [], false);
   assert.deepEqual([off(s), s.lastStaleAt.has(7), s.handedOver.has(7)], [false, false, false], 'past it: nothing kept');
-  // The device on the id now, once a roster lists it, is the data layer's to end.
+  // The same roster read again, its polls failing, lists nothing newer: still
+  // timed out (round 36: the second tick on it cleared the mark).
+  const w = createAutoPingState();
+  const stale = mesh(20, [node(7)]);
+  trackEpisodes(w, stale, T, [], false);
+  trackEpisodes(w, stale, T + MIN, [7], false);
+  trackEpisodes(w, stale, T + 2 * MIN, [], false);
+  trackEpisodes(w, stale, T + 3 * MIN, [], false);
+  assert.equal(w.handedOver.has(7), true);
+  trackEpisodes(w, mesh(20), T + 4 * MIN, [], false);
+  trackEpisodes(w, mesh(20), T + 4 * MIN + ROSTER_DEPART_MS + 1, [], false);
+  assert.deepEqual([off(w), w.handedOver.has(7)], [false, false]);
+  // The device on the id now, once a newer roster lists it, is the data layer's to end.
   const u = createAutoPingState();
   trackEpisodes(u, mesh(20, [node(7)]), T, [], false);
   trackEpisodes(u, mesh(20, [node(7)]), T + MIN, [7], false);
@@ -467,7 +479,7 @@ test('with the data layer\'s departures wired, a node off the roster is kept unt
     r.depart(7);
     await r.at(242);
     assert.equal(r.n7(), undefined);
-    const said = 'auto-ping: node 7 forgotten — the data layer handed it over as gone (evicted, replaced, removed, or on another network); its summons ends';
+    const said = 'auto-ping: node 7 forgotten — the data layer handed it over as gone (evicted, replaced or filed as another device, removed, or on another network); its summons ends';
     assert.deepEqual(r.lines.filter((l) => /forgotten/.test(l)), [`242 info ${said}`]);
     assert.deepEqual(r.stdout.filter((l) => /forgotten/.test(l)), [`242 ${said}`], 'on the container log too');
   } finally { r.h.stop(); }
@@ -494,13 +506,13 @@ test('with no departures wired, the runner forgets a node off the roster past RO
     early.set(null);
     await early.at(4);
     assert.deepEqual(early.lines.filter((l) => /forgotten/.test(l)),
-      ['4 info auto-ping: node 7 forgotten — the data layer handed it over as gone (evicted, replaced, removed, or on another network); its Dead episode ends']);
+      ['4 info auto-ping: node 7 forgotten — the data layer handed it over as gone (evicted, replaced or filed as another device, removed, or on another network); its Dead episode ends']);
   } finally { early.h.stop(); }
   // A Dead episode with one attempt spent, handed over on the roster (a
   // device swap), and one that goes off the listening list. A reading other
   // than Dead ends it with no line: the node was not forgotten.
   for (const [how, want] of [
-    ['swap', '16 info auto-ping: node 7 forgotten — the data layer handed it over as gone (evicted, replaced, removed, or on another network); its Dead episode ends (attempt 1/3)'],
+    ['swap', '16 info auto-ping: node 7 forgotten — the data layer handed it over as gone (evicted, replaced or filed as another device, removed, or on another network); its Dead episode ends (attempt 1/3)'],
     ['flags', '16 info auto-ping: node 7 forgotten — it no longer reads as a listening node; its Dead episode ends (attempt 1/3)'],
     ['alive', null],
     ['unknown', null],
@@ -540,6 +552,32 @@ test('a ladder ping maturing while its node is off the roster is judged at the f
   } finally { r0.h.stop(); }
   assert.equal(matured.length, 3, 'three ladder pings judged');
   for (const m of matured) assert.deepEqual(await run(m), base, `a one-tick blink at minute ${m}, where a ping matures`);
+});
+
+test('a ladder ping judged unanswered on a node that no longer reads Dead earns the next outage no routed read: its own ping comes first (v0.82.0 review)', async () => {
+  // Round 36: `readOwed` was booked with no outage standing, and the node's
+  // next one opened with the read, before any ping of its own.
+  const run = async (at: NodeStatus) => {
+    const r = await blinkRunner({ read: true });
+    try {
+      let m = 0;
+      for (; r.pings.length === 0; m++) await r.at(m);
+      const sent = m - 1;
+      for (; (m - sent) * MIN < ANSWER_GRACE_MS; m++) await r.at(m);
+      for (let judged = false; !judged; m++) {
+        r.set(node(7, { status: at } as never));
+        const before = r.lines.length;
+        await r.at(m);
+        judged = r.lines.slice(before).some((l) => /did NOT answer .* ladder NoOp ping$/.test(l)) || m > sent + 10;
+      }
+      const from = m;
+      r.set(dead(7));
+      for (; m < from + 12; m++) await r.at(m);
+      return { pings: r.pings.length, readFirst: r.reads.length > 0 && r.reads[0] < (r.pings[1] ?? Infinity) };
+    } finally { r.h.stop(); }
+  };
+  assert.deepEqual(await run(NodeStatus.Dead), { pings: 2, readFirst: true }, 'control: the outage stands');
+  assert.deepEqual(await run(NodeStatus.Unknown), { pings: 2, readFirst: false });
 });
 
 test('a routed read or ladder ping held through a roster gap is credited only with a frame inside its answer grace: a node heard later in the gap was not shown to answer it, and it is not judged (v0.82.0 review)', async () => {
@@ -4145,6 +4183,19 @@ test('a dead-node storm or a node gone by its slot shuts the slot too (v0.79.1 r
     assert.ok(R.lines.includes('auto-ping: node 101 could not be probed (the node was gone at its slot) — not judged'));
     R.h.stop();
   }
+});
+
+test('a verification probe whose node reads not ready at its slot is not sent, as one not ready when the tick is decided (v0.82.0 review)', async () => {
+  const notReady = (n: NodeSnapshot) => { (n as unknown as { ready: boolean }).ready = false; };
+  const fx = spacedFixture();
+  const R = await rig({ ...fx, spacing: 10_000 });
+  await R.step();
+  notReady(fx.nodes.find((n) => n.nodeId === 101)!);
+  await R.fire();
+  assert.deepEqual(R.of('probeRead').map((c) => c.id), [50, 100]);
+  assert.ok(R.lines.includes('auto-ping: node 101 could not be probed (the node was not ready at its slot) — not judged'));
+  assert.equal(R.snap(101)?.pending ?? 0, 0);
+  R.h.stop();
 });
 
 test('a dead-lane routed read whose slot is shut is owed again and goes when the gate reopens (v0.79.1 review)', async () => {

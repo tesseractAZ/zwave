@@ -681,7 +681,7 @@ test('a roster that holds only the controller is not "no roster": its own state,
     /\n {4}The roster holds 3 nodes besides the controller, but the engine has not\n {4}judged them since the add-on started, so nothing here is diagnosed or\n {4}cleared — not even a node-down raised before the restart\.\n/);
 });
 
-test('the controller-only state names the ledger\'s open episodes, as every no-symptom state does (v0.82.0 review)', () => {
+test('the controller-only state names the ledger\'s open episodes, as the all-clear, partial, not-judged and summons states do (v0.82.0 review)', () => {
   // A controller-degraded episode confirms its end with no live symptom, and
   // with no device on the roster REMEDY drew the controller-only state alone:
   // the episode ENGINE lists went unmentioned (v0.46.0: any empty state can be
@@ -1547,7 +1547,15 @@ test('a summons no card shows takes the no-symptom state from every coverage ver
   assert.deepEqual(rows(80, [], two).slice(5, 9).map((l) => l.slice(0, 26)), ['    #7 Kitchen Switch — off', '      Node is DOWN — auto-p', '    #9 Node 9 — off the ro', '      Node is DOWN — auto-p'].map((l) => l.slice(0, 26)));
   const alone = rows(80, [], [off], undefined, { ready: 0, total: 0, timeoutReady: 0, rttReady: 0, rssiReady: 0 });
   assert.match(alone[1], /  needs a human$/);
-  assert.equal(alone[3], '    ✗ No symptoms, but 1 node needs a human — no card shows it:');
+  // With no learned yardstick "No symptoms" would describe the instrument, as
+  // the learning state says of itself: there too, and in a band where nothing
+  // has graduated.
+  assert.equal(alone[3], '    ✗ 1 node needs a human — no card shows it:');
+  const learning = (cols: number, ns: AutoPingNodeState[]) => rows(cols, [], ns, undefined, { timeoutReady: 0, rttReady: 0 })[3];
+  assert.deepEqual([40, 60, 80, 120].map((cols) => learning(cols, [off])),
+    ['    ✗ 1 needs a human:', ...Array.from({ length: 3 }, () => '    ✗ 1 node needs a human — no card shows it:')]);
+  assert.equal(learning(80, two), '    ✗ 2 nodes need a human — no card shows them:');
+  assert.equal(rows(80, [], [off], undefined, { rttReady: 0 })[3], '    ✗ No symptoms, but 1 node needs a human — no card shows it:', 'one series learned: a detector can fire');
   assert.match(rows(80, [], [], undefined, { ready: 0, total: 0, timeoutReady: 0, rttReady: 0, rssiReady: 0 })[1], /  controller only$/, 'control: no summons');
   // Beside other symptoms: under the summary line, before the first card.
   const r = rows(80, [sym()], [off, apNode({ nodeId: 5, attempts: 3, gaveUp: true })], undefined, undefined, 30);

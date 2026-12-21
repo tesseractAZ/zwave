@@ -77,7 +77,7 @@ instead.
   when the raise rule holds again.
 - The `missed-replies` share never rounds into a claim: `<1%` where a share
   with a miss rounds to 0, `>99%` where one with an answered send rounds to
-  100 (it read `1 of 286 acknowledged sends (0%)` and `199 of 200 … (100%)`).
+  100.
 
 ### Changed — what "unmeasured" counts
 
@@ -205,10 +205,11 @@ instead.
   books none (see verification probes, above) and no reading can score it, so
   the score never comes. The card without auto-ping already left these kinds
   out.
-- The same cards, and those of the mesh-scoped kinds, no longer file their
-  past episodes under "could not be scored — too few readings": no number of
-  readings scores a kind whose recovery metric is `none`, so the row reads
-  `closed unscored — the kind has no recovery metric; by design, not a gap`.
+- The cards of `ghost-suspect`, `chatty-device`, `edge-cluster` and the
+  mesh-scoped kinds no longer file their past episodes under "could not be
+  scored — too few readings": no number of readings scores a kind whose
+  recovery metric is `none`, so the row reads `closed unscored — the kind has
+  no recovery metric; by design, not a gap`.
 - Before a roster has loaded, REMEDY reads `No roster has loaded yet, so
   nothing has been measured, diagnosed or cleared.`, followed by Home
   Assistant's last error when there is one. It said the engine was running
@@ -261,18 +262,26 @@ instead.
   refused that removal); and it carries no `fresh=N`. Through 0.81.0 it read
   `confirming — symptom absent, scoring · no action — control arm`.
 - An open episode whose node is off the roster, or back on it and still being
-  interviewed, stays open while the Log keeps its symptom. Through 0.81.0 it
-  entered its confirmation window, so a roster blink read `confirming —
-  symptom absent` on ENGINE with nothing having judged the symptom ended.
+  interviewed, stays open while the Log keeps its symptom, its ENGINE row
+  reading `not judged — node off the roster` or `not judged — node being
+  interviewed`. Through 0.81.0 it entered its confirmation window, so a roster
+  blink read `confirming — symptom absent` with nothing having judged the
+  symptom ended.
+- ENGINE's LEDGER — LIVE calls an empty ledger the healthy steady state only
+  while no symptom is shown; otherwise it reads `○ no open episodes — no live
+  symptom has one; see REMEDY.`
 
 ### Changed — DETAIL
 
 - A node whose learning is paused only for a HELD symptom (a matured
-  `missed-replies` while its window cannot be judged, or an `s2-desync`
-  through a dark lane: live, but not shown) no longer reads "this node is
-  arming a symptom". It reads `Learning is PAUSED — a held symptom (live, not
-  shown) holds the baseline`, whole at 80 columns. The quarantine itself is
-  unchanged.
+  `missed-replies` while its window cannot be judged, an `s2-desync` through a
+  dark lane, or an `edge-cluster` the node heads, held under a larger event:
+  live, but not shown) no longer reads "this node is arming a symptom". It
+  reads `Learning is PAUSED — a held symptom (live, not shown) holds the
+  baseline`, whole at 80 columns.
+- The head of a held edge cluster does not learn while the larger event lasts
+  (through 0.81.0 it did), nor does a node arming or showing
+  `missed-replies`.
 
 ### Changed — activity Log
 
@@ -284,7 +293,8 @@ instead.
   no verdict`, not `cleared`: nothing saw it end.
 - A node off the roster (excluded, removed, a roster blink, the gap of a
   `replace_failed_node`) is not judged, so its logged symptoms are kept, not
-  logged `cleared`; its eviction drops them without a line, as a device swap
+  logged `cleared` (an edge cluster it heads excepted, see edge-cluster
+  above); its eviction drops them without a line, as a device swap
   does, beside `node N left the network`. Through 0.81.0 each was logged
   `<kind> cleared`.
 - A node back on the roster reading not ready after a roster poll missed it
@@ -328,23 +338,24 @@ instead.
 ### Fixed — a roster blink restarted auto-ping's ladder
 
 - A node missing from the roster for one auto-ping tick lost everything
-  auto-ping held for it, while the rest of the engine waits five minutes before
-  it calls a node gone. A Dead node auto-ping had given up on, back from such a
-  blink still Dead, was a new outage to auto-ping: the summons went, the ladder
-  pinged the node three more times, "giving up" was logged a second time for
-  the same outage, and the summons came back only when that second ladder
-  ended. Auto-ping now keeps a node off the roster until the data layer hands
-  it over, however long the roster polls fail, and logs a kept outage or
-  summons it forgets. While it keeps a summons the engine has no card for,
-  REMEDY names the node and its spent ladder where it read "All clear", the
-  ENGINE row says "off the roster", and the recommendation sensor keeps its
-  `node_name` and `since`. A ladder ping or routed read maturing in a blink is
-  judged when the node is back, and a launch failure reported after its outage
-  ended gives nothing back to the id.
+  auto-ping held for it, while the rest of the engine waits five minutes
+  before it calls a node gone. A Dead node auto-ping had given up on, back
+  from such a blink still Dead, was a new outage to auto-ping: the summons
+  went, the ladder pinged the node three more times, "giving up" was logged a
+  second time for the same outage, and the summons came back only when that
+  second ladder ended. Auto-ping now keeps what it holds for a node off the
+  roster until the data layer hands the node over, however long the roster
+  polls fail, and logs a kept outage or summons it forgets. While it keeps a
+  summons the engine has no card for, REMEDY names the node and its spent
+  ladder where it read "All clear", the ENGINE row says "off the roster", and
+  the recommendation sensor keeps its `node_name` and `since`. A ladder ping
+  or routed read maturing in a blink is judged when the node is back, and a
+  launch failure reported after its outage ended gives nothing back to the id.
 - The data layer hands auto-ping each node it knows has gone, and auto-ping
   drops what it held for it (the episode, its attempts and give-up, the miss
   streak, the kill and revival history) at its next tick: an eviction, a
-  device swap Home Assistant shows at a registry load, a home-id change (every
+  device swap Home Assistant shows at a registry load, a replacement back on
+  the id not ready after a roster poll missed it, a home-id change (every
   node of the old network) and a `removeFailed` from the TUI that succeeded,
   once a roster poll no longer lists the node. Through 0.81.0 a swap reset
   auto-ping only through the gap of the replacement, when the gap spanned an

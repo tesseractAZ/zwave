@@ -868,9 +868,10 @@ export function renderRemedy(ctx: ScreenCtx): string[] {
     const para = (lines: string[]): string[] => (lines.every((l) => visLen(l) <= W)
       ? lines
       : wrapWords(lines.map((l) => l.trim()).join(' '), Math.max(8, W - 4)).map((l) => '    ' + l));
-    // The ledger's open episodes belong to EVERY no-symptom state, not just
-    // the green one (v0.46.0). An episode in its confirmation window has no
-    // live symptom by construction, so any empty state can be hiding one.
+    // The ledger's open episodes belong to every no-symptom state that has
+    // judged symptoms or lists a summons, not just the green one (v0.46.0). An
+    // episode in its confirmation window has no live symptom by construction,
+    // so any empty state can be hiding one. (The learning state draws none.)
     // Gating this on FULL coverage put it behind a gate this mesh cannot
     // pass — see the partial-coverage branch below. Defined here, above the
     // branches, so the controller-only state draws it too (v0.82.0 review: a
@@ -1094,9 +1095,12 @@ export function renderRemedy(ctx: ScreenCtx): string[] {
         // besides the controller".
         const k = kept.length;
         const needs = k === 1 ? 'needs' : 'need';
+        // With no learned yardstick at all, "no symptoms" would describe the
+        // instrument, as the learning state below says of itself.
+        const but = eng.timeoutReady === 0 && eng.rttReady === 0 ? '' : 'No symptoms, but ';
         body.push(c.red(clipWords(pickHead([
-          `    ✗ No symptoms, but ${k} node${k === 1 ? '' : 's'} ${needs} a human — no card shows ${k === 1 ? 'it' : 'them'}:`,
-          `    ✗ No symptoms, but ${k} ${needs} a human:`,
+          `    ✗ ${but}${k} node${k === 1 ? '' : 's'} ${needs} a human — no card shows ${k === 1 ? 'it' : 'them'}:`,
+          `    ✗ ${but}${k} ${needs} a human:`,
           `    ✗ ${k} ${needs} a human:`,
         ]), W)));
         body.push('');

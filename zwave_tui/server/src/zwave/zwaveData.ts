@@ -87,7 +87,14 @@ export interface OpenEpisodeSummary extends OpenEpisodeView {
   /** The symptom has gone absent and the ledger is waiting out CONFIRM_MS
    *  before scoring it — the node is recovering, not currently degraded. */
   confirming: boolean;
+  /** Set while the episode is open only because nothing judges its symptom
+   *  (v0.82.0 review): why, as of the last engine tick. */
+  unjudged?: Unjudged;
 }
+/** Why no detector judges an open episode's node: it is off the roster, or a
+ *  roster poll missed it and the device now on the id is being interviewed, or
+ *  is, but the registry load that shows a swap has yet to run. */
+export type Unjudged = 'off-roster' | 'interview' | 'registry';
 import { computeInterference } from './interference';
 
 /**
@@ -1087,9 +1094,14 @@ class ZwaveDataImpl implements ZwaveData {
    *  once the node is ready, so a swap shows only at a registry load sent
    *  while it reads ready, which lifts the mark; until then the Log does not
    *  judge those keys (runEngine), and the replacement's Alive reading does
-   *  not log the failed device's node-down as cleared. A key the replacement
-   *  raises afresh is judged as usual. */
+   *  not log the failed device's node-down as cleared. A key not among them
+   *  is judged as usual; one among them that the replacement raises itself
+   *  goes on under the failed device's Log entry. */
   private readonly returnedUnready = new Map<number, Set<string>>();
+  /** Ids off the roster that read ready at the last poll to list them
+   *  (v0.82.0 review): one back not ready is another node object, whatever
+   *  it reads. One that never was ready may be the same. */
+  private readonly readyAtLoss = new Set<number>();
   /** Each node's own device as of the last registry load that listed one
    *  (v0.79.5): the device the held state belongs to, by device id and
    *  hardware id, tagged with the home id its identifier names. A record of
@@ -1242,6 +1254,15 @@ class ZwaveDataImpl implements ZwaveData {
   /** Symptom key → first tick it went absent, for the confirmation-window before
    *  an episode is resolved (an improvement must HOLD, not just blink). */
   private readonly pendingResolve = new Map<string, number>();
+  /** Episode key → the first engine tick nothing judged its symptom, and why
+   *  (v0.82.0 review). Kept through the confirmation window that follows an
+   *  unjudged span: a symptom absent when it is judged again was last seen
+   *  before the span, so that is where its live time ends, and an action sent
+   *  since is not what ended it. Dropped when the symptom is live again. */
+  private readonly unjudgedSince = new Map<string, { at: number; why: Unjudged }>();
+  /** nodeId → the start of the node-down the last engine tick no longer
+   *  raises, as it was served (v0.82.0 review). See `nodeDownSince`. */
+  private readonly endedDownSince = new Map<number, number>();
   /**
    * Nodes owed verification probes, and how many are still owed (v0.36).
    *
@@ -1982,6 +2003,8 @@ class ZwaveDataImpl implements ZwaveData {
       },
       this.symptomState,
     );
+    this.endedDownSince.clear();
+    for (const s of this.lastSymptoms) if (s.kind === 'node-down' && s.nodeId != null) this.endedDownSince.set(s.nodeId, s.problemSinceMs ?? s.sinceMs);
     this.lastSymptoms = symptoms;
     this.missedReplyRatedIds = mrRated;
     this.lastNodeDownHeld = this.nodeDownHold.judge(symptoms, this.autoPingState(), now);
@@ -2017,7 +2040,7 @@ class ZwaveDataImpl implements ZwaveData {
     // detector alone and logs the end when it drops the key.
     // Nor are the keys an id had logged when it came back on the roster
     // interviewed (returnedUnready, v0.82.0): a replacement reads Alive
-    // before the load that shows it a swap. A key it raises afresh is judged.
+    // before the load that shows it a swap. A key not logged then is judged.
     const unjudged = new Set(held.map((h) => h.key));
     const onRoster = new Set(this.lastNodes.map((n) => n.nodeId));
     const notJudged = (k: string, nodeId: number | null, kind: SymptomKind): boolean => {
@@ -2037,7 +2060,16 @@ class ZwaveDataImpl implements ZwaveData {
     // had ended on a judged tick, so its window runs on.
     const waiting = (this.outcomes?.openEpisodes() ?? [])
       .filter((ep) => !this.pendingResolve.has(ep.key) && notJudged(ep.key, ep.nodeId, ep.kind));
+    // A symptom shown or held is live, judged or not (a replacement raises one
+    // of the failed device's keys itself), so its mark goes below.
+    const liveKeys = new Set([...held.map((h) => h.key), ...symptoms.map((s) => `${s.nodeId ?? 'mesh'}:${s.kind}`)]);
+    for (const ep of waiting) {
+      const n = this.lastNodes.find((x) => x.nodeId === ep.nodeId);
+      this.unjudgedSince.set(ep.key, { at: this.unjudgedSince.get(ep.key)?.at ?? now, why: n == null ? 'off-roster' : n.ready ? 'registry' : 'interview' });
+    }
     this.updateEpisodes(symptoms, now, [...held, ...waiting]);
+    const waitingKeys = new Set(waiting.map((ep) => ep.key));
+    for (const k of [...this.unjudgedSince.keys()]) if (liveKeys.has(k) || !(waitingKeys.has(k) || this.pendingResolve.has(k))) this.unjudgedSince.delete(k);
     // Consumed by the confound guard inside updateEpisodes; one pass only.
     this.flapsThisTick.clear();
     this.measurementReroutes.clear();
@@ -2273,7 +2305,9 @@ class ZwaveDataImpl implements ZwaveData {
       // Through v0.64.5 it saw only open-to-resolve, at least 10 minutes by
       // construction, so every blink closed "undersampled".
       const ep = oc.resolve(r.nodeId, r.kind, now, r.heldForProbe ? this.heldAfterWindow(r.nodeId, r.closeAt) : this.nodeWindow(r.nodeId, now),
-        { unprobeable, absentSinceMs: r.absentSinceMs });
+        // …and an unjudged span the absence ended is not live time either
+        // (v0.82.0 review): a five-minute roster blink read `live=11m`.
+        { unprobeable, absentSinceMs: this.unjudgedSince.get(r.key)?.at ?? r.absentSinceMs });
       if (ep) {
         // `worse` lifts to warn. A regression logged at info is a regression
         // nobody sees. Deliberately NOT 'error': the errorsOnly filter is for
@@ -2431,8 +2465,11 @@ class ZwaveDataImpl implements ZwaveData {
     // twenty-minute heal ran may be the heal's doing; only one already absent
     // when the action was sent is recovering on its own.
     const launchedAt = sentAt ?? Date.now();
+    // So is one nothing judged when it was sent (v0.82.0 review): the device on
+    // the id may be a replacement, whose first judged reading then ends the
+    // failed device's symptom. Its mark comes first, being the earlier.
     const skip = (key: string): boolean => {
-      const absentSince = this.pendingResolve.get(key);
+      const absentSince = this.unjudgedSince.get(key)?.at ?? this.pendingResolve.get(key);
       return absentSince != null && absentSince <= launchedAt;
     };
     // A DRIVER REFUSAL is now distinguishable, and is recorded (v0.43.1).
@@ -2639,6 +2676,7 @@ class ZwaveDataImpl implements ZwaveData {
     return this.outcomes.openEpisodeDetails().map((ep) => ({
       ...ep,
       confirming: this.pendingResolve.has(ep.key),
+      ...(this.unjudgedSince.has(ep.key) && !this.pendingResolve.has(ep.key) ? { unjudged: this.unjudgedSince.get(ep.key)!.why } : {}),
     }));
   }
 
@@ -3029,10 +3067,14 @@ class ZwaveDataImpl implements ZwaveData {
    *  dwell start, as `problemSinceMs ?? sinceMs` of the symptom reads. Read
    *  from the dwell, which the engine keeps while the node is off the roster
    *  and does not judge it, so Home Assistant's recommendation dates a summons
-   *  kept through a roster blink as it did before the blink. */
+   *  kept through a roster blink as it did before the blink. On the tick that
+   *  ends the node-down, the start it was served with: auto-ping keeps the
+   *  summons until its own next tick, and dated from auto-ping's Dead time
+   *  meanwhile it lost a hand-over's earlier start for one publish. */
   nodeDownSince(nodeId: number): number | null {
     const e = this.symptomState.get(`${nodeId}:node-down`);
-    return e?.latched === true ? (e.handedSince ?? e.since) : null;
+    if (e?.latched === true) return e.handedSince ?? e.since;
+    return this.endedDownSince.get(nodeId) ?? null;
   }
 
   /** A node's name (v0.82.0 review): the roster's; for a node off the roster
@@ -3125,6 +3167,7 @@ class ZwaveDataImpl implements ZwaveData {
       // confirmation burst, and its key stayed confirming.
       else if (choice === 'fresh') {
         this.pendingResolve.clear();
+        this.unjudgedSince.clear();
         for (const [id, st] of this.verifyOwed) if (!st.confirm) this.verifyOwed.delete(id);
       }
     }
@@ -3644,11 +3687,21 @@ class ZwaveDataImpl implements ZwaveData {
         // object, or a node added on the id (a replacement), which is another.
         // Both are re-subscribed (rearmNodeFeeds); for the same object that is
         // one more subscribe and release.
-        if (readyWas === true && !n.ready) this.markFeedSuspect(n.nodeId);
+        if (readyWas === true && !n.ready) {
+          this.markFeedSuspect(n.nodeId);
+          // Removed by the operator, and no poll saw the id off the roster
+          // (v0.82.0 review): this is the device included on it since. The
+          // mark, left standing, made a departure of its first roster blink.
+          if (this.removedNodes.delete(n.nodeId)) this.departedNodes.add(n.nodeId);
+        }
         if (n.ready && this.prevReady.get(n.nodeId) === false) this.readyLoadHeld = true;
         this.prevReady.set(n.nodeId, n.ready);
       }
-      for (const id of this.prevReady.keys()) if (!present.has(id)) this.prevReady.set(id, false);
+      for (const [id, was] of this.prevReady) {
+        if (present.has(id)) continue;
+        if (was) this.readyAtLoss.add(id);
+        this.prevReady.set(id, false);
+      }
       if (this.readyLoadHeld || this.failSeq !== this.failSeqAtLoad || this.reconnects !== this.reconnectsAtAsk) {
         const since = now - this.rosterLoadAt;
         if (since >= ROSTER_LOAD_SPACING_MS || since < 0) {
@@ -3671,11 +3724,21 @@ class ZwaveDataImpl implements ZwaveData {
           // Back after an absence, read not ready: another node object,
           // interviewed (v0.82.0). Its ready was set above. The keys logged
           // now are those of the device that left; a later return keeps them.
-          if (this.missingSince.has(id) && this.prevReady.get(id) !== true && !this.returnedUnready.has(id)) {
-            const keys = [...this.loggedSymptomKeys.keys()].filter((k) => k.startsWith(`${id}:`));
-            if (keys.length > 0) this.returnedUnready.set(id, new Set(keys));
+          if (this.missingSince.has(id) && this.prevReady.get(id) !== true) {
+            if (!this.returnedUnready.has(id)) {
+              const keys = [...this.loggedSymptomKeys.keys()].filter((k) => k.startsWith(`${id}:`));
+              if (keys.length > 0) this.returnedUnready.set(id, new Set(keys));
+            }
+            // Auto-ping's record is the failed device's too (v0.82.0 review):
+            // a ladder ping it was sent was judged against the replacement,
+            // which had never been pinged, and its two read revivals withheld
+            // the replacement's routed reads and headed its summons. A Dead
+            // node that was not ready before the gap either may be the same
+            // one, never interviewed, so it keeps its outage and its summons.
+            if (this.readyAtLoss.has(id) || this.prevStatus.get(id) !== NodeStatus.Dead) this.departedNodes.add(id);
           }
           this.missingSince.delete(id);
+          this.readyAtLoss.delete(id);
           continue;
         }
         // The operator's own removal (v0.82.0), at the first poll that no
@@ -3763,6 +3826,7 @@ class ZwaveDataImpl implements ZwaveData {
           this.prevReady.delete(id);
           this.missingSince.delete(id);
           this.returnedUnready.delete(id);
+          this.readyAtLoss.delete(id);
           this.driverLastSeen.delete(id);
           this.driverListening.delete(id);
           this.driverDeclared.delete(id);
@@ -3921,6 +3985,7 @@ class ZwaveDataImpl implements ZwaveData {
         this.prevSampleSig.clear();
         this.missingSince.clear();
         this.returnedUnready.clear();
+        this.readyAtLoss.clear();
         // The controller cache belongs to the OLD network — post-reset samples
         // must not be recorded from its counters (review).
         this.ctrlStats = null;
@@ -3953,6 +4018,8 @@ class ZwaveDataImpl implements ZwaveData {
         this.outcomes?.reset();
         this.outcomes?.save();
         this.pendingResolve.clear();
+        this.unjudgedSince.clear();
+        this.endedDownSince.clear();
         if (lostOpen > 0) {
           this.pushEvent('engine', 'info', 'system', null,
             `${lostOpen} in-flight episode${lostOpen === 1 ? '' : 's'} discarded — the mesh identity changed`);
@@ -4343,6 +4410,8 @@ class ZwaveDataImpl implements ZwaveData {
     this.markFeedSuspect(nodeId);
     this.evidenceStore?.evictNode(nodeId);
     this.departedNodes.add(nodeId);
+    // The operator's removal of the old device is served with it (v0.82.0 review).
+    this.removedNodes.delete(nodeId);
     for (const k of [...this.symptomState.keys()]) if (k.startsWith(`${nodeId}:`)) this.symptomState.delete(k);
     for (const k of [...this.loggedSymptomKeys.keys()]) if (k.startsWith(`${nodeId}:`)) this.loggedSymptomKeys.delete(k);
     this.forgetNodeBaselines(nodeId);
@@ -5031,9 +5100,10 @@ class ZwaveDataImpl implements ZwaveData {
    *  blink costs it nothing, and a hand-over missed would keep its summons
    *  until the id returned. They are the eviction (a device included on the
    *  freed id would inherit the old one's miss count), a swap (the
-   *  replacement), a home-id change (every node of the old network) and the
-   *  operator's own removal (its summons, read in Home Assistant, would last to
-   *  the eviction), on the roster or off it. */
+   *  replacement), another node object on the id after a poll missed it (a
+   *  replacement still being interviewed), a home-id change (every node of
+   *  the old network) and the operator's own removal (its summons, read in
+   *  Home Assistant, would last to the eviction), on the roster or off it. */
   drainDepartedNodes(): number[] {
     const out = [...this.departedNodes];
     this.departedNodes.clear();

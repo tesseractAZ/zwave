@@ -332,11 +332,15 @@ export interface AutoPingState {
    *  goes. */
   offRosterSince: Map<number, number>;
   /** Ids the data layer handed over at a tick whose roster still listed them,
-   *  not seen on a roster since (v0.82.0 review). The runner drains the
+   *  not seen on a newer roster since (v0.82.0 review). The runner drains the
    *  hand-over live and reads a roster up to a refresh old, so the id may
    *  belong to a node already gone, whose hand-over will not come again: off
    *  the roster, it is timed out whatever `trackEpisodes`' `dwell` says. */
   handedOver: Set<number>;
+  /** The roster of the previous tick, by identity (v0.82.0 review): the data
+   *  layer publishes a new array at each poll that succeeds, so the same one
+   *  again says nothing newer of the ids it lists. */
+  rosterRef: readonly NodeSnapshot[] | null;
 }
 
 /** Which lane issued a probe (v0.40.2). Only the fixed-cadence SWEEP feeds the
@@ -544,7 +548,7 @@ export function readRevivalsWithin(state: AutoPingState, nodeId: number, now: nu
 }
 
 export function createAutoPingState(): AutoPingState {
-  return { attempts: new Map(), lastPingAt: new Map(), deadSince: new Map(), lastStaleAt: new Map(), awaitingAnswer: new Map(), lastProbeSeen: new Map(), gaveUpAnnounced: new Set(), missStreak: new Map(), lastVerifyAt: new Map(), launchFailures: new Map(), launchGaveUpAnnounced: new Set(), talkingAnnounced: new Set(), seenAlive: new Set(), probeDeath: new Map(), readOwed: new Set(), reads: new Map(), readRevivals: new Map(), readAfterOwnKill: new Set(), probeHoldFrom: new Map(), probeKills: new Map(), probeKillWarn: new Set(), readLaunchFailedAt: new Map(), rosterIds: new Set(), offRosterSince: new Map(), handedOver: new Set() };
+  return { attempts: new Map(), lastPingAt: new Map(), deadSince: new Map(), lastStaleAt: new Map(), awaitingAnswer: new Map(), lastProbeSeen: new Map(), gaveUpAnnounced: new Set(), missStreak: new Map(), lastVerifyAt: new Map(), launchFailures: new Map(), launchGaveUpAnnounced: new Set(), talkingAnnounced: new Set(), seenAlive: new Set(), probeDeath: new Map(), readOwed: new Set(), reads: new Map(), readRevivals: new Map(), readAfterOwnKill: new Set(), probeHoldFrom: new Map(), probeKills: new Map(), probeKillWarn: new Set(), readLaunchFailedAt: new Map(), rosterIds: new Set(), offRosterSince: new Map(), handedOver: new Set(), rosterRef: null };
 }
 
 /**
@@ -1281,7 +1285,10 @@ export function trackEpisodes(state: AutoPingState, nodes: NodeSnapshot[], now: 
   // roster that is not a ping candidate is still dropped at once.
   const roster = new Set(nodes.map((n) => n.nodeId));
   for (const id of roster) state.offRosterSince.delete(id);
-  for (const id of roster) state.handedOver.delete(id);
+  // Only a NEWER roster clears the mark: with the polls failing, the one the
+  // hand-over was drained on is read again at every tick.
+  if (nodes !== state.rosterRef) for (const id of roster) state.handedOver.delete(id);
+  state.rosterRef = nodes;
   for (const id of state.rosterIds) if (!roster.has(id)) state.offRosterSince.set(id, now);
   state.rosterIds = roster;
   for (const [id, since] of [...state.offRosterSince]) {
@@ -1295,10 +1302,11 @@ export function trackEpisodes(state: AutoPingState, nodes: NodeSnapshot[], now: 
   // misses counted on from the old device's.
   for (const id of departed) { seen.delete(id); state.offRosterSince.delete(id); }
   // A roster that still lists one may be a refresh old (v0.82.0 review): a
-  // home-id change drained on such a tick marked the old network's node off the
-  // roster at the next one, and with no second hand-over to come nothing ended
-  // the mark, which held the id's owed verification burst for ever.
-  // `handedOver` times it out, and an id with no mark left needs no timing.
+  // home-id change drained on such a tick marks the old network's node off the
+  // roster at the next one, and with no second hand-over to come nothing would
+  // end the mark: the runner would keep the node, its outage and its summons
+  // for as long as it ran. `handedOver` times it out, and an id with no mark
+  // left needs no timing.
   for (const id of departed) state.handedOver.add(id);
   for (const id of [...state.handedOver]) if (!roster.has(id) && !state.offRosterSince.has(id)) state.handedOver.delete(id);
   // A node that left the network (removed/excluded) must not leak its
@@ -1685,7 +1693,7 @@ export function startAutoPing(o: AutoPingRunnerOptions): {
       // On the roster as a ping candidate and not handed over: it no longer
       // reads Dead, which ends an outage as it always has.
       if (!handed.has(id) && n != null && isPingCandidate(n)) continue;
-      const why = handed.has(id) ? 'the data layer handed it over as gone (evicted, replaced, removed, or on another network)'
+      const why = handed.has(id) ? 'the data layer handed it over as gone (evicted, replaced or filed as another device, removed, or on another network)'
         // Off the roster, only a runner with no departures wired gets here: an
         // id `handedOver` times out lost its outage at the hand-over.
         : n == null ? `off the roster for over ${Math.round(ROSTER_DEPART_MS / 60_000)}m`
@@ -1865,7 +1873,7 @@ export function startAutoPing(o: AutoPingRunnerOptions): {
     /** Why a send waiting for its slot must not go (v0.79.1), or null: the gates
      *  the decision applied, read again at the slot — the runner's own, the
      *  mesh's (a rebuild, a storm) and, for a measurement lane, the node's (gone,
-     *  Dead, inside a post-kill hold). */
+     *  Dead, inside a post-kill hold, and for a verification probe not ready). */
     const slotShut = (lane: ProbeLane, nodeId: number): string | null => {
       if (stopped) return 'the runner stopped before its slot';
       if (o.paused?.() ?? false) return 'paused before its slot';
@@ -1881,6 +1889,8 @@ export function startAutoPing(o: AutoPingRunnerOptions): {
         const n = nodes.find((x) => x.nodeId === nodeId);
         if (n == null) return 'the node was gone at its slot';
         if (n.status === NodeStatus.Dead) return 'the node was Dead at its slot';
+        // The verification lane's own gate; the sweep has none when it is decided.
+        if (lane === 'verify' && n.ready === false) return 'the node was not ready at its slot';
         if (inProbeHold(state, nodeId, now())) return 'the node was in a post-kill hold at its slot';
       }
       return null;
@@ -2297,8 +2307,10 @@ export function startAutoPing(o: AutoPingRunnerOptions): {
     for (const { nodeId, answered, misses, cls, lane, frame } of judgeProbeAnswers(state, nodes, t)) {
       // An unanswered LADDER ping earns one routed read (v0.70.0). Only the dead
       // lane: sweep and verification probes target live nodes, and a miss there
-      // hands the node to the ladder, whose own ping comes first.
-      if (lane === 'dead' && !answered) state.readOwed.add(nodeId);
+      // hands the node to the ladder, whose own ping comes first. And only while
+      // the outage it was sent in stands (v0.82.0 review): judged on a node that
+      // no longer reads Dead, it gave the next outage a read before its own ping.
+      if (lane === 'dead' && !answered && state.deadSince.has(nodeId)) state.readOwed.add(nodeId);
       if (lane === 'read') {
         const ownKill = state.readAfterOwnKill.delete(nodeId);
         if (answered && ownKill) {
