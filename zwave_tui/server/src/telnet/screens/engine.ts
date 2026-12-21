@@ -44,8 +44,9 @@ import type { Unjudged } from '../../zwave/zwaveData';
 /** Why nothing judges an open episode's node, as its row says it. */
 const UNJUDGED_TEXT: Record<Unjudged, string> = {
   'off-roster': 'node off the roster',
-  interview: 'node being interviewed',
+  interview: 'interview unfinished',
   registry: 'node just interviewed',
+  back: 'node back since the last tick',
 };
 
 /** Kinds worth a LEARNED row — the ledger only scores these. */

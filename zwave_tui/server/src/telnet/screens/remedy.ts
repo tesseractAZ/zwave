@@ -779,7 +779,7 @@ function bandLabel(eng: { band: number; bands: number }, compact = false): strin
 /** Why a symptom the Log holds open is not shown, in REMEDY's words. */
 const UNSHOWN_TEXT: Record<UnshownSymptom['why'], string> = {
   'off-roster': 'off the roster',
-  interview: 'being interviewed',
+  interview: 'interview unfinished',
   registry: 'just interviewed',
   back: 'back, not judged yet',
   held: 'cannot be judged now',

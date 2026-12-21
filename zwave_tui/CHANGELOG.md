@@ -21,9 +21,9 @@ instead.
   newest run of misses, the newest 2 closed judged half-hours each missing at
   least half their sends, with the hold rule true on the same window. A raise
   never rests on one lightly missed half-hour, and the hold does not clear it
-  on the window it raised on. Once raised it is judged on any half-hour of the
-  day that gave a verdict, so a node read only a few times a day does not drop
-  out between reads.
+  on the window it raised on. Once raised it is judged on any day with an
+  acknowledged send and a half-hour that gave a verdict, so a node read only a
+  few times a day does not drop out between reads.
 - It holds while, per half-hour that gave a verdict, at least 15 % of the
   half-hour's sends missed on average, or its newest judged half-hour missed
   at least 15 % of its own. An answered half-hour counts once however many
@@ -39,11 +39,12 @@ instead.
   after its last missed reply, plus a settle span (30 seconds, or twice
   route_poll_interval when that is longer) and up to one route_poll_interval
   for the engine's next tick (up to 6 minutes in all at 120 seconds), where
-  something reads it every 30 minutes, 1, 1.5 or 2 hours, up to one read
-  interval later at other cadences or when the last miss's timeout was booked
-  in the half-hour after its send, and after three sweeps on a sweep slower
-  than 2 hours; the share can clear it sooner, once the misses that carried
-  the average leave the day.
+  something reads it every 30 minutes, 1, 1.5 or 2 hours; after three answered
+  reads (three read intervals and up to half an hour) where they are more than
+  2 hours apart; and up to one read interval later at other cadences or when
+  the last miss's timeout was booked in the half-hour after its send; the
+  share can clear it sooner, once the misses that carried the average leave
+  the day.
 - Limits: the counters cannot tell a reply from a report, so a device that
   reports its state after each Set, or supervises its reports, and is switched
   between reads around the clock can keep it from raising; the add-on's sweep
@@ -75,12 +76,12 @@ instead.
   half-hours that held traffic, so for a day after the upgrade the span counts
   those.
 - REMEDY shows three steps: a power-cycle, then the path, then a re-interview,
-  blocked while replies go missing (on a `chatty-device` card of the same node
+  blocked while the card is shown (on a `chatty-device` card of the same node
   too). The power-cycle step's first line is a value refresh from the Actions
-  menu: its sends join the card's count at the next engine tick, and the
-  misses beside them rise only if replies still go missing. The card itself
-  stays until the evidence clears it. On a read-only install the line says the
-  refresh needs write actions. There is no ping and no rebuild.
+  menu: its sends, and a miss for each reply that still goes missing, are in
+  the card's count within two engine ticks of its last request. The card
+  itself stays until the evidence clears it. On a read-only install the line
+  says the refresh needs write actions. There is no ping and no rebuild.
 - Its dwell state is not carried across a restart: after one, it comes back
   when the raise rule holds again.
 - The `missed-replies` share never rounds into a claim: `<1%` where a share
@@ -99,8 +100,8 @@ instead.
   it had counted almost every node. It reads the verdicts of the engine tick
   whose symptoms are shown, so a node shown with `missed-replies` is never
   also counted.
-- REMEDY's unmeasured lines name the causes, "too quiet, asleep or Dead"
-  ("not rated — too quiet, asleep or Dead" where the width allows; the
+- REMEDY's unmeasured lines name the common causes, "too quiet, asleep or
+  Dead" ("not rated — too quiet, asleep or Dead" where the width allows; the
   all-clear's count reads "not rated on timeouts — too quiet, asleep or
   Dead"), where they read "too quiet in 10 min" or "too little traffic in 10
   min".
@@ -211,9 +212,9 @@ instead.
 - With no symptom card to show while the Log holds a symptom open, REMEDY
   reads `◷ No symptom is shown, but 1 has not been seen to end:` (title `not
   seen to end`) and lists each with its reason: its node is off the roster or
-  being interviewed, or it cannot be judged now. ENGINE's empty ledger then
-  points to REMEDY. Through 0.81.0 a faulty node that dropped off the roster
-  for a moment read `✓ All clear`.
+  its interview is not finished, or it cannot be judged now. ENGINE's empty
+  ledger then points to REMEDY. Through 0.81.0 a faulty node that dropped off
+  the roster for a moment read `✓ All clear`.
 - A card of a kind the ledger never scores (`node-down`, `missed-report`,
   `repeated-frames`, `missed-replies`) no longer says its node's owed
   verification probes leave a score pending. Those probes belong to another
@@ -279,13 +280,13 @@ instead.
   symptom absent, unscoreable` (`removeFailed refused` once the driver has
   refused that removal); and it carries no `fresh=N`. Through 0.81.0 it read
   `confirming — symptom absent, scoring · no action — control arm`.
-- An open episode whose node is off the roster, or back on it and still being
-  interviewed, stays open while the Log keeps its symptom, its ENGINE row
-  reading `not judged — node off the roster` or `not judged — node being
-  interviewed` (`node just interviewed` until the registry load after its
-  ready has run), unless the symptom is still shown on the id. Through 0.81.0
-  it entered its confirmation window, so a roster blink read `confirming —
-  symptom absent` with nothing having judged the symptom ended.
+- An open episode whose node is off the roster, or back on it with its
+  interview not finished, stays open while the Log keeps its symptom, its
+  ENGINE row reading `not judged — node off the roster` or `not judged —
+  interview unfinished` (`node just interviewed` until the registry load after
+  its ready has run), unless the symptom is still shown on the id. Through
+  0.81.0 it entered its confirmation window, so a roster blink read
+  `confirming — symptom absent` with nothing having judged the symptom ended.
 - That span counts neither as time the symptom was live nor for an action sent
   in it. An episode open when its node comes back from a roster gap not ready
   (a replacement), or opened later on a breach that began before the return or
@@ -422,7 +423,7 @@ instead.
 
 ### Tests
 
-- __TESTS__ tests. __MUTANTS__ mutation-harness entries (21 labelled equivalent).
+- 2,420 tests. 3,159 mutation-harness entries (21 labelled equivalent).
 
 ## 0.81.0
 

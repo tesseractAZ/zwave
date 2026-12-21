@@ -788,9 +788,10 @@ export function missedReplyWindow(buckets: readonly CoarseBucket[], now: number,
 
 /** The window a node's missed-replies verdict reads now (v0.82.0), or null
  *  when it cannot be judged. To RAISE, the window must be able to hold a raise;
- *  a raised one is judged on any half-hour that gave a verdict, so a node read
- *  four times a day does not drop out each time its oldest read leaves the day
- *  (review: it hid four times a day). A window whose every half-hour gave none
+ *  a raised one is judged on any window with an acknowledged send and a
+ *  half-hour that gave a verdict, so a node read four times a day does not drop
+ *  out each time its oldest read leaves the day (review: it hid four times a
+ *  day). A window whose every half-hour gave none
  *  (sends that owe no reply: Sets, a sweep's NoOp pings) judges nothing: it
  *  rates no node, and a raised one is held, not cleared (review). */
 function missedReplyJudged(node: NodeSnapshot, buckets: readonly CoarseBucket[], now: number, settleMs: number, raised: boolean): MissedReplyWindow | null {

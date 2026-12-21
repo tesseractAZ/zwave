@@ -88,18 +88,18 @@ export interface OpenEpisodeSummary extends OpenEpisodeView {
    *  before scoring it — the node is recovering, not currently degraded. */
   confirming: boolean;
   /** Set while the episode is open only because nothing judges its symptom
-   *  (v0.82.0 review): why, as of the last engine tick. */
+   *  (v0.82.0 review): why, as of now. */
   unjudged?: Unjudged;
 }
-/** Why no detector judges an open episode's node: it is off the roster, or a
- *  roster poll missed it and the device now on the id is being interviewed, or
- *  is, but the registry load that shows a swap has yet to run. */
-export type Unjudged = 'off-roster' | 'interview' | 'registry';
+/** Why the last engine tick did not judge a symptom's node, as of now: it is
+ *  off the roster, or a roster poll missed it and the interview of the device
+ *  now on the id is not finished, or it is but the registry load that shows a
+ *  swap has yet to run, or none of these any more: the next tick reads it. */
+export type Unjudged = 'off-roster' | 'interview' | 'registry' | 'back';
 
 /** A symptom the Log holds open that the last engine tick did not show, and
- *  why as of now: its node is not judged, or is again from the next tick
- *  ('back'), or the detector holds it (v0.82.0 review). */
-export interface UnshownSymptom { nodeId: number | null; kind: SymptomKind; why: Unjudged | 'back' | 'held' }
+ *  why: its node, or the detector held it at that tick (v0.82.0 review). */
+export interface UnshownSymptom { nodeId: number | null; kind: SymptomKind; why: Unjudged | 'held' }
 import { computeInterference } from './interference';
 
 /**
@@ -1277,7 +1277,7 @@ class ZwaveDataImpl implements ZwaveData {
    *  unjudged span: a symptom absent when it is judged again was last seen
    *  before the span, so that is where its live time ends, and an action sent
    *  since is not what ended it. Dropped when the symptom is live again. */
-  private readonly unjudgedSince = new Map<string, { at: number; why: Unjudged }>();
+  private readonly unjudgedSince = new Map<string, number>();
   /** nodeId → the start of each node-down raised before the last engine tick,
    *  as it was served until then (v0.82.0 review), shown or its node off the
    *  roster; and of one that has ended, until auto-ping drops its summons for
@@ -2101,7 +2101,7 @@ class ZwaveDataImpl implements ZwaveData {
     // it raises it, or its detector still reads the failed device's samples. A
     // HELD one is not: an edge cluster is never waiting, and s2-desync's flag,
     // its node not judged, is what the last judged tick left.
-    for (const ep of waiting) this.unjudgedSince.set(ep.key, { at: this.unjudgedSince.get(ep.key)?.at ?? now, why: this.unjudgedWhy(ep.nodeId) });
+    for (const ep of waiting) if (!this.unjudgedSince.has(ep.key)) this.unjudgedSince.set(ep.key, now);
     this.updateEpisodes(symptoms, now, [...held, ...waiting]);
     const waitingKeys = new Set(waiting.map((ep) => ep.key));
     for (const k of [...this.unjudgedSince.keys()]) if (shownKeys.has(k) || !(waitingKeys.has(k) || this.pendingResolve.has(k))) this.unjudgedSince.delete(k);
@@ -2352,7 +2352,7 @@ class ZwaveDataImpl implements ZwaveData {
       const ep = oc.resolve(r.nodeId, r.kind, now, r.heldForProbe ? this.heldAfterWindow(r.nodeId, r.closeAt) : this.nodeWindow(r.nodeId, now),
         // …and an unjudged span the absence ended is not live time either
         // (v0.82.0 review): a five-minute roster blink read `live=11m`.
-        { unprobeable, absentSinceMs: this.unjudgedSince.get(r.key)?.at ?? r.absentSinceMs });
+        { unprobeable, absentSinceMs: this.unjudgedSince.get(r.key) ?? r.absentSinceMs });
       if (ep) {
         // `worse` lifts to warn. A regression logged at info is a regression
         // nobody sees. Deliberately NOT 'error': the errorsOnly filter is for
@@ -2514,7 +2514,7 @@ class ZwaveDataImpl implements ZwaveData {
     // the id may be a replacement, whose first judged reading then ends the
     // failed device's symptom. Its mark comes first, being the earlier.
     const skip = (key: string): boolean => {
-      const absentSince = this.unjudgedSince.get(key)?.at ?? this.pendingResolve.get(key);
+      const absentSince = this.unjudgedSince.get(key) ?? this.pendingResolve.get(key);
       return absentSince != null && absentSince <= launchedAt;
     };
     // A DRIVER REFUSAL is now distinguishable, and is recorded (v0.43.1).
@@ -2721,7 +2721,7 @@ class ZwaveDataImpl implements ZwaveData {
     return this.outcomes.openEpisodeDetails().map((ep) => ({
       ...ep,
       confirming: this.pendingResolve.has(ep.key),
-      ...(this.unjudgedSince.has(ep.key) && !this.pendingResolve.has(ep.key) ? { unjudged: this.unjudgedSince.get(ep.key)!.why } : {}),
+      ...(this.unjudgedSince.has(ep.key) && !this.pendingResolve.has(ep.key) ? { unjudged: this.unjudgedWhy(ep.key, ep.nodeId, ep.kind) } : {}),
     }));
   }
 
@@ -3111,22 +3111,23 @@ class ZwaveDataImpl implements ZwaveData {
    *  tick did not show (v0.82.0 review): held, or on a node it did not judge.
    *  With one of these an empty symptom list is no all-clear. An eviction, a
    *  device swap or a home-id change since the tick takes the Log's keys, and
-   *  these with them. Why each is not shown is read now, not at the tick: the
-   *  node may have left, come back or finished its interview since. */
+   *  these with them. `held` is that tick's; the rest is read now. */
   unshownSymptoms(): UnshownSymptom[] {
     return this.lastUnshown.filter((u) => this.loggedSymptomKeys.has(u.key)).map(({ key, nodeId, kind, held }) => {
-      const gone = nodeId != null && !this.lastNodes.some((n) => n.nodeId === nodeId);
-      // An edge cluster is judged on its members, whatever its head reads.
-      const waits = nodeId != null && kind !== 'edge-cluster' && this.returnedUnready.get(nodeId)?.has(key) === true;
-      return { nodeId, kind, why: gone || waits ? this.unjudgedWhy(nodeId) : held ? 'held' : 'back' };
+      const why = this.unjudgedWhy(key, nodeId, kind);
+      return { nodeId, kind, why: why === 'back' && held ? 'held' : why };
     });
   }
 
-  /** Why no tick judges a node's logged keys: it is off the roster, or back and
-   *  not judged yet. */
-  private unjudgedWhy(nodeId: number | null): Unjudged {
+  /** Why the last tick did not judge a symptom's node, read now: the node may
+   *  have left, come back or finished its interview since (v0.82.0 review). */
+  private unjudgedWhy(key: string, nodeId: number | null, kind: SymptomKind): Unjudged {
+    if (nodeId == null) return 'back';
     const n = this.lastNodes.find((x) => x.nodeId === nodeId);
-    return n == null ? 'off-roster' : n.ready ? 'registry' : 'interview';
+    if (n == null) return 'off-roster';
+    // An edge cluster is judged on its members, whatever its head reads.
+    if (kind === 'edge-cluster' || !this.returnedUnready.get(nodeId)?.has(key)) return 'back';
+    return n.ready ? 'registry' : 'interview';
   }
 
   /** When the problem behind a node's RAISED node-down began (v0.82.0

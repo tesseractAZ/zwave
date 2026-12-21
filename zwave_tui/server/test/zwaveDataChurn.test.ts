@@ -8245,7 +8245,7 @@ test('ENGINE says an open episode whose symptom nothing judges is not judged, an
     rows('degraded — symptom live', 'degraded');
     r.bad.delete(5);
     r.tick(11);
-    rows('not judged — node being interviewed', 'not judged');
+    rows('not judged — interview unfinished', 'not judged');
     r.back(true, true);
     r.tick(12);
     rows('not judged — node just interviewed', 'not judged');
@@ -8264,11 +8264,11 @@ test('a Start fresh answer and a home-id change forget what no detector judged w
     await r.step(0, 'alive');
     await r.step(1, 'gone');
     assert.deepEqual([...own.readyAtLoss], [7]);
-    own.unjudgedSince.set('7:rtt-degraded', { at: 1, why: 'off-roster' });
+    own.unjudgedSince.set('7:rtt-degraded', 1);
     homeOverride = HOME + 1;
     await r.pollAt(2, 'gone');
     assert.deepEqual([own.unjudgedSince.size, own.readyAtLoss.size], [0, 0]);
-    own.unjudgedSince.set('7:rtt-degraded', { at: 1, why: 'off-roster' });
+    own.unjudgedSince.set('7:rtt-degraded', 1);
     own.pendingIdentity = () => ({});
     own.outcomes.resolveIdentity = () => true;
     own.baselines = null;
@@ -8323,7 +8323,7 @@ test('an s2-desync held through a dark log lane when its node leaves the roster 
   // live off the roster and through a replacement's interview.
   const r = await supersedeRig();
   try {
-    const own = r.zd as unknown as { evidenceStore: { forNode: (id: number) => EvidenceSample[] }; unjudgedSince: Map<string, { at: number; why: string }> };
+    const own = r.zd as unknown as { evidenceStore: { forNode: (id: number) => EvidenceSample[] }; unjudgedSince: Map<string, number> };
     const all = own.evidenceStore.forNode;
     // Resyncs to minute 16, the lane dark in minutes 6 to 13.
     own.evidenceStore.forNode = (id) => all(id).map((s) => {
@@ -8339,7 +8339,7 @@ test('an s2-desync held through a dark log lane when its node leaves the roster 
     r.tick(17);
     r.tick(18);
     assert.equal((r.zd as unknown as { symptomState: Map<string, { held?: boolean }> }).symptomState.get('5:s2-desync')?.held, true, 'fixture guard: still flagged held');
-    assert.deepEqual(own.unjudgedSince.get('5:s2-desync'), { at: r.T0 + 17 * 60_000, why: 'off-roster' });
+    assert.equal(own.unjudgedSince.get('5:s2-desync'), r.T0 + 17 * 60_000);
     assert.match(row(), /not judged — node off the roster/);
     const at = r.T0 + 18 * 60_000;
     r.zd.noteActionLaunched('ping', 5, 'you', at, true);
@@ -8919,7 +8919,7 @@ test('REMEDY\'s open-episode line does not say the ledger is scoring an episode 
       if (m === 11) r.back(false);
       if (m === 25) r.back(true);
       r.tick(m);
-      if (m < 25) assert.match(row(), m < 11 ? /not judged — node off the roster/ : /not judged — node being interviewed/, `fixture guard, minute ${m}`);
+      if (m < 25) assert.match(row(), m < 11 ? /not judged — node off the roster/ : /not judged — interview unfinished/, `fixture guard, minute ${m}`);
       assert.deepEqual(line(), m < 25 ? IDLE : ['    ◷ The ledger is still scoring 1 episode (1 confirming) — see ENGINE.'], `minute ${m}`);
     }
   } finally { r.done(); }
@@ -8992,10 +8992,14 @@ test('a symptom not seen to end says why by where its node stands, and goes with
     r.leave();
     r.bad.delete(5);
     // Each reason is as of the frame: before the engine's next tick, and after it.
-    const text = { 'off-roster': 'off the roster', interview: 'being interviewed', registry: 'just interviewed', back: 'back, not judged yet' };
+    // ENGINE's row for its open episode gives the same reason in the same frame
+    // (round 43: it kept the last tick's, "node off the roster" of a node back on it).
+    const text = { 'off-roster': 'off the roster', interview: 'interview unfinished', registry: 'just interviewed', back: 'back, not judged yet' };
+    const engine = { 'off-roster': 'node off the roster', interview: 'interview unfinished', registry: 'node just interviewed', back: 'node back since the last tick' };
     const reads = (w: keyof typeof text, when: string) => {
       assert.deepEqual(why(), [`5 return-path-degraded ${w}`], when);
       assert.ok(rigScreen(r, renderRemedy, 'remedy', 80, 30).includes(`\n    #5 Node 5 — return-path-degraded (${text[w]})\n`), when);
+      assert.match(rigScreen(r, renderEngine as never, 'engine', 120, 60), new RegExp(`\n {2}#5 return-path-degraded {2}not judged — ${engine[w]} · `), when);
     };
     r.tick(9);
     reads('off-roster', 'left');
@@ -9052,10 +9056,10 @@ test('a replaced node\'s node-down is not seen to end until its interview is ove
       await r.step(last + 1, 'gone');
       r.setReady(false);
       await r.pollAt(last + 1.5, 'alive');
-      reads('being interviewed', 'back, before a tick');
+      reads('interview unfinished', 'back, before a tick');
       for (let m = last + 2; m <= last + 40; m++) {
         await r.step(m, 'alive');
-        if (m % 6 === 0 || m === last + 2) reads('being interviewed', `minute ${m}`);
+        if (m % 6 === 0 || m === last + 2) reads('interview unfinished', `minute ${m}`);
       }
       r.setReady(true);
       let m = last + 41;
@@ -9172,5 +9176,27 @@ test('an edge cluster whose head is back is judged at the next tick on its membe
     assert.deepEqual(r.zd.unshownSymptoms(), [{ nodeId: 10, kind: 'edge-cluster', why: 'back' }]);
     r.tick(8);
     assert.deepEqual([r.zd.unshownSymptoms(), r.shown('edge-cluster')?.nodeId], [[], 10], 'judged at that tick, and shown');
+  } finally { r.done(); }
+});
+
+/* ── v0.82.0 review, round 43 ─────────────────────────────────────────── */
+
+test('a symptom the detector held at the last tick reads held only while its node is on the roster, and a wait for another symptom of the node is not its own (v0.82.0 review)', async () => {
+  const r = await blinkRig();
+  try {
+    const own = r.zd as unknown as { evidenceStore: { coarseForNode: (id: number) => CoarseBucket[] }; returnedUnready: Map<number, Set<string>> };
+    const day = missedReplyRing(r.T0);
+    own.evidenceStore.coarseForNode = (id) => (id === 7 ? day : []);
+    const why = () => r.zd.unshownSymptoms().filter((u) => u.kind === 'missed-replies').map((u) => u.why);
+    for (let m = 0; m <= 6; m++) await r.step(m, 'alive');
+    assert.ok(r.zd.symptoms().some((s) => s.kind === 'missed-replies' && s.nodeId === 7), 'fixture guard');
+    await r.step(7, 'dead');
+    assert.deepEqual(why(), ['held'], 'reads Dead: not judged');
+    // A mark left by an absence before this symptom rose waits for another one.
+    own.returnedUnready.set(7, new Set(['7:rtt-degraded']));
+    assert.deepEqual(why(), ['held']);
+    own.returnedUnready.delete(7);
+    await r.pollAt(7.5, 'gone');
+    assert.deepEqual(why(), ['off-roster'], 'left since the tick');
   } finally { r.done(); }
 });

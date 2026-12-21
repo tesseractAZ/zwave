@@ -2178,7 +2178,7 @@ test('a symptom the Log holds open that no card shows gives REMEDY a state of it
   // A node-down whose node answers now is open until a tick judges it: the
   // next one, or for a replacement the first after its interview.
   const down = (nodeId: number, why: Open[number]['why'] = 'off-roster'): Open[number] => ({ nodeId, kind: 'node-down', why });
-  for (const [why, text] of [['back', 'back, not judged yet'], ['interview', 'being interviewed'], ['registry', 'just interviewed'], ['off-roster', 'off the roster']] as const) {
+  for (const [why, text] of [['back', 'back, not judged yet'], ['interview', 'interview unfinished'], ['registry', 'just interviewed'], ['off-roster', 'off the roster']] as const) {
     const r = render(80, [down(7, why)]);
     assert.ok(r[1].endsWith('  not seen to end'), `${why}: ${r[1]}`);
     assert.equal(at(80, [down(7, why)])[1], `    #7 Node 7 Longish Name — node-down (${text})`);
