@@ -287,8 +287,9 @@ test('the quiet-node card on a node that now reads Dead is node-down\'s card in 
   // node-down's card, a few minutes later, prices the same ping `safe`.
   for (const ctx of [ON, OFF]) {
     const down = planFor(sym('node-down', { nodeId: 7, severity: 'crit' }), node(7, { status: NodeStatus.Dead }), ctx);
-    const p = planFor(sym('quiet-node', { nodeId: 7 }), node(7, { status: NodeStatus.Dead }), ctx);
+    const p = planFor(sym('quiet-node', { nodeId: 7, nodeDead: true }), node(7, { status: NodeStatus.Dead }), ctx);
     assert.equal(p.headline, 'Node is quiet and now marked Dead — the driver proved it, a ping often revives it');
+    assert.equal(p.headlineShort, 'Quiet and now marked Dead — a ping often revives it', 'whole in REMEDY\'s head row at 60 and 80 columns');
     const ping = p.candidates.find((c) => c.action === 'ping');
     assert.ok(ping, 'fixture guard: the plan offers a ping');
     assert.equal(ping!.title, 'Ping the node');
@@ -299,6 +300,37 @@ test('the quiet-node card on a node that now reads Dead is node-down\'s card in 
     assert.ok(p.candidates.every((c) => !/Silence is often not a fault/.test(c.rationale)), 'no silence-is-benign line');
     assert.deepEqual(p.candidates[1], down.candidates[1], 'node-down\'s physical step, word for word');
     assert.equal(ping!.blocked, down.candidates[0].blocked, 'gated as node-down\'s ping is');
+  }
+});
+
+test('the quiet-node card takes the Dead variant from the tick that judged the symptom, not the live roster: it agrees with the narrative above it, both ways (v0.82.0 review)', () => {
+  // Round 35: the roster is refreshed apart from the engine tick, so for up to
+  // one tick the card said "now marked Dead" under a narrative saying the
+  // driver has not marked it Dead, and the reverse after a revive.
+  const judgedAlive = planFor(sym('quiet-node', { nodeId: 7 }), node(7, { status: NodeStatus.Dead }), ON);
+  assert.equal(judgedAlive.headline, 'Node is quiet — confirm reachability before assuming a fault', 'judged not Dead, roster now Dead');
+  assert.equal(judgedAlive.candidates[0].title, 'Ping (consented reachability check)');
+  assert.equal(judgedAlive.candidates[0].cost, 'caution');
+  assert.doesNotMatch(judgedAlive.headlineShort ?? '', /Dead/, 'no Dead short form for REMEDY\'s head row to fall back on');
+  const judgedDead = planFor(sym('quiet-node', { nodeId: 7, nodeDead: true }), node(7), ON);
+  assert.equal(judgedDead.headline, 'Node is quiet and now marked Dead — the driver proved it, a ping often revives it', 'judged Dead, roster now Alive');
+  assert.equal(judgedDead.candidates[0].title, 'Ping the node');
+  assert.equal(judgedDead.candidates[0].cost, 'safe');
+});
+
+test('every plan headline over 74 columns has a headlineShort that fits, so REMEDY\'s head row is whole at 80 columns (v0.80.0 rule, v0.82.0 review)', () => {
+  const nodes = [node(7), node(7, { status: NodeStatus.Dead }), node(7, { isLongRange: true }), undefined];
+  const extras: Partial<Symptom>[] = [{}, { nodeDead: true }, { members: [7, 8, 9] }, { nodeId: null }];
+  for (const kind of ALL_KINDS) {
+    for (const n of nodes) {
+      for (const x of extras) {
+        for (const ctx of [ON, OFF]) {
+          const p = planFor(sym(kind, x), n, ctx);
+          if (p.headline.length <= 74) continue;
+          assert.ok(p.headlineShort != null && p.headlineShort.length <= 74, `${kind} ${JSON.stringify(x)}: "${p.headline}" (${p.headline.length}) needs a short form`);
+        }
+      }
+    }
   }
 });
 

@@ -954,6 +954,77 @@ test('LEDGER — LIVE keeps a short arm word at 60 columns, so a confounded epis
   assert.match(wide, /#14 chronic-return-path\s+confirming · no action — control arm/);
 });
 
+test('LEDGER — LIVE says a metric-none episode feeds no arm and is unscoreable — never "scoring" or "control arm" (v0.82.0 review)', () => {
+  // No reading can score ghost-suspect, chatty-device, edge-cluster or a
+  // mesh-scoped kind: computeVerdict closes it unverifiable, or
+  // refused-misdiagnosis after a refused removal. The row read `confirming —
+  // symptom absent, scoring · no action — control arm`. It states present
+  // facts, not the close: an eviction or a restart discards the episode with
+  // no verdict at all.
+  const mesh = (kind: SymptomKind, over: Partial<OpenEpisodeSummary> = {}): OpenEpisodeSummary =>
+    ({ ...ep(0, kind, over), key: `mesh:${kind}`, nodeId: null, beforeFreshN: null });
+  const eps = [
+    ep(10, 'edge-cluster', { confirming: true }),
+    ep(8, 'chatty-device', { confirming: true, actionKind: 'ping' }),
+    ep(7, 'ghost-suspect', { confirming: true, actionKind: 'removeFailed', actionRefused: true, confounded: true }),
+    mesh('controller-degraded', { confirming: true }),
+    mesh('mesh-interference'),
+    ep(4000, 'chatty-device', { actionKind: 'refreshValues' }),
+  ];
+  const rows = (cols: number, list: OpenEpisodeSummary[] = eps): string[] => {
+    const lines = plain(renderEngine(ctx(cols, 40, { openEpisodes: () => list }))).split('\n');
+    for (const l of lines) assert.ok(l.length <= cols, `fits ${cols}: "${l}"`);
+    return lines.filter((l) => /^ {2}(#\d+|MESH) /.test(l));
+  };
+  assert.deepEqual(rows(120), [
+    '  #10 edge-cluster  confirming — symptom absent, unscoreable · no action — no arm · open 15m',
+    '  #8 chatty-device  confirming — symptom absent, unscoreable · action: ping — no arm · open 15m',
+    '  #7 ghost-suspect  confirming — symptom absent, removeFailed refused · confounded — neither arm · open 15m',
+    '  MESH controller-degraded  confirming — symptom absent, unscoreable · no action — no arm · open 15m',
+    '  MESH mesh-interference  degraded — symptom live · no action — no arm · open 15m',
+    '  #4000 chatty-device  degraded — symptom live · action: refreshValues — no arm · open 15m',
+  ]);
+  // Where the long form would shed the arm, the one word carries the row.
+  assert.deepEqual(rows(80), [
+    '  #10 edge-cluster  confirming · no action — no arm · open 15m',
+    '  #8 chatty-device  confirming · action: ping — no arm · open 15m',
+    '  #7 ghost-suspect  confirming · confounded — neither arm · open 15m',
+    '  MESH controller-degraded  confirming · no action — no arm · open 15m',
+    '  MESH mesh-interference  degraded — symptom live · no action — no arm · +1',
+    '  #4000 chatty-device  degraded · action: refreshValues — no arm · open 15m',
+  ]);
+  // At 60 the arm steps down, and an action's last rung is `no arm`, never `control arm` or `action`.
+  assert.deepEqual(rows(60), [
+    '  #10 edge-cluster  confirming · no action — no arm · +1',
+    '  #8 chatty-device  confirming · action: ping — no arm · +1',
+    '  #7 ghost-suspect  confirming · confounded · open 15m',
+    '  MESH controller-degraded  confirming · no arm · open 15m',
+    '  MESH mesh-interference  degraded · no action — no arm · +1',
+    '  #4000 chatty-device  degraded · no arm · open 15m',
+  ]);
+  // The middle rung: where `action: X — no arm` does not fit, `X — no arm` does, before the bare `no arm`.
+  assert.deepEqual(rows(60, [ep(40, 'chatty-device', { actionKind: 'refreshValues' })]),
+    ['  #40 chatty-device  degraded · refreshValues — no arm · +1']);
+  // Only a refusal names one. Confounded alone is not a refusal, and neither is
+  // a removal the driver carried out (the node then leaves the network, and its
+  // eviction discards the episode).
+  assert.deepEqual(rows(120, [
+    ep(10, 'edge-cluster', { confirming: true, confounded: true }),
+    ep(7, 'ghost-suspect', { confirming: true, confounded: true, actionKind: 'removeFailed', actionRefused: false }),
+    ep(9, 'ghost-suspect', { confirming: true, actionKind: 'removeFailed', actionRefused: false }),
+  ]), [
+    '  #10 edge-cluster  confirming — symptom absent, unscoreable · confounded — neither arm · open 15m',
+    '  #7 ghost-suspect  confirming — symptom absent, unscoreable · confounded — neither arm · open 15m',
+    '  #9 ghost-suspect  confirming — symptom absent, unscoreable · action: removeFailed — no arm · open 15m',
+  ]);
+  // No promise of how it closes, at any width.
+  for (const cols of [60, 80, 120]) assert.doesNotMatch(rows(cols).join('\n'), /scoring|control arm|closes|fresh=/, `${cols}`);
+  // Control: a scored kind beside them keeps `scoring`, `control arm` and its `fresh=N`.
+  const scored = plain(renderEngine(ctx(120, 40, { openEpisodes: () => [ep(14, 'chronic-return-path', { confirming: true }), ep(15, 'rtt-degraded', { confirming: true, actionRefused: false, actionKind: 'ping' })] })));
+  assert.match(scored, /#14 chronic-return-path {2}confirming — symptom absent, scoring · no action — control arm · open 15m · fresh=4\n/);
+  assert.match(scored, /#15 rtt-degraded {2}confirming — symptom absent, scoring · action: ping · open 15m · fresh=4\n/);
+});
+
 test('LEDGER — LIVE lists confirming episodes first and counts the confirming ones it hides (v0.80.0)', () => {
   // Oldest first, six rows: seven chronic episodes hid the one in its
   // confirmation window, behind a bare `○ 2 more open episode(s)`.

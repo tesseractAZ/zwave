@@ -102,15 +102,21 @@ instead.
   flagged.
 - Every edge-cluster plan says the repeater is not marked degrading rather
   than that it looks fine.
-- A head repeater off the roster (a roster blink, the gap of a
-  `replace_failed_node`) keeps its cluster's dwell while at least two
-  degrading members still route through it, under a mesh event too if the
-  cluster was shown, so on its return the cluster goes on. Through 0.81.0 the
-  Log read `edge-cluster cleared` and announced the cluster again five minutes
-  later. Members that recover while the head is away end the cluster on that
-  tick, and the Log says so then. A member off the roster is still not counted
-  toward the quorum. A cluster still arming when a mesh event matures is
-  dropped, so none matures across the event at the head's return.
+- A cluster shown when its head repeater leaves the roster (a roster blink,
+  the gap of a `replace_failed_node`) is held, as under a mesh event: judged
+  on the members it claims, which no repeater it outranks can claim
+  meanwhile, its episode kept open, and their own cards, shown in its place,
+  opening no episode (a flooding member's `chatty-device` card excepted). On
+  the head's return it goes on from its first since. A replacement Home
+  Assistant files under another device (another product, a misread hardware
+  id) drops it at the registry load that shows the swap, and the eviction of
+  a head off the roster for 5 minutes drops it too, each with no
+  `edge-cluster` line; a cluster the head leads afterwards starts a new
+  dwell. Through 0.81.0 the Log read `edge-cluster cleared` and announced the
+  cluster again five minutes later. Members that recover while the head is
+  away end the cluster on that tick, and the Log says so then. A member off
+  the roster is still not counted toward the quorum. A cluster still arming
+  when its head leaves is dropped.
 - A cluster already shown when a mesh or controller event matures is held,
   not ended. It stays live but is not shown, it is judged on its members (its
   head degrading too does not end it), and its episode stays open. On the tick
@@ -122,14 +128,15 @@ instead.
 ### Changed — mesh-interference
 
 - A `mesh-interference` already shown when `controller-degraded` matures is
-  held, not reset. It stays live but is not shown, it is judged on its
-  breadth, and its episode stays open. Breadth under the release line ends it.
-  On the tick the controller event ends it is judged at the raise line: at or
+  held, not reset. It stays live but is not shown, its breadth is still
+  checked, and its episode stays open. Breadth under the release line or a
+  floor (8 active nodes, 3 degraded) ends it, as it ends an unheld event. On
+  the tick the controller event ends it is judged at the raise line: at or
   above it, it is shown again from its first `since`, one episode throughout;
   between the lines it is logged `withdrawn unjudged — its hold ran out with
-  no verdict`; under the release line it has ended. Through 0.81.0 the Log
-  read `mesh-interference cleared` while the breadth went on, and a fresh
-  onset came five minutes after the controller event ended.
+  no verdict`; under the release line or a floor it has ended. Through 0.81.0
+  the Log read `mesh-interference cleared` while the breadth went on, and a
+  fresh onset came five minutes after the controller event ended.
 
 ### Changed — quiet-node
 
@@ -165,17 +172,31 @@ instead.
 - A node's owed probes go when it is evicted or its device changes, as its
   open episodes already did. Through 0.81.0 they outlived the eviction, and
   the device that next used the id was sent the old one's burst.
+- Every owed probe goes at a home-id change too, and a `Start fresh` answer
+  to the mesh-identity question withdraws every burst still owed and the
+  confirmation timers of the episodes it discards; an owed rtt-degraded
+  confirmation stays. Through 0.81.0 a home-id change dropped only the
+  confirmations, so an owed burst was sent to any node on the same id on the
+  new network, and an episode confirming its end at a `Start fresh` was still
+  sent its confirmation burst.
+- A node auto-ping does not probe (Dead, not ready, off the roster, or no
+  auto-ping candidate) keeps its owed verification probes, `held, not sent`
+  on REMEDY and DETAIL, until it can be probed, its last open episode closes
+  or an ungated tick finds them held ten minutes (`auto-ping: node N burst
+  withdrawn unsent — …`). Through 0.81.0 they were dropped unsent a tick at a
+  time (a `dead-flap` on a node that stayed Dead lost both bursts while
+  REMEDY counted down a pending score), and a `replace_failed_node`
+  replacement was sent the rest of the old burst during its interview.
 
 ### Changed — REMEDY
 
 - Before the engine's first tick after a start, REMEDY reads `◷ Not judged
   yet — the symptom engine has not run since start.` (title `not judged yet`)
   in place of the all-clear, partial-coverage and learning states. The
-  symptom list is empty then only because nothing has been judged: those
-  states said no symptom was firing while a `node-down` raised before the
-  restart came back a tick later, and the unmeasured count held every quiet
-  listening node, then fell at the tick with nothing changed. Home Assistant
-  already waited for the tick.
+  symptom list is empty then only because nothing has been judged. Through
+  0.81.0 the all-clear and partial-coverage states said no symptom was firing
+  while a `node-down` raised before the restart came back a tick later. Home
+  Assistant already waited for the tick.
 - A card of a kind the ledger never scores (`node-down`, `missed-report`,
   `repeated-frames`, `missed-replies`) no longer says its node's owed
   verification probes leave a score pending. Those probes belong to another
@@ -188,18 +209,28 @@ instead.
   past episodes under "could not be scored — too few readings": no number of
   readings scores a kind whose recovery metric is `none`, so the row reads
   `closed unscored — the kind has no recovery metric; by design, not a gap`.
-- REMEDY's empty-roster state reads `No roster has loaded yet, or it holds
-  only the controller, so nothing has been measured, diagnosed or cleared.`,
-  followed by Home Assistant's last error when there is one. It said the
-  engine was running and that the state was normal for the first seconds
-  after a restart, though nothing has ticked before a roster and a failing
-  roster poll holds the state for as long as it fails.
-
+- Before a roster has loaded, REMEDY reads `No roster has loaded yet, so
+  nothing has been measured, diagnosed or cleared.`, followed by Home
+  Assistant's last error when there is one. It said the engine was running
+  and that the state was normal for the first seconds after a restart, though
+  nothing has ticked before a roster and a failing roster poll holds the state
+  for as long as it fails. A roster that holds only the controller reads `○ No
+  devices besides the controller.` (title `controller only`), then the
+  ledger's open episodes: it read `No nodes yet` under `no roster`, as before
+  a roster, though the engine judges the controller's serial link.
 - The `quiet-node` card on a node that now reads Dead is node-down's: `Node is
-  quiet and now marked Dead — the driver proved it, a ping often revives it`,
-  a `safe` `Ping the node`, and node-down's power-cycle step. These replace
-  the caution-priced reachability ping and the check that assumes silence is
-  often not a fault.
+  quiet and now marked Dead — the driver proved it, a ping often revives it`
+  (`Quiet and now marked Dead — a ping often revives it` where that does not
+  fit, as at 80 columns), a `safe` `Ping the node`, and node-down's
+  power-cycle step. These replace the caution-priced reachability ping and the
+  check that assumes silence is often not a fault. The card takes this form on
+  the engine tick that reads the node Dead, with its narrative and evidence,
+  not on the roster refresh before it.
+- With an episode open of a kind whose recovery metric is `none`, REMEDY's
+  open-episode line, drawn while no symptom is shown, reads `◷ The ledger has 3
+  open episodes (3 in the confirmation window); none can be scored — see
+  ENGINE.`, or counts the unscoreable ones beside scored episodes, where it
+  read `The ledger is still scoring 3 episodes`.
 
 ### Changed — CONTROLLER, ENGINE and INTERFERENCE
 
@@ -208,9 +239,31 @@ instead.
   DEGRADATION `◷ Not judged yet — no engine tick since start.` and ENGINE's
   LEDGER — LIVE `○ no open episodes — the engine has not ticked since start.`,
   where each drew its all-clear (`✓ no mesh-scoped symptoms open`, `✓ No
-  correlated mesh degradation.`, `the healthy steady state`) beside REMEDY's
-  `Not judged yet`. After a restart with a raised `node-down`, INTERFERENCE
-  read the green mark until the tick, then `1 node degraded`.
+  correlated mesh degradation.`, `the healthy steady state`) through 0.81.0.
+- INTERFERENCE rebuilds its view after every engine tick, not only every
+  10 s. A view built just before a tick was shown for up to 10 s after it,
+  so `✓ No correlated mesh degradation.` stood beside what the tick raised,
+  a `node-down` carried over a restart included.
+- A `mesh-interference` held under `controller-degraded` reads `◷ correlated
+  mesh degradation held` on INTERFERENCE, its narrative naming the hold.
+  Through 0.81.0 the panel read `✓ No correlated mesh degradation.` or `N
+  nodes degraded, but not correlated into a mesh event.` while the breadth
+  went on.
+- INTERFERENCE's `meanwhile · N nodes symptomatic across ALL detectors — not
+  necessarily this event` row is word-wrapped. Cut to the screen width, it
+  lost the end of its hedge at 80 columns and most or all of it at 60.
+- ENGINE's LEDGER — LIVE no longer says an episode of a kind whose recovery
+  metric is `none` (`ghost-suspect`, `chatty-device`, `edge-cluster`,
+  `mesh-interference`, `controller-degraded`) is being scored or is a control
+  point: no reading scores it. Its arm reads `no action — no arm` or `action:
+  X — no arm`; where the row has room, its lifecycle reads `confirming —
+  symptom absent, unscoreable` (`removeFailed refused` once the driver has
+  refused that removal); and it carries no `fresh=N`. Through 0.81.0 it read
+  `confirming — symptom absent, scoring · no action — control arm`.
+- An open episode whose node is off the roster, or back on it and still being
+  interviewed, stays open while the Log keeps its symptom. Through 0.81.0 it
+  entered its confirmation window, so a roster blink read `confirming —
+  symptom absent` on ENGINE with nothing having judged the symptom ended.
 
 ### Changed — DETAIL
 
@@ -223,31 +276,47 @@ instead.
 
 ### Changed — activity Log
 
-- A held symptom whose hold runs out with no tick having judged it (a matured
-  `missed-replies` a day without a verdict, an `s2-desync` a whole window
-  through a dark lane) is logged `withdrawn unjudged — its hold ran out with
+- A held symptom whose hold ends with no verdict, neither seen to end nor
+  shown again (a matured `missed-replies` a day with no tick able to judge it,
+  an `s2-desync` a whole window through a dark lane, a `mesh-interference`
+  held under `controller-degraded` and between the release and raise lines
+  when that event ends) is logged `withdrawn unjudged — its hold ran out with
   no verdict`, not `cleared`: nothing saw it end.
 - A node off the roster (excluded, removed, a roster blink, the gap of a
   `replace_failed_node`) is not judged, so its logged symptoms are kept, not
   logged `cleared`; its eviction drops them without a line, as a device swap
   does, beside `node N left the network`. Through 0.81.0 each was logged
   `<kind> cleared`.
+- A node back on the roster reading not ready after a roster poll missed it
+  (a `replace_failed_node`'s replacement, or a node included on a freed id
+  inside the five minutes) keeps the symptoms logged for the id before it
+  left unjudged until a registry load sent while it reads ready has run, so
+  a replacement Home Assistant files as another device is dropped as a
+  device swap first. zwave-js marks a replacement alive before it adds it,
+  and through 0.81.0 its Alive reading while it was interviewed logged the
+  failed device's `node-down cleared`. A replacement by the same product is
+  judged after that load; a symptom of a kind not logged before it left is
+  judged as usual. A replacement whose gap falls between two roster polls
+  (no security, or a quick S0 bootstrap) is still judged at once.
 - A symptom handed to another kind is logged `<kind> handed to <to> — the
-  problem did not end` (a shown `quiet-node` handed to `node-down`), and a
-  `mesh-interference` held under `controller-degraded` and below the raise
-  line when that event ends is logged `withdrawn unjudged — its hold ran out
-  with no verdict`. Neither is logged `cleared`.
+  problem did not end` (a shown `quiet-node` handed to `node-down`), not
+  `cleared`.
 
 ### Changed — `sensor.zwave_tui_recommendation`
 
-- A `node-down` a shown `quiet-node` was handed to is dated from when the
-  quiet-node began, so the hand-over neither drops the recommendation to
-  `none` nor moves `since`. The date is held in memory only; after a restart
-  the carried `node-down` is dated from its own start. Through 0.81.0 the
-  quiet-node ended at the first Dead reading, and the recommendation read
-  `none` until `node-down` had lasted an hour.
+- A `node-down` a shown `quiet-node` was handed to is dated from the earlier
+  of its own start and the quiet-node's, so the hand-over never drops the
+  recommendation to `none`, and moves `since` only earlier, to node-down's own
+  start, where a Dead reading armed it before an Unknown spell the quiet-node
+  matured in. The date is held in memory only; after a restart the carried
+  `node-down` is dated from its own start. Through 0.81.0 the quiet-node ended
+  at the first Dead reading, and the recommendation read `none` until
+  `node-down` had lasted an hour.
 - A `quiet-node` on a node that now reads Dead names node-down's step:
-  `physical` while auto-ping's ladder works the node, the safe ping otherwise.
+  `physical` while auto-ping's ladder works the node or the ping is blocked
+  (write actions off, for one), the safe ping otherwise. It takes node-down's
+  step on the engine tick that changes REMEDY's card, not on the roster
+  refresh before it.
 
 ### Changed — `/api/health`
 
@@ -264,9 +333,14 @@ instead.
   blink still Dead, was a new outage to auto-ping: the summons went, the ladder
   pinged the node three more times, "giving up" was logged a second time for
   the same outage, and the summons came back only when that second ladder
-  ended. Auto-ping now keeps a node off the roster for the same five minutes,
-  timed from the first tick it is missing, and forgets it at its first tick
-  after the data layer evicts it, or past the five minutes in any case.
+  ended. Auto-ping now keeps a node off the roster until the data layer hands
+  it over, however long the roster polls fail, and logs a kept outage or
+  summons it forgets. While it keeps a summons the engine has no card for,
+  REMEDY names the node and its spent ladder where it read "All clear", the
+  ENGINE row says "off the roster", and the recommendation sensor keeps its
+  `node_name` and `since`. A ladder ping or routed read maturing in a blink is
+  judged when the node is back, and a launch failure reported after its outage
+  ended gives nothing back to the id.
 - The data layer hands auto-ping each node it knows has gone, and auto-ping
   drops what it held for it (the episode, its attempts and give-up, the miss
   streak, the kill and revival history) at its next tick: an eviction, a
@@ -275,8 +349,8 @@ instead.
   once a roster poll no longer lists the node. Through 0.81.0 a swap reset
   auto-ping only through the gap of the replacement, when the gap spanned an
   auto-ping tick. A node excluded or removed outside the TUI keeps its summons
-  until the tick after its eviction, 5 to 6 minutes after it left the roster,
-  where 0.81.0 dropped it at the next tick.
+  until the tick after its eviction, 5 to 6 minutes after it left the roster
+  while the roster polls succeed, where 0.81.0 dropped it at the next tick.
 - The degraded alarm's node-down hold forgot a counted `node-down` on any
   engine tick that did not list it, and the engine does not judge a node off
   the roster. A blink during the first attempt after a pause on automatic
@@ -391,159 +465,6 @@ changes, nothing changes on screen, and the stored files keep their format.
   transports over a real socket file, and 6 in `runScript.test.ts`, which run
   the start script itself. 2,365 mutation-harness entries (19 labelled
   equivalent): 32 new.
-
-## 0.80.3
-
-A slow node's `rtt-degraded` hold no longer lapses because one of the add-on's
-own probes was answered without the driver counting a transmission: the
-deadline runs from that answer once, and one confirmation probe measures the
-node. The noise floor counts a channel 2 that copies channel 1 once, so a rise
-on one other channel is no longer half-hidden. Route changes are written to the
-container log, at most one line per node every 10 minutes. DOCS states four
-limits the 12-01→12-04 log review measured and leaves as they are. The stored
-files keep their format.
-
-### Fixed — an answered sweep that counted no transmission let a held slowdown lapse (0.79.1)
-
-- A matured `rtt-degraded` breach is held through the silence between sweeps
-  for the sweep cadence plus 30 minutes after its last slow round trip. A sweep
-  or verification probe the node answers can count no transmission: the
-  sample carries `dTx` 0 and `dRx` ≥ 1, the average does not move, and there is
-  no round trip to read. Such an answer left the deadline running from the
-  round trip before it, so the hold lapsed and the episode closed while the
-  node was still answering; where its closing burst found the node still slow,
-  the pair rule re-opened the slowdown as a new episode within minutes. In the
-  12-01→12-04 archive 2.9 % of answered sweeps were such answers, 11.5 % at 40k
-  and 8.1 % at 9.6k, and 4 of 24 closures were these lapses, 3 of them
-  re-armed within minutes.
-- When the window holds no round trip and the newest fresh sample is the
-  add-on's own probe answered that way, the deadline now runs from that answer,
-  once per kept reading, and one confirmation probe is asked for it, its
-  cooldown counted from the answer. It is the add-on's answer only when the
-  probe was sent after the kept round trip and the sample lands within the
-  probe settle span after the send (30 s, or two evidence samples at a slower
-  cadence), with a known transmission count of zero, something received, and
-  no Dead crossing since the probe. The node's own receive-only report has the
-  same shape: outside that span the probe stamp tells the two apart, and after
-  a probe the node went Dead on, nothing is taken as the answer.
-- A second such answer to the same kept reading changes nothing, so a hold
-  lasts at most the sweep cadence plus the margin past the first answer: two
-  sweep cadences plus twice the margin past its last round trip at the most,
-  two cadences plus one margin when the sweep answers on time. A measured round
-  trip replaces the kept reading as before. The average is still never used to
-  hold.
-- The episode settle guard and the detector now read one probe settle span
-  (`probeSettleSpanMs`).
-
-### Fixed — the noise floor counted channel 1 twice (0.13.0)
-
-- The floor is the median of the channels' readings. The reference controller
-  reports channel 2 identical to channel 1 on every sample, so that one reading
-  held the median of four: channel 0 at −90, channels 1 and 2 at −102 and
-  channel 3 at −94 read −98, `clean`, where the three channels read −94,
-  `elevated`. 100 of 240 controller samples in the 12-04 window read `clean`
-  only because of the copy.
-- `medianNoiseFloor` now counts a channel 2 equal to channel 1 once. Only that
-  pair is merged; two other channels reading the same dBm are two readings.
-  Every floor takes the rule (the masthead, the health score, the detectors'
-  margins, Interference and the trend). Where channel 1 is the quietest
-  channel, as on the reference controller, the floor steps up at the upgrade,
-  Interference reads `elevated` more often, and a direct node's `weak-signal`
-  margin is judged against the higher floor; where channel 1 is the loudest the
-  floor steps down.
-- The Interference and Controller screens draw the copy as `ch2 =ch1`, so the
-  readings shown are the ones the floor beside them is the median of.
-
-### Added — a container-log line for route changes
-
-- Except for a failover on the add-on's own read, a route change reached only
-  the Log screen's in-memory ring, and the coarse tier keeps no route, so a
-  spell read back from the archive could not be tied to the route it ran on.
-  Changes are now logged, for example
-  `route: node 13 via 7 at 9.6k (was direct at 100k)`.
-- At most one line per node every 10 minutes. Changes inside that spacing are
-  held back and counted, and the newest is logged once the spacing has passed
-  (on the evidence sampler's tick or before the node's next change), or at
-  shutdown if that comes first, with when the burst began, so a burst's last
-  line is the route the node settled on. The first route seen after a Z-Wave JS
-  or add-on restart is not a change and is not logged. A departed node's held
-  change, and the old network's at a home ID change, are dropped.
-
-### Documented
-
-- A node that moves onto a slower route and answers under 300 ms raises
-  nothing: the route change resets both `rate-fallback`'s 100k capability and
-  the RTT normal. In the archive `rate-fallback` fired on none of the 12
-  sub-100k spells that began with a route change. Left by design: those nodes
-  had no timeouts or failed sends, and carrying the capability across a route
-  change would have opened about 14 unactionable episodes in 74 hours.
-- After a route change the breach test reads a driver average that still
-  carries the old route's history: on the reference mesh a node at a steady
-  ~372 ms would have crossed the 300 ms ceiling only four sweeps (about 8 h)
-  after its first two readings on the new route.
-- `route-churn` is burst-scoped: four changes in 10 minutes can occur on a
-  sweep-only node only inside a verification burst, and it stayed silent
-  through 73 route changes in the archive.
-- The same uncounted answers reach burst probes: 8 of 24 after-windows counted
-  only 4 transmissions, so their timeout rate scored `–` under the
-  5-transmission floor.
-
-### Tests
-
-- 2,075 tests, 17 new: 11 in `symptoms.test.ts`, 3 in
-  `zwaveDataChurn.test.ts`, and one each in `noiseFloorRule.test.ts`,
-  `interferenceScreen.test.ts` and `controllerHeatmapScreen.test.ts`; 2 tests
-  in `interference.test.ts` take new fixtures, because the old ones copied
-  channel 1 into channel 2. 2,333 mutation-harness entries (19 labelled
-  equivalent): 39 new, 8 re-anchored, and 1 whose replacement was rewritten to
-  compile, `rtt-hold-rides-slow-round-trips`.
-
-## 0.80.2
-
-A node whose traffic falls under the 20 sends in 10 minutes a timeout rate
-needs no longer stays held out of learning on a return-path dwell that no tick
-can judge. A `return-path-degraded` dwell no tick has judged breaching for
-longer than the 5-minute dwell is dropped, so it no longer matures on the first
-measured breach after a gap, dated from before it. A `chronic-return-path`
-dwell keeps its verdict across the gap, and holds the node out of learning only
-while a tick has judged it breaching within the dwell. Nothing stored on disk
-changes.
-
-### Fixed — a return-path dwell on a window too thin to judge held the node out of learning with no symptom shown (0.14.0)
-
-- Both return-path detectors advance or clear their dwell only on a window of
-  at least 20 sends in 10 minutes; under that the rate is unmeasured, and the
-  dwell was neither advanced nor cleared. `armingNodes()` counts every node
-  with a dwell entry, and the engine holds those nodes out of every baseline
-  (timeout rate, RSSI and RTT) while DETAIL reads `arming`. So a node whose
-  last measured window breached, and whose traffic then fell to the liveness
-  sweep, stayed held until its next window of 20 sends, with no symptom
-  published. Any breaching window followed by quiet left a
-  `chronic-return-path` dwell this way, since that detector has no recency
-  conjunct; a `return-path-degraded` dwell was left when its burst's last 5
-  minutes held under 20 sends.
-- On a window under 20 sends a `return-path-degraded` dwell is now dropped
-  once no tick has judged it breaching for longer than `DWELL_MS` (5 minutes).
-  A node whose traffic dips under the floor for less than that keeps its
-  dwell, so one hovering about the floor still matures, and a dwell carried
-  across a longer gap no longer matures on the first measured breach after it,
-  dated from before the gap.
-- A `chronic-return-path` dwell is kept across such a window, its `since` and
-  `hits` unchanged: its two-day verdict is built from measured bursts that can
-  be hours apart. `armingNodes(state, now)` leaves it out of the quarantine
-  once no tick has judged it breaching for longer than `DWELL_MS`. Held
-  `rtt-degraded` and `s2-desync` entries, and every other kind, keep their
-  hold as before.
-- The cost: while the window is too thin to judge, the node's samples are
-  folded into its baselines, so a return path that is still bad moves the
-  timeout normal toward the fault by the few timeouts the sweep sees.
-
-### Tests
-
-- 2,058 tests, 5 new: 4 in `symptoms.test.ts` and one in
-  `zwaveDataChurn.test.ts`; 2 tests in `symptoms.test.ts` pass the new `now`
-  argument to `armingNodes`. 2,294 mutation-harness entries (19 labelled
-  equivalent): 6 new.
 
 ## Older releases
 

@@ -290,12 +290,15 @@ node a confirmation probe can reach against a fixed 300 ms ceiling meanwhile,
 > `routeKey`: all their bands are reset when one known route changes to
 > another, and since v0.47.0 a route that cannot be seen does not count as a
 > change. A node this add-on removes (`removeFailed`), or absent from the roster
-> for 5 minutes, loses its baselines. `replace_failed_node` keeps the id on the
-> roster: since v0.79.5 a node whose own device changes in Home Assistant
-> loses the old device's baselines, evidence, dwells and open episodes at the
-> registry load that shows it while the add-on keeps running (the roster asks
-> for one when the node becomes ready; after an add-on restart before that
-> load there is nothing to compare against, and they stay). A change is the
+> for 5 minutes, loses its baselines. `replace_failed_node` keeps the id; it
+> takes it off the roster only from the failed node's removal to the new
+> node's addition, which outlasts the 5 minutes only for a slow S2 security
+> bootstrap, and is then a departure. Since v0.79.5 a node whose own device
+> changes in Home Assistant loses the old device's baselines, evidence, dwells
+> and open episodes at the registry load that shows it while the add-on keeps
+> running (the roster asks for one when the node becomes ready; after an
+> add-on restart before that load there is nothing to compare against, and
+> they stay). A change is the
 > device id or the hardware id (`<home_id>-<node_id>-<mfr>:<type>:<id>`)
 > differing from the record of the last load that listed the node's own
 > device: a replacement by another product, or another product included on
@@ -385,10 +388,16 @@ verbatim where one exists — §3.5):
   its own breadth or members, its episode open — and on the tick the event ends
   it is judged afresh (mesh-interference at the raise line; edge-cluster at
   quorum, with the healthy-head gate): shown from its first since, withdrawn, or
-  ended. Holding is not suppressing: it keeps a problem that did not end from
-  being logged as ended and announced again. The same holds across kinds on one
-  node: a shown `quiet-node` is handed to `node-down`, not ended, when the
-  driver marks the node Dead.
+  ended. An `edge-cluster` whose head leaves the roster is held the same way
+  (its head cannot be gated, its members can): one shown is held, judged on
+  its members alone, until the head is back or evicted; one arming is
+  dropped. Holding is not suppressing: it
+  keeps a problem that did not end from being logged as ended and announced
+  again. The same holds across kinds on one
+  node: a shown `quiet-node` is handed to `node-down`, not ended, on the tick
+  `node-down` is raised for that node, not at the first Dead reading; while
+  `node-down` arms, a shown `quiet-node` takes node-down's card on each tick
+  that reads the node Dead.
 - **Advice/presentation**: when a mesh-level event is active, per-node
   symptoms are still emitted but annotated `subsumedBy` — the planner and TUI
   demote them, never delete them. `edge-cluster` reads the evidence store and
@@ -718,9 +727,15 @@ after-window without fresh evidence (wedge, no traffic) yields
 > confirmation window (a blink of improvement is not a recovery, and the dwell
 > lets the after-window settle past the transition). An episode of a kind
 > whose recovery metric is `none` (`ghost-suspect`, `chatty-device`,
-> `edge-cluster`) still opens and closes, though no reading can score it;
-> since v0.82.0 it books no verification burst at its open or its
-> confirmation (DOCS §9.7). The "action arm" is
+> `edge-cluster`, and the mesh-scoped `mesh-interference` and
+> `controller-degraded`) still opens and closes, though no reading can score
+> it; since v0.82.0 it books no verification burst at its open or its
+> confirmation (DOCS §9.7), and ENGINE and REMEDY say it cannot be scored and
+> feeds no arm, rather than that it is being scored (DOCS §4.15). A burst owed to a node auto-ping does not probe
+> (Dead, off the roster, not a candidate, not ready) is held, not spent
+> unsent: it goes if the node can be probed again first, and is withdrawn on
+> the record when the node's last open episode closes or at the first drain
+> 10 minutes into the hold (DOCS §9.7). The "action arm" is
 > populated through the ActionRunner's `onOutcome` hook (attributed to every
 > open episode on the acted node) — by operator type-CONFIRM actions and, since
 > v0.30, by the dead-node ladder's pings; since v0.72.0 each is booked to its
@@ -841,11 +856,13 @@ without:
   interference by construction — the heatmap is the human's view of what the
   bands absorbed)*, absolute-scaled (0→5%) with an honest "building" state until
   the coarse tier spans the day and null (·) cells for no-traffic hours; and the
-  current **correlated-degradation** state from the mesh-interference detector.
-  The heavy coarse fold is memoized in `data.interference()` (the screen is pure
-  render). ~~The edge-cluster detector/view is not built.~~ **Shipped in
-  v0.20.0** — see `symptoms.ts` (`kind: 'edge-cluster'`, gated by
-  `EDGE_MIN_MEMBERS`), surfaced on the Remedy screen.
+  current **correlated-degradation** state from the mesh-interference detector
+  (v0.82.0 review: one held under `controller-degraded` reads held, not clear).
+  The heavy coarse fold is memoized in `data.interference()` for 10 s and until
+  the next engine tick (the screen is pure render). ~~The edge-cluster
+  detector/view is not built.~~ **Shipped in v0.20.0** — see `symptoms.ts`
+  (`kind: 'edge-cluster'`, gated by `EDGE_MIN_MEMBERS`), surfaced on the Remedy
+  screen.
 
 ## 4. Config surface (additions, all safe-defaulted for strangers' meshes)
 

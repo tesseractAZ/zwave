@@ -86,7 +86,8 @@ session and transport layers. That means:
    Those costs are real, per-frame, and excluded here.
 2. **Interference and Controller are omitted from the tables above**, because
    both are dominated by `data.interference()` rather than by rendering. In
-   production that is a **10-second TTL memo** over every node's coarse buckets
+   production that is a **10-second TTL memo**, also rebuilt after each engine
+   tick, over every node's coarse buckets
    (`lastInterference` in `ZwaveDataImpl.interference()`, `zwave/zwaveData.ts`,
    whose own comment says the fold "must NOT run per render frame"), and the
    benchmark's provider is a stub returning a literal — so those two screens'

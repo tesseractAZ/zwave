@@ -545,6 +545,9 @@ export interface DataProvider {
   probeable?(nodeId: number): boolean;
   /** Verification probes still owed for THIS node (v0.47.0). */
   verifyOwedFor?(nodeId: number): number;
+  /** Whether those probes are held, not sent: the last drain found the node
+   *  one auto-ping does not probe at all (v0.82.0 review). */
+  verifyHeld?(nodeId: number): boolean;
   /** Verification probes owed across the fleet (v0.47.0). */
   verifyOwedCount?(): number;
   /** Why the driver link is degraded, when the cause is ours to name (v0.47.0). */
@@ -570,6 +573,13 @@ export interface DataProvider {
    *  produced symptoms(). Optional so the screen fixtures need not grow it;
    *  absent, nothing is held. */
   nodeDownHeld?(): number[];
+  /** When the problem behind a node's raised node-down began, from the dwell
+   *  the engine keeps off the roster too (v0.82.0 review), or null. Optional
+   *  so the screen fixtures need not grow it; absent, none is known. */
+  nodeDownSince?(nodeId: number): number | null;
+  /** A node's name, off the roster too while the data layer still holds the
+   *  node (v0.82.0 review), or null. Optional, as nodeDownSince. */
+  nodeName?(nodeId: number): string | null;
   /** The refresh trial's state (v0.75.0), null when none is attached.
    *  Optional so the screen fixtures need not grow it. */
   refreshTrial?(now?: number): TrialView | null;
@@ -693,6 +703,10 @@ export interface InterferenceView {
    *  "across ALL detectors" rather than as scope. */
   correlated: {
     active: boolean;
+    /** A shown mesh-interference HELD under controller-degraded (v0.82.0
+     *  review): live and not emitted, so `active` is false; `narrative` says
+     *  so. Absent reads as false. */
+    held?: boolean;
     degradedNodes: number;
     narrative: string;
   };

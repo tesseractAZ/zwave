@@ -404,6 +404,10 @@ export function buildStates(data: DataProvider, now: number = Date.now(), bo: Bu
       const r = buildRecommendation({
         symptoms: syms,
         nodeOf: (id) => data.nodeById(id),
+        // v0.82.0 review: a summons kept through a roster blink keeps its date
+        // and its node's name.
+        downSince: (id) => data.nodeDownSince?.(id) ?? null,
+        nameOf: (id) => data.nodeName?.(id) ?? null,
         writeActions: bo.writeActions,
         efficacyFor: (k, a) => data.efficacyFor(k, a),
         ap,

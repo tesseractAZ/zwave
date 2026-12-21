@@ -359,6 +359,64 @@ test('the all-clear check mark never marks a line reporting degraded nodes (v0.5
   assert.match(cline, /✓/, `a real all-clear keeps its mark: "${cline}"`);
 });
 
+test('a mesh event HELD under controller-degraded draws a yellow ◷ held line, its narrative and the companion count — no green ✓, no ⚠, every row within view.cols (v0.82.0 review)', () => {
+  const HELD = 'Many nodes are still degraded together, but controller-degraded is raised and outranks a mesh event, so the mesh event is held — live, but not among the shown symptoms.';
+  for (const k of [0, 2]) {
+    const iv = cleanView({ correlated: { active: false, held: true, degradedNodes: k, narrative: HELD } });
+    // At 60x24 the charts' rows clip the section, as they do the active
+    // one's; frame() discloses it (the companion-count test below).
+    for (const [cols, rows] of [[60, 40], [80, 24], [120, 40]] as const) {
+      const raw = renderInterference(ctx(cols, rows, iv));
+      assert.equal(raw.length, rows, `${cols}x${rows}`);
+      for (const l of raw) assert.ok(visLen(l) <= cols, `${cols}x${rows}: ${l}`);
+      const lines = raw.map((l) => l.replace(/\x1b\[[0-9;]*m/g, ''));
+      const at = lines.indexOf('CORRELATED DEGRADATION');
+      assert.ok(at > 0, `${cols}x${rows}: the section is drawn`);
+      assert.equal(lines[at + 1], '  ◷ correlated mesh degradation held');
+      const head = raw[raw.findIndex((l) => l.replace(/\x1b\[[0-9;]*m/g, '') === 'CORRELATED DEGRADATION') + 1];
+      assert.ok(head.includes('\x1b[93m') && !head.includes('\x1b[92m'), `${cols}x${rows}: yellow, not green: ${JSON.stringify(head)}`);
+      const joined = lines.join('\n');
+      assert.equal(joined.slice(joined.indexOf('◷ correlated mesh degradation held')).replace(/\s+/g, ' ').includes(HELD), true, `${cols}x${rows}: the narrative in full`);
+      assert.doesNotMatch(joined, /✓|⚠|not correlated into a mesh event/, `${cols}x${rows}`);
+      assert.equal(joined.replace(/\s+/g, ' ').includes('meanwhile · 2 nodes symptomatic across ALL detectors — not necessarily this event'), k === 2,
+        `${cols}x${rows}: the count, whole, only when there is one`);
+      assert.equal(/meanwhile ·/.test(joined), k === 2, `${cols}x${rows}`);
+    }
+  }
+});
+
+test('the companion count wraps whole — never cut mid-word at the modal 80 columns or at 60 — under an active event and a held one alike (v0.82.0 review)', () => {
+  // Round 35: the row is 84-86 columns and push() cut it blind, so at 80x24
+  // it read "… — not necessarily this " and at 60 "… — n": the hedge that is
+  // the row's reason to exist was what went.
+  const ACT = 'Many nodes degraded together with no controller-serial or flooding cause — likely an RF-environment event (interference). No noise-floor measurement is used to confirm this yet; treat as a lead, not a verdict.';
+  const HELD = 'Many nodes are still degraded together, but controller-degraded is raised and outranks a mesh event, so the mesh event is held — live, but not among the shown symptoms.';
+  for (const [held, narrative] of [[false, ACT], [true, HELD]] as const) {
+    for (const k of [1, 2, 12]) {
+      const whole = `meanwhile · ${k} node${k === 1 ? '' : 's'} symptomatic across ALL detectors — not necessarily this event`;
+      const iv = cleanView({ correlated: { active: !held, held, degradedNodes: k, narrative } });
+      for (const [cols, rows] of [[80, 24], [60, 40], [120, 40]] as const) {
+        const raw = renderInterference(ctx(cols, rows, iv));
+        for (const l of raw) assert.ok(visLen(l) <= cols, `${cols}x${rows}: ${l}`);
+        const lines = raw.map((l) => l.replace(/\x1b\[[0-9;]*m/g, ''));
+        const at = lines.findIndex((l) => l.startsWith('    meanwhile · '));
+        assert.ok(at > 0, `held=${held} k=${k} ${cols}x${rows}: drawn`);
+        assert.equal(lines.slice(at).join(' ').replace(/\s+/g, ' ').trim().startsWith(whole), true, `held=${held} k=${k} ${cols}x${rows}: whole: ${lines.slice(at, at + 2).join(' | ')}`);
+        assert.match(raw[at], new RegExp(`\x1b\\[97m${k}\x1b`), `held=${held} k=${k} ${cols}x${rows}: the count keeps its emphasis`);
+      }
+      // Where the rows run out (60x24, under the charts), frame() says so; a
+      // row it does draw ends on a whole word.
+      const lines = renderInterference(ctx(60, 24, iv)).map((l) => l.replace(/\x1b\[[0-9;]*m/g, ''));
+      const at = lines.findIndex((l) => l.startsWith('    meanwhile · '));
+      const shown = at > 0 && lines.slice(at).join(' ').replace(/\s+/g, ' ').trim().startsWith(whole);
+      assert.ok(shown || lines.some((l) => /↓ \d+ more lines? hidden/.test(l)), `held=${held} k=${k} 60x24: whole, or its loss disclosed`);
+      const first = at > 0 ? lines[at].trim() : null;
+      assert.ok(first == null || (whole.startsWith(first) && (first.length === whole.length || whole[first.length] === ' ')),
+        `held=${held} k=${k} 60x24: never cut mid-word: ${first}`);
+    }
+  }
+});
+
 test('a measured noise BURST is visible at the MODAL terminal, not just in the chart (v0.56.0)', () => {
   // The bucket peak is folded and persisted precisely so a five-minute burst
   // diluted across 30 quiet minutes is not averaged into a flat line. v0.49.0

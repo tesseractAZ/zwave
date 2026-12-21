@@ -88,6 +88,9 @@ export interface OpenEpisodeView {
   onsetMs: number;
   /** The action attributed to this episode, if one has been. */
   actionKind: ActionKind | null;
+  /** That action was a driver refusal (v0.82.0): the episode closes
+   *  `refused-misdiagnosis` whatever its windows show (computeVerdict). */
+  actionRefused?: boolean;
   /** The episode has already been marked confounded (v0.40) — whatever it
    *  closes as, it will be credited to neither arm. */
   confounded: boolean;
@@ -1358,6 +1361,7 @@ export function createOutcomeStore(opts: OutcomeStoreOptions = {}): OutcomeStore
         kind: ep.kind,
         onsetMs: ep.onsetMs,
         actionKind: ep.action?.kind ?? null,
+        actionRefused: ep.action?.refused === true,
         confounded: ep.confounded === true,
         beforeFreshN: ep.before?.freshN ?? null,
         beforeRttN: ep.before?.rttN ?? 0,

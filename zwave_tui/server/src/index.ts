@@ -213,8 +213,10 @@ async function main(): Promise<void> {
       departed: () => zwaveData.drainDepartedNodes(),
       // v0.36: the outcome ledger's verification probes ride the same runner,
       // so they inherit every gate auto-ping already applies rather than
-      // opening a second, less-guarded path to the mesh.
-      verifyRequests: (now, skip) => zwaveData.drainVerifyRequests(now, skip),
+      // opening a second, less-guarded path to the mesh. v0.82.0 review: the
+      // decision's reason a node is not probed at all reaches the queue too,
+      // so a Dead node's probes stay owed instead of being spent unsent.
+      verifyRequests: (now, skip, notProbed) => zwaveData.drainVerifyRequests(now, skip, notProbed),
       verifyOwedCount: () => zwaveData.verifyOwedCount(),
       // v0.65.0 (live audit): the controller's receiver goes down for ~10 s
       // every night for the NVM backup, and the driver pings the whole mesh

@@ -8,7 +8,7 @@
  * existing Actions Menu (`a`) + type-CONFIRM.
  */
 
-import type { ScreenCtx, Symptom, NodeSnapshot, SymptomKind, ActionKind, Efficacy } from '../../types';
+import { NodeStatus, type ScreenCtx, type Symptom, type NodeSnapshot, type SymptomKind, type ActionKind, type Efficacy } from '../../types';
 import { provenance, weight, unscoreableReason, subsumptionLabel } from '../ledgerText';
 import { c, clipWords, truncate, visLen } from '../ansi';
 import { frame, fieldStrip, shedLine, wrapWords } from '../chrome';
@@ -294,6 +294,8 @@ interface Ledger {
   probeable: (nodeId: number) => boolean | null;
   /** Verification probes still owed for THIS node (v0.47.0). */
   verifyOwedFor: (nodeId: number) => number;
+  /** Those probes are held, not sent (v0.82.0 review). */
+  verifyHeld: (nodeId: number) => boolean;
   /** An auto-ping runner exists (v0.79.9). Without one no verification probe
    *  is sent, and none is booked (zwaveData.requestVerification). */
   laneLive: boolean;
@@ -331,6 +333,56 @@ function caveatText(rationale: string, width: number): string | null {
   const re = PRIORITY.test(hit) ? PRIORITY : CAVEAT;
   const clause = hit.split(/;\s+|\s+—\s+|,\s+(?=and |but )/).find((x) => re.test(x)) ?? hit;
   return clipWords(clause === hit ? hit : `… ${clause}`, width);
+}
+
+/**
+ * What a spent ladder says, widest first (v0.79.9): the sensor's words where
+ * they fit, then shorter whole forms of the same claim; clipWords is only the
+ * floor. "Not tested", and the forms that say no ping left, only where none
+ * did: once a ping went unanswered, every width says so. The node-down card
+ * and a summons no card shows (v0.82.0 review) both use it.
+ */
+function spentForms(spent: AutoPingNodeState): string[] {
+  const tried = spent.attempts;
+  return spent.launchGaveUp && !spent.gaveUp
+    ? (tried === 0
+      ? [summonsHeadline(spent),
+        'Node is DOWN — auto-ping could not send its pings; node not tested',
+        'Node is DOWN — auto-ping could not send its pings',
+        'DOWN — auto-ping pings not sent']
+      : [summonsHeadline(spent),
+        `Node is DOWN — auto-ping could not send its pings; ${tried} went unanswered`,
+        `Node is DOWN — ${tried} unanswered, then pings not sent`,
+        `DOWN — ${tried} unanswered, then unsent`,
+        `DOWN — ${tried} unanswered`])
+    : [summonsHeadline(spent),
+      `Node is DOWN — auto-ping gave up after ${tried} attempt${tried === 1 ? '' : 's'}`,
+      `DOWN — auto-ping gave up (${tried} ${tried === 1 ? 'try' : 'tries'})`,
+      'DOWN — auto-ping gave up'];
+}
+
+/**
+ * A summons no card shows (v0.82.0 review): a node auto-ping has given up on
+ * with no node-down among the symptoms. Auto-ping keeps a node through a
+ * roster blink, and the engine does not judge a node off the roster, so it has
+ * no card then; Home Assistant's summons and degraded alarm still name it. Two
+ * rows: who and why no card, then the spent ladder's own words. Whether it is
+ * off the roster is the roster's to say (`onRoster`), auto-ping's last pass only
+ * dates it: a node back since that pass is on it.
+ */
+function keptSummonsRows(n: AutoPingNodeState, name: string, onRoster: boolean, now: number, W: number, lead: string, indent: string): string[] {
+  const off = `off the roster${n.offRosterSinceMs == null ? '' : ` ${ago(n.offRosterSinceMs, now)}`}`;
+  const why = onRoster
+    ? ['no node-down at the engine\'s last tick', 'no node-down card']
+    : [`${off}; the engine does not judge it there`, off];
+  const who = [`#${n.nodeId} ${name} — ${why[0]}`, `#${n.nodeId} ${name} — ${why[1]}`, `#${n.nodeId} — ${why[1]}`];
+  const pick = (forms: string[], w: number): string => clipWords(forms.find((f) => visLen(f) <= w) ?? forms[forms.length - 1], w);
+  const head = pick(who, W - visLen(lead));
+  const cut = head.indexOf(' — ');
+  return [
+    lead + (cut < 0 ? c.cyan(head) : c.cyan(head.slice(0, cut)) + c.grey(head.slice(cut))),
+    indent + c.white(pick(spentForms(n), W - visLen(indent))),
+  ];
 }
 
 function symptomBlock(sym: Symptom, now: number, W: number, nameOf: (id: number) => string, writeActions: boolean, nodeOf: (id: number) => NodeSnapshot | undefined, ledger: Ledger, selected = false): string[] {
@@ -517,7 +569,18 @@ function symptomBlock(sym: Symptom, now: number, W: number, nameOf: (id: number)
       // they book no burst (zwaveData.requestEpisodeBurst), so what the node
       // owes is another episode's.
       const probes = `verification probe${owed === 1 ? '' : 's'}`;
-      rows.push(tally([
+      // HELD, not pending (v0.82.0 review): the last drain found the node one
+      // auto-ping does not probe at all (Dead, off the roster, not a
+      // candidate, not ready), so none of them is being sent, and the episode
+      // closes on the readings it has if none goes. "The score is pending,
+      // not absent" was shown for them too, over a dead-flap whose node
+      // stayed Dead and which closed unverifiable.
+      rows.push(tally(ledger.verifyHeld(sym.nodeId) ? [
+        `○ ${owed} ${probes} held, not sent — the verification lane is not probing this node`,
+        `○ ${owed} ${probes} held, not sent — the lane is not probing this node`,
+        `○ ${owed} ${probes} held, not sent`,
+        `○ ${owed} verify probe${owed === 1 ? '' : 's'} held`,
+      ] : [
         `○ ${owed} ${probes} still owed — the score is pending, not absent`,
         `○ ${owed} ${probes} still owed — score pending`,
         `○ ${owed} verify probe${owed === 1 ? '' : 's'} owed — pending`,
@@ -549,30 +612,10 @@ function symptomBlock(sym: Symptom, now: number, W: number, nameOf: (id: number)
     const spent = sym.kind === 'node-down'
       ? ledger.apNodes().find((n) => n.nodeId === sym.nodeId && (n.gaveUp || n.launchGaveUp))
       : undefined;
-    // The sensor's words where they fit, then shorter whole forms of the same
-    // claim; clipWords is only the floor. "Not tested", and the forms that say
-    // no ping left, only where none did: once a ping went unanswered, every
-    // width says so.
-    const tried = spent?.attempts ?? 0;
-    const spentForms = spent == null ? [] : spent.launchGaveUp && !spent.gaveUp
-      ? (tried === 0
-        ? [summonsHeadline(spent),
-          'Node is DOWN — auto-ping could not send its pings; node not tested',
-          'Node is DOWN — auto-ping could not send its pings',
-          'DOWN — auto-ping pings not sent']
-        : [summonsHeadline(spent),
-          `Node is DOWN — auto-ping could not send its pings; ${tried} went unanswered`,
-          `Node is DOWN — ${tried} unanswered, then pings not sent`,
-          `DOWN — ${tried} unanswered, then unsent`,
-          `DOWN — ${tried} unanswered`])
-      : [summonsHeadline(spent),
-        `Node is DOWN — auto-ping gave up after ${tried} attempt${tried === 1 ? '' : 's'}`,
-        `DOWN — auto-ping gave up (${tried} ${tried === 1 ? 'try' : 'tries'})`,
-        'DOWN — auto-ping gave up'];
     // The planner's headline the same way (v0.80.0): its own words, then its
     // short form where it has one, clipWords as the floor — edge-cluster's
     // ended `not each no` at 80 under a blind truncate.
-    const headForms = spent ? spentForms : [plan.headline, ...(plan.headlineShort ? [plan.headlineShort] : [])];
+    const headForms = spent ? spentForms(spent) : [plan.headline, ...(plan.headlineShort ? [plan.headlineShort] : [])];
     rows.push('    ' + c.label('▎ ') + c.white(clipWords(headForms.find((f) => visLen(f) <= W - 6) ?? headForms[headForms.length - 1], W - 6)));
     plan.candidates.slice(0, 3).forEach((cand, i) => {
       const runnable = cand.action != null && cand.blocked == null;
@@ -730,17 +773,19 @@ function bandLabel(eng: { band: number; bands: number }, compact = false): strin
   return compact ? `${from}–${from + width}h` : `the ${hh(from)}–${hh(from + width)} band`;
 }
 
-/** Which of REMEDY's six no-symptom states the body rendered (v0.52.0;
- *  not-judged v0.82.0). */
-type EmptyState = 'disabled' | 'no-nodes' | 'not-judged' | 'learning' | 'partial' | 'clear';
+/** Which of REMEDY's eight no-symptom states the body rendered (v0.52.0;
+ *  not-judged, controller-only and summons v0.82.0). */
+type EmptyState = 'disabled' | 'no-nodes' | 'controller-only' | 'not-judged' | 'summons' | 'learning' | 'partial' | 'clear';
 
 /** Total by construction: a new EmptyState fails the typecheck until it is
  *  given a token, rather than quietly inheriting "all clear". */
 const EMPTY_TOKEN: Record<EmptyState, string> = {
   clear: 'all clear',
+  'controller-only': 'controller only',
   disabled: 'engine off',
   'no-nodes': 'no roster',
   'not-judged': 'not judged yet',
+  summons: 'needs a human',
   learning: 'learning',
   partial: 'no symptoms · partial coverage',
 };
@@ -772,9 +817,25 @@ export function renderRemedy(ctx: ScreenCtx): string[] {
     // nobody established.
     probeable: (nodeId) => data.probeable?.(nodeId) ?? null,
     verifyOwedFor: (nodeId) => data.verifyOwedFor?.(nodeId) ?? 0,
+    verifyHeld: (nodeId) => data.verifyHeld?.(nodeId) ?? false,
     laneLive: autonomous,
     apNodes: () => data.autoPingState?.()?.nodes ?? [],
   };
+  // Summons no card shows (v0.82.0 review), as the sensor names them: `kept`
+  // stand. `back` are nodes the roster reads Alive, Awake or Asleep, the
+  // readings that end a node-down: the engine ends it at its tick and auto-ping
+  // its summons at its own, up to a tick later, and in between such a node
+  // needs no human.
+  const downCards = new Set(symptoms.filter((s) => s.kind === 'node-down').map((s) => s.nodeId));
+  const uncarded = ledger.apNodes().filter((n) => (n.gaveUp || n.launchGaveUp) && !downCards.has(n.nodeId));
+  const answers = (n: AutoPingNodeState): boolean => {
+    const st = nodeOf(n.nodeId)?.status;
+    return st === NodeStatus.Alive || st === NodeStatus.Awake || st === NodeStatus.Asleep;
+  };
+  const back = uncarded.filter(answers);
+  const kept = uncarded.filter((n) => !answers(n));
+  const keptRows = (n: AutoPingNodeState, lead: string): string[] =>
+    keptSummonsRows(n, nodeOf(n.nodeId)?.name ?? data.nodeName?.(n.nodeId) ?? `Node ${n.nodeId}`, nodeOf(n.nodeId) != null, now, W, lead, '      ');
 
   /**
    * Which empty state the body actually rendered — so the title rule agrees
@@ -786,7 +847,7 @@ export function renderRemedy(ctx: ScreenCtx): string[] {
    * health". The one word an operator scans first contradicted the paragraph
    * that exists to stop them reading it that way.
    *
-   * A total Record, not a ternary chain: adding a sixth empty state becomes a
+   * A total Record, not a ternary chain: adding another empty state becomes a
    * TYPE ERROR instead of silently inheriting the previous branch's claim.
    */
   let empty: EmptyState | null = null;
@@ -801,12 +862,59 @@ export function renderRemedy(ctx: ScreenCtx): string[] {
     // than the terminal (v0.80.0): kept line for line where every line fits,
     // so the familiar text is unchanged, and word-wrapped otherwise — at 40
     // columns the all-clear's first line was cut blind, and at 60 the
-    // disabled and no-nodes paragraphs were. Each of the six empty states'
+    // disabled and no-nodes paragraphs were. Each of the seven empty states'
     // paragraphs goes through it, and the two-line ceiling note; the one-line
     // notes pick from ladders of their own.
     const para = (lines: string[]): string[] => (lines.every((l) => visLen(l) <= W)
       ? lines
       : wrapWords(lines.map((l) => l.trim()).join(' '), Math.max(8, W - 4)).map((l) => '    ' + l));
+    // The ledger's open episodes belong to EVERY no-symptom state, not just
+    // the green one (v0.46.0). An episode in its confirmation window has no
+    // live symptom by construction, so any empty state can be hiding one.
+    // Gating this on FULL coverage put it behind a gate this mesh cannot
+    // pass — see the partial-coverage branch below. Defined here, above the
+    // branches, so the controller-only state draws it too (v0.82.0 review: a
+    // controller-degraded episode confirms there with no device on the
+    // roster).
+    const episodeLine = (): string[] => {
+      const openEps = data.openEpisodes() ?? [];
+      if (openEps.length === 0) return [];
+      const confirming = openEps.filter((e) => e.confirming).length;
+      const n = openEps.length;
+      const plural = n === 1 ? '' : 's';
+      const long = confirming > 0 ? ` (${confirming} in the confirmation window)` : '';
+      const short = confirming > 0 ? ` (${confirming} confirming)` : '';
+      // SHEDS PROSE, NEVER THE TWO LOAD-BEARING TOKENS (v0.55.0): the
+      // confirming count, and the pointer to the screen that holds the
+      // episodes. Built at 120 columns and never rendered at the modal 80,
+      // the single form came back as `...— se` — a sentence stopping
+      // mid-word with the pointer gone, which is exactly what DOCS §12.10
+      // forbids of a bare truncate(). clipWords is the floor beneath the
+      // ladder so even the shortest form cannot clip mid-token.
+      // NOT "scoring" an episode no reading can score (v0.82.0 review): a
+      // kind whose recovery metric is 'none' closes unverifiable, or
+      // refused-misdiagnosis after a refused removal. Two such episodes
+      // confirming read "still scoring 2 episodes". Said as a property
+      // ("cannot be scored"), not as the close: a refused removal closes as a
+      // misdiagnosis, not unscored, and an eviction, a device swap or a
+      // restart discards an episode with no verdict at all.
+      const unscored = openEps.filter((e) => metricOf(e.kind) === 'none').length;
+      const un = unscored === n ? (n === 1 ? 'it cannot be scored' : 'none can be scored') : `${unscored} cannot be scored`;
+      const forms = unscored > 0 ? [
+        `    ◷ The ledger has ${n} open episode${plural}${long}; ${un} — see ENGINE.`,
+        `    ◷ ${n} open episode${plural}${short}; ${un} — see ENGINE.`,
+        `    ◷ ${n} open episode${plural}${short}, ${unscored} unscoreable — see ENGINE.`,
+        `    ◷ ${n} open${short}, ${unscored} unscoreable — ENGINE.`,
+        `    ◷ ${n} open, ${confirming} confirming — ENGINE.`,
+      ] : [
+        `    ◷ The ledger is still scoring ${n} episode${plural}${long} — see ENGINE.`,
+        `    ◷ The ledger is still scoring ${n} episode${plural}${short} — see ENGINE.`,
+        `    ◷ Ledger scoring ${n} episode${plural}${short} — see ENGINE.`,
+        `    ◷ Scoring ${n} episode${plural}${short} — ENGINE.`,
+        `    ◷ ${n} open, ${confirming} confirming — ENGINE.`,
+      ];
+      return [c.grey(clipWords(forms.find((f) => f.length <= W) ?? forms[forms.length - 1], W))];
+    };
     if (!eng.enabled) {
       empty = 'disabled';
       body.push(c.yellow('    ● Engine disabled.'));
@@ -815,7 +923,7 @@ export function renderRemedy(ctx: ScreenCtx): string[] {
         '    The symptom engine is not running on this install (no baselines',
         '    store configured), so nothing is being diagnosed.',
       ]).map((l) => c.grey(l)));
-    } else if (eng.total === 0) {
+    } else if (eng.total === 0 && kept.length === 0) {
       // The engine is on and has nothing to be on ABOUT (v0.43.1). Every count
       // below is 0/0, which passes all three "fully graduated" comparisons —
       // so this used to render the green all-clear, asserting three graduated
@@ -825,15 +933,33 @@ export function renderRemedy(ctx: ScreenCtx): string[] {
       // engine has not ticked before a roster, and a roster poll that keeps
       // failing holds this state for as long as it fails, so it names the
       // last error instead, as OVERVIEW does.
-      empty = 'no-nodes';
-      body.push(c.cyan('    ◷ No nodes yet.'));
-      body.push('');
-      body.push(...para([
-        '    No roster has loaded yet, or it holds only the controller, so',
-        '    nothing has been measured, diagnosed or cleared.',
-      ]).map((l) => c.grey(l)));
-      const err = data.lastError();
-      if (err) body.push(...wrapWords(`Last error: ${err}`, Math.max(8, W - 4)).map((l) => c.grey('    ' + l)));
+      //
+      // Two causes, told apart (v0.82.0 review): no roster yet, and a roster
+      // that holds only the controller. The second is no boot state — an
+      // install with no device included stays in it — and the engine samples
+      // the controller and judges its serial link (controller-degraded) on
+      // every tick, so "nothing has been measured" and "no roster" were false
+      // of it.
+      if (!data.ready()) {
+        empty = 'no-nodes';
+        body.push(c.cyan('    ◷ No nodes yet.'));
+        body.push('');
+        body.push(...para([
+          '    No roster has loaded yet, so nothing has been measured,',
+          '    diagnosed or cleared.',
+        ]).map((l) => c.grey(l)));
+        const err = data.lastError();
+        if (err) body.push(...wrapWords(`Last error: ${err}`, Math.max(8, W - 4)).map((l) => c.grey('    ' + l)));
+      } else {
+        empty = 'controller-only';
+        body.push(c.cyan('    ○ No devices besides the controller.'));
+        body.push('');
+        body.push(...para([
+          '    The roster holds no node besides the controller, so no other device',
+          '    is measured or diagnosed. Its serial link is shown on INTERFERENCE.',
+        ]).map((l) => c.grey(l)));
+        body.push(...episodeLine());
+      }
     } else {
       // Which DETECTORS cannot judge every node in THIS band, and on how many.
       //
@@ -890,11 +1016,6 @@ export function renderRemedy(ctx: ScreenCtx): string[] {
           '    ceiling meanwhile, so only a severe slowdown is flagged there.',
         ]).map((l) => c.grey(l))
         : []);
-      // The ledger's open episodes belong to EVERY no-symptom state, not just
-      // the green one (v0.46.0). An episode in its confirmation window has no
-      // live symptom by construction, so any empty state can be hiding one.
-      // Gating this on FULL coverage put it behind a gate this mesh cannot
-      // pass — see the partial-coverage branch below.
       // rssi is reported wherever it is short, but never counted as blindness:
       // it arms no detector, so an ungraduated rssi baseline costs the DOSSIER a
       // row and costs detection nothing. It belongs under the all-clear as much
@@ -922,29 +1043,18 @@ export function renderRemedy(ctx: ScreenCtx): string[] {
           `    timeout: ${eng.timeoutWindowBlind} not rated.`,
         ]))]
         : []);
-      const episodeLine = (): string[] => {
-        const openEps = data.openEpisodes() ?? [];
-        if (openEps.length === 0) return [];
-        const confirming = openEps.filter((e) => e.confirming).length;
-        const n = openEps.length;
-        const plural = n === 1 ? '' : 's';
-        const long = confirming > 0 ? ` (${confirming} in the confirmation window)` : '';
-        const short = confirming > 0 ? ` (${confirming} confirming)` : '';
-        // SHEDS PROSE, NEVER THE TWO LOAD-BEARING TOKENS (v0.55.0): the
-        // confirming count, and the pointer to the screen that holds the
-        // episodes. Built at 120 columns and never rendered at the modal 80,
-        // the single form came back as `...— se` — a sentence stopping
-        // mid-word with the pointer gone, which is exactly what DOCS §12.10
-        // forbids of a bare truncate(). clipWords is the floor beneath the
-        // ladder so even the shortest form cannot clip mid-token.
-        const forms = [
-          `    ◷ The ledger is still scoring ${n} episode${plural}${long} — see ENGINE.`,
-          `    ◷ The ledger is still scoring ${n} episode${plural}${short} — see ENGINE.`,
-          `    ◷ Ledger scoring ${n} episode${plural}${short} — see ENGINE.`,
-          `    ◷ Scoring ${n} episode${plural}${short} — ENGINE.`,
-          `    ◷ ${n} open, ${confirming} confirming — ENGINE.`,
-        ];
-        return [c.grey(clipWords(forms.find((f) => f.length <= W) ?? forms[forms.length - 1], W))];
+      // A summons auto-ping's next pass has yet to drop (v0.82.0 review): Home
+      // Assistant still names the node, so a coverage state says why it does
+      // not.
+      const backNote = (): string[] => {
+        if (back.length === 0) return [];
+        const one = back.length === 1;
+        const who = one ? `#${back[0].nodeId}` : `${back.length} nodes`;
+        return [c.grey(fitForm([
+          `    (auto-ping's summons of ${who} is from its last pass; ${one ? `it reads ${nodeOf(back[0].nodeId)!.statusLabel}` : 'none reads dead'} now.)`,
+          `    (auto-ping's summons of ${who} is from its last pass.)`,
+          `    (last pass's summons: ${who}.)`,
+        ]))];
       };
 
       if (eng.ran === false) {
@@ -963,12 +1073,35 @@ export function renderRemedy(ctx: ScreenCtx): string[] {
           '    ◷ Not judged yet.',
         ])));
         body.push('');
+        // eng.total leaves the controller out, as every count on this screen
+        // does; the roster itself holds it, so the sentence says so (review:
+        // "holds 3 nodes" beside /api/health's 4).
         const roster = eng.total === 1 ? '1 node' : `${eng.total} nodes`;
         body.push(...para([
-          `    The roster holds ${roster}, but the engine has not judged ${eng.total === 1 ? 'it' : 'them'} since`,
-          '    the add-on started, so nothing here is diagnosed or cleared — not',
-          '    even a node-down raised before the restart.',
+          `    The roster holds ${roster} besides the controller, but the engine has not`,
+          `    judged ${eng.total === 1 ? 'it' : 'them'} since the add-on started, so nothing here is diagnosed or`,
+          '    cleared — not even a node-down raised before the restart.',
         ]).map((l) => c.grey(l)));
+        body.push(...episodeLine());
+      } else if (kept.length > 0) {
+        empty = 'summons';
+        // A SUMMONS NO CARD SHOWS (v0.82.0 review). Auto-ping keeps a node it
+        // gave up on through a roster blink, and the engine does not judge a
+        // node off the roster, so with no symptom this took a coverage state:
+        // `✓ All clear` beside Home Assistant's summons and degraded alarm for
+        // the same node. The coverage states say nothing of a summons, so
+        // while one is kept they give way to it, and so does "No devices
+        // besides the controller".
+        const k = kept.length;
+        const needs = k === 1 ? 'needs' : 'need';
+        body.push(c.red(clipWords(pickHead([
+          `    ✗ No symptoms, but ${k} node${k === 1 ? '' : 's'} ${needs} a human — no card shows ${k === 1 ? 'it' : 'them'}:`,
+          `    ✗ No symptoms, but ${k} ${needs} a human:`,
+          `    ✗ ${k} ${needs} a human:`,
+        ]), W)));
+        body.push('');
+        for (const n of kept) body.push(...keptRows(n, '    '));
+        body.push(...backNote());
         body.push(...episodeLine());
       } else if (eng.timeoutReady === 0 && eng.rttReady === 0) {
         empty = 'learning';
@@ -996,6 +1129,7 @@ export function renderRemedy(ctx: ScreenCtx): string[] {
         // that says what it means follows the paragraph, as in the partial state.
         body.push(...unmeasuredNote());
         body.push(...ceilingNote());
+        body.push(...backNote());
       } else if (blind.length > 0) {
         empty = 'partial';
         // PARTIAL COVERAGE (v0.46.0) — the steady state on any mesh with routed
@@ -1034,6 +1168,7 @@ export function renderRemedy(ctx: ScreenCtx): string[] {
         body.push(...unmeasuredNote());
         body.push(...ceilingNote());
         body.push(...rssiNote());
+        body.push(...backNote());
         body.push(...episodeLine());
       } else {
         // FULL coverage in this band. "All clear" is a claim about the WHOLE
@@ -1069,6 +1204,7 @@ export function renderRemedy(ctx: ScreenCtx): string[] {
           body.push(c.grey(clipWords(forms.find((f) => visLen(f) <= W) ?? forms[forms.length - 1], W)));
         }
         body.push(...rssiNote());
+        body.push(...backNote());
         const eps = episodeLine();
         if (eps.length) body.push(...eps);
         else if (autonomous) {
@@ -1094,7 +1230,6 @@ export function renderRemedy(ctx: ScreenCtx): string[] {
     const crit = symptoms.filter((s) => s.severity === 'crit').length;
     const warn = symptoms.filter((s) => s.severity === 'warn').length;
     body.push(truncate(c.grey('  ') + summaryLine(crit, warn, symptoms.length, autonomous, W), W));
-    body.push('');
     // frame() reserves masthead + title-rule + command-bar = 3 lines; the summary
     // + spacer above cost 2 more. The screen does not scroll, so build blocks
     // worst-first and stop before overflowing — an honest footer beats silently
@@ -1116,7 +1251,22 @@ export function renderRemedy(ctx: ScreenCtx): string[] {
     // it makes "what you see" and "what `p` acts on" the same symptom, and `p`
     // is the one action that executes with no CONFIRM box.
     view.remedyAnchorId = sorted[cursor] ? symptomKey(sorted[cursor]) : null;
-    const headerRows = body.length; // summary + spacer already pushed
+    // …and the summons no card shows, under the summary line (v0.82.0 review).
+    // Two nodes' rows at most, and only where the cursor's card still fits whole
+    // beneath them with the spacer and the footer: otherwise one line with the
+    // count, or a dozen given-up nodes pushed that card off the screen while
+    // `p`, which has no CONFIRM box, still acted on it.
+    if (kept.length > 0) {
+      const mark = '  ' + c.red('✗ ');
+      const count = (k: number, more: string): string => mark + clipWords(c.grey(`${k}${more} need${k === 1 ? 's' : ''} a human — see ENGINE`), W - 4);
+      const rows = kept.slice(0, 2).flatMap((n) => keptRows(n, mark));
+      if (kept.length > 2) rows.push(count(kept.length - 2, ' more'));
+      const card = symptomBlock(sorted[cursor], now, W, nameOf, ctx.actionsEnabled === true, nodeOf, ledger, true).length;
+      const footer = sorted.length > 1 ? 1 : 0;
+      body.push(...(body.length + rows.length + 1 + card + footer <= bodyCap ? rows : [count(kept.length, kept.length === 1 ? ' node' : ' nodes')]));
+    }
+    body.push('');
+    const headerRows = body.length; // summary, summons rows + spacer already pushed
 
     // Smallest window start that both fits and contains the cursor.
     let start = 0;

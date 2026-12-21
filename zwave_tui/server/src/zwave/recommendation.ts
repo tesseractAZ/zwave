@@ -24,7 +24,7 @@
  * PURE: the caller supplies the clock and the data.
  */
 
-import { NodeStatus, type NodeSnapshot, type Efficacy, type ActionKind } from '../types';
+import type { NodeSnapshot, Efficacy, ActionKind } from '../types';
 import type { Symptom, SymptomKind } from './symptoms';
 import type { AutoPingSnapshot, AutoPingNodeState } from './autoPing';
 import { planFor, type PlanCandidate } from './planner';
@@ -49,6 +49,14 @@ export interface RecommendationInput {
   writeActions: boolean;
   efficacyFor?: (kind: SymptomKind, action: ActionKind) => Efficacy | null;
   ap: AutoPingSnapshot | null;
+  /** When the problem behind a node's raised node-down began, from the dwell
+   *  the engine keeps while the node is off the roster (v0.82.0 review), or
+   *  null. A summons whose node-down is not among the symptoms is dated from
+   *  it, as it was on the roster. Absent: from auto-ping's Dead time. */
+  downSince?: (nodeId: number) => number | null;
+  /** A node's name when `nodeOf` has none: off the roster, from its registry
+   *  device while the data layer still holds it (v0.82.0 review). */
+  nameOf?: (nodeId: number) => string | null;
   /** When this add-on started: symptom dwell state is in memory, so every
    *  start restarts the persistence clock, and the sensor says so. */
   startedAt: number;
@@ -98,7 +106,9 @@ export function buildRecommendation(i: RecommendationInput): Recommendation {
     const a = base();
     const node = s.nodeId == null ? undefined : i.nodeOf(s.nodeId);
     a.node_id = s.nodeId;
-    a.node_name = node?.name ?? null;
+    // The registry's name where the roster has none (v0.82.0 review): a node
+    // blinking off the roster read null for a tick, and back again.
+    a.node_name = node?.name ?? (s.nodeId == null ? null : i.nameOf?.(s.nodeId) ?? null);
     a.symptom = s.kind;
     a.severity = s.severity;
     // No "minutes persisting" attribute (v0.72.0 review): one that moves every
@@ -115,17 +125,23 @@ export function buildRecommendation(i: RecommendationInput): Recommendation {
   };
 
   // The persistence clock follows the problem, not the card (v0.82.0 review):
-  // a node-down a shown quiet-node was handed to has lasted since that
-  // quiet-node began, so it is judged, ranked and dated from then, and the
-  // sensor neither falls to none nor moves `since` at the hand-over.
+  // a node-down a shown quiet-node was handed to has lasted since the earlier
+  // of that quiet-node's start and its own, so it is judged, ranked and dated
+  // from then, and the sensor never falls to none at the hand-over; `since`
+  // moves only earlier, when node-down's own start came first.
   const symptoms = i.symptoms.map((s) => (s.problemSinceMs != null ? { ...s, sinceMs: s.problemSinceMs } : s));
 
   // 1. SUMMONS: the ladder spent its budget. Same set haStates counts.
   const given = (i.ap?.nodes ?? []).filter((n) => n.gaveUp || n.launchGaveUp).sort((x, y) => x.nodeId - y.nodeId);
   if (given.length > 0) {
     const g = given[0];
+    // With no node-down among the symptoms (the engine does not judge a node
+    // off the roster, and auto-ping keeps it), dated from the dwell the engine
+    // keeps (v0.82.0 review): auto-ping's Dead time is its own tick's, up to a
+    // tick from the engine's, and has no hand-over date, so `since` moved for
+    // the blink and back.
     const s: Symptom = symptoms.find((x) => x.kind === 'node-down' && x.nodeId === g.nodeId)
-      ?? { kind: 'node-down', nodeId: g.nodeId, severity: 'crit', sinceMs: g.deadSinceMs ?? i.now, basis: 'measured', evidence: [], narrative: '' };
+      ?? { kind: 'node-down', nodeId: g.nodeId, severity: 'crit', sinceMs: i.downSince?.(g.nodeId) ?? g.deadSinceMs ?? i.now, basis: 'measured', evidence: [], narrative: '' };
     const plan = planFor(s, i.nodeOf(g.nodeId), ctx);
     return fill(s, 'summons', firstStep(plan.candidates, true), summonsHeadline(g), given.length - 1);
   }
@@ -145,8 +161,10 @@ export function buildRecommendation(i: RecommendationInput): Recommendation {
   // already trying" would be false for as long as that lasts. A quiet-node on
   // a node that now reads Dead is the same outage, shown while node-down arms
   // (v0.82.0 review), and the ladder works the node, not the kind: it gets the
-  // same step, so the sensor does not change it at the hand-over.
-  const downCard = s.kind === 'node-down' || (s.kind === 'quiet-node' && s.nodeId != null && i.nodeOf(s.nodeId)?.status === NodeStatus.Dead);
+  // same step, so the sensor does not change it at the hand-over. Dead as the
+  // symptom's tick read it, as the planner's card does, so the sensor and
+  // REMEDY change together, on the tick that writes the Dead narrative.
+  const downCard = s.kind === 'node-down' || (s.kind === 'quiet-node' && s.nodeDead === true);
   const worked = downCard && i.ap?.suppressed === 'none' && (i.ap?.nodes ?? []).some((n) =>
     n.nodeId === s.nodeId && n.deadSinceMs != null && !n.gaveUp && !n.launchGaveUp && n.attempts < (i.ap?.config.maxAttempts ?? 0));
   const step = firstStep(plan.candidates, worked);

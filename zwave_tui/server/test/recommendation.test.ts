@@ -49,6 +49,18 @@ test('a node the ladder gave up on outranks every symptom (v0.72.0)', () => {
   assert.equal(r.attrs.symptom, 'node-down');
 });
 
+test('a symptom whose node is off the roster is named from the registry, a summons or not (v0.82.0 review)', () => {
+  // An edge-cluster is judged from its members, so its head can be off the
+  // roster; a summons is kept through a roster blink.
+  const gone = { nodeOf: () => undefined, nameOf: (id: number) => (id === 7 ? 'Hall Outlet' : null) };
+  const name = (over: Partial<RecommendationInput>): unknown => buildRecommendation(inp({ ...gone, ...over })).attrs.node_name;
+  assert.equal(name({ symptoms: [sym('edge-cluster', 7, 2 * 3_600_000)] }), 'Hall Outlet');
+  assert.equal(name({ ap: AP([apNode(7, { gaveUp: true, attempts: 3, deadSinceMs: NOW - 3_600_000 })]) }), 'Hall Outlet');
+  assert.equal(name({ symptoms: [sym('edge-cluster', 8, 2 * 3_600_000)] }), null, 'no name known');
+  assert.equal(name({ symptoms: [sym('mesh-interference', null, 2 * 3_600_000)] }), null, 'no node');
+  assert.equal(name({ symptoms: [sym('edge-cluster', 7, 2 * 3_600_000)], nodeOf: (id) => node(id) }), 'Node 7', 'the roster\'s name first');
+});
+
 test('a summons headline says what the ladder did, never that a ping often revives it (v0.72.1)', () => {
   const down = sym('node-down', 7, 2 * 3_600_000, { severity: 'crit' });
   const gave = buildRecommendation(inp({ symptoms: [down], ap: AP([apNode(7, { deadSinceMs: NOW - 2 * 3_600_000, attempts: 3, gaveUp: true })]) }));
@@ -105,7 +117,7 @@ test('a quiet-node on a node that now reads Dead gets node-down\'s step: physica
   // A shown quiet-node stays shown while node-down arms on its node; the
   // sensor must not change its step at the hand-over.
   const dead = (id: number) => node(id, { status: NodeStatus.Dead });
-  const quiet = sym('quiet-node', 7, 2 * 3_600_000);
+  const quiet = sym('quiet-node', 7, 2 * 3_600_000, { nodeDead: true });
   const down = sym('node-down', 7, 2 * 3_600_000, { severity: 'crit' });
   const ap = AP([apNode(7, { deadSinceMs: NOW - 60_000, attempts: 1 })]);
   for (const s of [quiet, down]) {
@@ -118,10 +130,28 @@ test('a quiet-node on a node that now reads Dead gets node-down\'s step: physica
     assert.equal(idle.attrs.cost, 'safe', s.kind);
   }
   // Control: on a node that does not read Dead, the quiet card's consented ping.
-  const alive = buildRecommendation(inp({ symptoms: [quiet], ap }));
+  const alive = buildRecommendation(inp({ symptoms: [sym('quiet-node', 7, 2 * 3_600_000)], ap }));
   assert.equal(alive.state, 'action', 'not Dead: the ladder is not what is working it');
   assert.equal(alive.attrs.recommendation, 'Ping (consented reachability check)');
   assert.equal(alive.attrs.cost, 'caution');
+});
+
+test('a quiet-node takes node-down\'s step as the tick that judged it read the node, not as the live roster reads it now, so the sensor and REMEDY\'s card change together (v0.82.0 review)', () => {
+  // Round 35: the sensor read the roster, refreshed apart from the tick, and
+  // named node-down's step up to one tick before the card's narrative did.
+  const ap = AP([apNode(7, { deadSinceMs: NOW - 60_000, attempts: 1 })]);
+  const judgedAlive = buildRecommendation(inp({ symptoms: [sym('quiet-node', 7, 2 * 3_600_000)], nodeOf: (id) => node(id, { status: NodeStatus.Dead }), ap }));
+  assert.equal(judgedAlive.state, 'action', 'judged not Dead: the ladder is not the card\'s step yet');
+  assert.equal(judgedAlive.attrs.headline, 'Node is quiet — confirm reachability before assuming a fault');
+  assert.equal(judgedAlive.attrs.recommendation, 'Ping (consented reachability check)');
+  assert.equal(judgedAlive.attrs.cost, 'caution');
+  const judgedDead = sym('quiet-node', 7, 2 * 3_600_000, { nodeDead: true });
+  const working = buildRecommendation(inp({ symptoms: [judgedDead], ap }));
+  assert.equal(working.state, 'physical', 'judged Dead, roster now Alive: the ladder\'s step until the next tick');
+  const idle = buildRecommendation(inp({ symptoms: [judgedDead] }));
+  assert.equal(idle.attrs.headline, 'Node is quiet and now marked Dead — the driver proved it, a ping often revives it');
+  assert.equal(idle.attrs.recommendation, 'Ping the node');
+  assert.equal(idle.attrs.cost, 'safe');
 });
 
 test('a node-down a shown quiet-node was handed to is judged, ranked and dated from when the quiet-node began: no fall to none and no move of since at the hand-over (v0.82.0 review)', () => {

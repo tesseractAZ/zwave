@@ -1037,9 +1037,10 @@ export function createEvidenceStore(opts: EvidenceStoreOptions): EvidenceStore {
     return out;
   }
 
-  /** A bucket that witnessed nothing (no fresh obs, no events, no traffic) is
-   *  omitted on disk once it is older than SAMPLED_KEEP_MS; younger ones are
-   *  kept so the recorded half-hours of the last day survive a restart (v0.82.0). */
+  /** A bucket that witnessed something: a fresh observation, an event or
+   *  traffic. No age term: save() also keeps a bucket that witnessed nothing
+   *  while it is younger than SAMPLED_KEEP_MS, so the recorded half-hours of
+   *  the last day survive a restart (v0.82.0). */
   function bucketWorthPersisting(b: CoarseBucket): boolean {
     return (
       b.freshN > 0 || b.flaps > 0 || b.routeChanges > 0 || b.s2 > 0 || b.invalidW > 0 ||

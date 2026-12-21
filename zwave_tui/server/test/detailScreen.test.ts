@@ -971,6 +971,29 @@ test('the per-node VERIFICATION DEBT is visible on the dossier (v0.62.0)', () =>
   assert.doesNotMatch(none, /verification probe/, 'no debt ⇒ no row');
 });
 
+test('a verification debt HELD for a node the lane does not probe says so on the dossier, not that evidence is merely unconfirmed (v0.82.0 review)', () => {
+  const held = yardLines(withYard({ verifyOwedFor: () => 5, verifyHeld: () => true }), 140).join('\n');
+  assert.match(held, /5 verification probes held, not sent — the verification lane is not probing this node/, held.slice(0, 400));
+  assert.doesNotMatch(held, /probes owed — episode evidence/);
+  const one = yardLines(withYard({ verifyOwedFor: () => 1, verifyHeld: () => true }), 140).join('\n');
+  assert.match(one, /1 verification probe held, not sent/);
+  const owed = yardLines(withYard({ verifyOwedFor: () => 5, verifyHeld: () => false }), 140).join('\n');
+  assert.match(owed, /5 verification probes owed — episode evidence is not yet confirmed for this node/);
+  // A held flag with nothing owed (a held rtt-degraded confirmation) draws no row.
+  assert.doesNotMatch(yardLines(withYard({ verifyOwedFor: () => 0, verifyHeld: () => true }), 140).join('\n'), /verification probe/);
+  // The reason goes whole or not at all.
+  const want: Record<number, string> = {
+    60: '5 verification probes held, not sent',
+    80: '5 verification probes held, not sent — the lane is not probing it',
+    120: '5 verification probes held, not sent — the verification lane is not probing this node',
+  };
+  for (const cols of [60, 80, 120]) {
+    const lines = yardLines(withYard({ verifyOwedFor: () => 5, verifyHeld: () => true }), cols);
+    assert.ok(lines.every((l) => [...l].length <= cols), `${cols}: a row overflows`);
+    assert.equal(lines.find((l) => /verification probes held/.test(l))?.trim(), want[cols], `${cols}`);
+  }
+});
+
 test('the probe caveat RETIRES for a node with no pre-upgrade counts (v0.63.1)', () => {
   // Its gate was `probesAsked > 0` — inside a branch that already requires
   // exactly that — so it was unconditional, and a node first seen long after

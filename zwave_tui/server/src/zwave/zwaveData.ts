@@ -254,6 +254,39 @@ const VERIFY_SPACING_MS = 30_000;
  */
 const VERIFY_MAX_PER_TICK = 4;
 /**
+ * How long owed verification probes are kept for a node the lane will not
+ * probe at all (v0.82.0 review): one that reads Dead, is off the roster, is
+ * not an auto-ping candidate or is not ready (autoPing's `notProbed`).
+ * Through v0.81.0 the queue handed such a node's probes out one per tick and
+ * auto-ping dropped each unsent, so a five-probe burst was gone in five ticks
+ * with nothing on the air, while REMEDY called the score pending. They are
+ * now left owed, as the post-kill hold leaves them (v0.71.0), and go out if
+ * the node can be probed again first. The span counts from the first of the
+ * drains in a row that found the node unprobeable; a drain that finds it
+ * probeable (whether or not a probe goes) and a fresh booking
+ * (requestVerification, which asks about a new window) start it again. The
+ * withdrawal comes at the first drain at least this long after the span
+ * began: a gated tick reads no queue, so held probes outlast a gate, and go
+ * if the node can be probed when it opens. A held burst goes sooner when the
+ * node's last open episode closes (updateEpisodes): nothing it was booked for
+ * can use it then.
+ *
+ * Ten minutes, the episode's confirmation window, outlasts the window a
+ * confirmation burst is booked for: it is booked five minutes into the
+ * confirmation window, and its episode closes at most EPISODE_SETTLE_CAP_MS
+ * past that window's end, seven minutes after the booking at most. So a node
+ * back while that window is open still gets the burst into it. An open
+ * burst's degraded window stays open while the symptom is live, but an
+ * episode whose node reads Dead is confounded, credited to neither arm,
+ * except dead-flap's, whose before-window is its flaps, which no probe adds
+ * to. Past the span the probes are withdrawn unsent, with one Log line,
+ * rather than kept for a node that may not come back. A held rtt-degraded
+ * confirmation normally goes before that, silently, when the detector stops
+ * asking for it (requestRttConfirms): a node that sends no newer frame has
+ * its round trip leave the 10-minute lookback no later than the span ends.
+ */
+const VERIFY_HELD_MS = 10 * 60_000;
+/**
  * After an rtt-degraded confirmation probe, no other for the node until the
  * round trip it was asked about is this old (v0.78.0). It equals the
  * detector's 10-minute lookback and is inclusive at the edge, as the lookback
@@ -539,6 +572,13 @@ export interface ZwaveData {
   /** The node ids whose node-down the degraded alarm holds, judged on the
    *  engine tick that produced symptoms() (v0.80.1, nodeDownHold). */
   nodeDownHeld(): number[];
+  /** When the problem behind a node's raised node-down began, as the engine
+   *  holds its dwell, off the roster too (v0.82.0 review); null when none is
+   *  raised. */
+  nodeDownSince(nodeId: number): number | null;
+  /** A node's name: the roster's, else, for a node the data layer still holds
+   *  off the roster, its registry device's (v0.82.0 review); null otherwise. */
+  nodeName(nodeId: number): string | null;
   /** Engine enabled + graduated-baseline count (M3 Remedy empty state). */
   engineStatus(): EngineStatus;
   /** The mesh-identity decision waiting on the operator, or null (v0.64.0). */
@@ -594,6 +634,10 @@ export interface ZwaveData {
    *  `verifyOwedCount()` is the fleet total; a per-node debt is what explains
    *  a specific card's missing score. */
   verifyOwedFor(nodeId: number): number;
+  /** Whether those probes are HELD (v0.82.0 review): the last drain that
+   *  reached them found the node one auto-ping does not probe at all, so none
+   *  is being sent. */
+  verifyHeld(nodeId: number): boolean;
   /** Why the driver link is degraded, if the cause is ours to name (v0.47.0).
    *  Kept apart from `driverWsStatus()`, which is documented as prose that is
    *  consumed verbatim — state, prose and fault stay three distinct channels. */
@@ -628,8 +672,12 @@ export interface ZwaveData {
    *  used a TIME heuristic before, and it lied: a symptom clearing mid-burst
    *  makes the open→confirm pause ~180s, under the 240s threshold, so a burst
    *  BOUNDARY printed as "+180s" and read as slow spacing in an audit. */
-  /** `skip` (v0.71.0): nodes whose probes stay OWED this call, not drained. */
-  drainVerifyRequests(now?: number, skip?: (nodeId: number) => boolean): { id: number; first: boolean; confirm?: true }[];
+  /** `skip` (v0.71.0): nodes whose probes stay OWED this call, not drained.
+   *  `notProbed` (v0.82.0 review): why auto-ping will not probe a node at all
+   *  (Dead, off the roster, not an auto-ping candidate, not ready), or null.
+   *  Its probes stay owed too, HELD, and are withdrawn unsent, on the record,
+   *  at the first drain VERIFY_HELD_MS into the hold. */
+  drainVerifyRequests(now?: number, skip?: (nodeId: number) => boolean, notProbed?: (nodeId: number) => string | null): { id: number; first: boolean; confirm?: true }[];
   /** How many nodes have an outstanding verification burst (v0.37.1). */
   verifyOwedCount(): number;
   /** Record one liveness-probe outcome for the persisted reply rate (v0.37);
@@ -1031,6 +1079,17 @@ class ZwaveDataImpl implements ZwaveData {
    *  is not a swap whose state is still to drop. The load consumes the mark;
    *  an evicted id back on the roster asks for that load (refresh). */
   private readonly evictedSinceLoad = new Set<number>();
+  /** Ids back on the roster after an absence a poll saw, read not ready
+   *  (v0.82.0): another node object on the id, interviewed, such as a
+   *  replace_failed_node's replacement, which zwave-js marks alive before it
+   *  adds it. Each holds the Log keys the id had when it came back: those of
+   *  the device that left. Home Assistant files the new hardware ids only
+   *  once the node is ready, so a swap shows only at a registry load sent
+   *  while it reads ready, which lifts the mark; until then the Log does not
+   *  judge those keys (runEngine), and the replacement's Alive reading does
+   *  not log the failed device's node-down as cleared. A key the replacement
+   *  raises afresh is judged as usual. */
+  private readonly returnedUnready = new Map<number, Set<string>>();
   /** Each node's own device as of the last registry load that listed one
    *  (v0.79.5): the device the held state belongs to, by device id and
    *  hardware id, tagged with the home id its identifier names. A record of
@@ -1195,7 +1254,9 @@ class ZwaveDataImpl implements ZwaveData {
    * (write actions, boot window, rebuild, storm) so nothing here can probe a
    * mesh auto-ping itself would have left alone.
    */
-  private readonly verifyOwed = new Map<number, { left: number; nextAt: number; confirm?: true; frameAt?: number }>();
+  /** `heldAt` (v0.82.0 review): the first tick the probes were held back for
+   *  a node the lane does not probe at all — see VERIFY_HELD_MS. */
+  private readonly verifyOwed = new Map<number, { left: number; nextAt: number; confirm?: true; frameAt?: number; heldAt?: number }>();
   /** The round trip each node's last handed-out rtt-degraded confirmation was
    *  asked about (v0.78.0): its time, which the cooldown runs from. */
   private readonly rttConfirmAt = new Map<number, number>();
@@ -1228,8 +1289,9 @@ class ZwaveDataImpl implements ZwaveData {
   private readonly autonomy: AutonomyPause;
   private outcomesFlushTimer: ReturnType<typeof setInterval> | null = null;
   private baselineFlushTimer: ReturnType<typeof setInterval> | null = null;
-  /** M6 interference view, memoized on the sample cadence (heavy coarse fold). */
-  private lastInterference: { at: number; view: InterferenceView } | null = null;
+  /** M6 interference view, memoized on the sample cadence (heavy coarse fold),
+   *  and the symptom list it was built from: a tick replaces that list. */
+  private lastInterference: { at: number; symptoms: Symptom[]; view: InterferenceView } | null = null;
   /** Controller home_id from the last poll — a change means a different Z-Wave
    *  network (stick swap / different NVM backup), so node-keyed caches alias. */
   private lastHomeId: number | null = null;
@@ -1849,7 +1911,8 @@ class ZwaveDataImpl implements ZwaveData {
     // whose RTT average is over the line (v0.78.0).
     const suspects = new Map<number, { t: number; raw: number | null }>();
     const rttOver = new Set<number>();
-    // Matured held keys the detector dropped unjudged this tick (v0.82.0 review).
+    // Matured held keys the detector dropped this tick with no verdict, neither
+    // seen to end nor shown again (heldExpired, v0.82.0 review).
     const expired = new Set<string>();
     // Shown keys another kind on the same node took over this tick (v0.82.0 review).
     const handed = new Map<string, SymptomKind>();
@@ -1938,29 +2001,43 @@ class ZwaveDataImpl implements ZwaveData {
       ev.save();
     }
     this.requestRttConfirms(suspects, now);
-    // Held through a dark lane (v0.76.0), or under a larger event (v0.82.0
-    // review): live for the log and the episodes.
+    // Held while it cannot be judged (s2-desync through a dark lane, v0.76.0;
+    // missed-replies, v0.82.0), under a larger event, or an edge cluster with
+    // its head off the roster (v0.82.0 review): live for the log and the
+    // episodes.
     const held = heldSymptoms(this.symptomState);
     // Log NEW symptoms once (source 'net', kind 'symptom'); prune resolved keys.
     // A node off the roster is not judged at all, so its logged symptoms are
     // kept, not cleared: none ended (v0.82.0 review: an excluded node, a
     // roster blink and a replace_failed_node gap each logged "cleared"). Its
     // eviction drops them silently, as a device swap does. An edge cluster is
-    // judged on its members, which are on the roster: the detector keeps an
-    // off-roster head's dwell only while they still make a quorum through it,
-    // so the Log follows the detector and logs the end when it drops the key.
+    // judged on its members, which are on the roster: the detector holds an
+    // off-roster head's cluster while they still make a quorum (it is among
+    // `held` then) and drops the key when they do not, so the Log follows the
+    // detector alone and logs the end when it drops the key.
+    // Nor are the keys an id had logged when it came back on the roster
+    // interviewed (returnedUnready, v0.82.0): a replacement reads Alive
+    // before the load that shows it a swap. A key it raises afresh is judged.
     const unjudged = new Set(held.map((h) => h.key));
     const onRoster = new Set(this.lastNodes.map((n) => n.nodeId));
-    for (const [k, was] of this.loggedSymptomKeys) {
-      if (was.nodeId == null || onRoster.has(was.nodeId)) continue;
-      if (was.kind === 'edge-cluster' && !this.symptomState.has(k)) continue;
-      unjudged.add(k);
-    }
+    const notJudged = (k: string, nodeId: number | null, kind: SymptomKind): boolean => {
+      if (nodeId == null || (onRoster.has(nodeId) && !this.returnedUnready.get(nodeId)?.has(k))) return false;
+      if (kind === 'edge-cluster') return false;
+      // A hold that ran out, or a hand-over, is reported on a judged tick.
+      return !expired.has(k) && !handed.has(k);
+    };
+    for (const [k, was] of this.loggedSymptomKeys) if (notJudged(k, was.nodeId, was.kind)) unjudged.add(k);
     const { next, events } = diffSymptomLog(this.loggedSymptomKeys, symptoms, unjudged, expired, handed);
     this.loggedSymptomKeys = next;
     for (const e of events) this.pushEvent('net', e.severity, 'symptom', e.nodeId, e.text);
     // M5: advance the outcome ledger's episode lifecycle off the same signal.
-    this.updateEpisodes(symptoms, now, held);
+    // The ledger follows the Log (v0.82.0 review): an open episode whose symptom
+    // is not judged this tick goes on, held. It entered its confirmation window
+    // as if the symptom had ended, while the Log kept it. One already confirming
+    // had ended on a judged tick, so its window runs on.
+    const waiting = (this.outcomes?.openEpisodes() ?? [])
+      .filter((ep) => !this.pendingResolve.has(ep.key) && notJudged(ep.key, ep.nodeId, ep.kind));
+    this.updateEpisodes(symptoms, now, [...held, ...waiting]);
     // Consumed by the confound guard inside updateEpisodes; one pass only.
     this.flapsThisTick.clear();
     this.measurementReroutes.clear();
@@ -2037,7 +2114,11 @@ class ZwaveDataImpl implements ZwaveData {
     if (meshRebuilding) this.meshRebuildUntil = Infinity;
     else if (this.meshRebuildUntil === Infinity) this.meshRebuildUntil = now;
     else if (this.meshRebuildUntil != null && now - this.meshRebuildUntil > OPS_KEEP_MS) this.meshRebuildUntil = null;
-    const { toOpen, toResolve } = planEpisodeLifecycle([...symptoms, ...held.map((h) => ({ nodeId: h.nodeId, kind: h.kind, held: true }))], oc.openEpisodes(), this.pendingResolve, now, CONFIRM_MS,
+    // A member's card under an edge cluster held with its head off the roster
+    // goes as held (v0.82.0 review): the cluster's episode, held open, is the
+    // experiment for it, as it is for a subsumed one.
+    const live = symptoms.map((s) => (s.heldUnder != null ? { ...s, held: true } : s));
+    const { toOpen, toResolve } = planEpisodeLifecycle([...live, ...held.map((h) => ({ nodeId: h.nodeId, kind: h.kind, held: true }))], oc.openEpisodes(), this.pendingResolve, now, CONFIRM_MS,
       (nodeId) => this.holdRelease(nodeId, now), (nodeId) => this.probeSettleAt(nodeId));
     // Capture the degraded before-window at onset and the settled after-window
     // at resolution (well past the transition, thanks to the confirm window).
@@ -2212,6 +2293,19 @@ class ZwaveDataImpl implements ZwaveData {
           `${ep.kind} closed ${ep.verdict}${sub}${ep.action ? ` after ${ep.action.kind} (${ep.action.origin ?? 'you'})` : ' (no action)'}` +
           (ep.killedAfter ? ` (went Dead ≤${KILLED_AFTER_MS / 60_000}m after it)` : ''));
       }
+    }
+    // A burst HELD for a node auto-ping does not probe goes when the node's
+    // last open episode closes (v0.82.0 review): nothing it was booked for can
+    // use it, and sent once the node could be probed again it was logged as
+    // episode evidence for an episode already scored. One the refresh trial's
+    // open decision on the node may still measure stays, bounded by
+    // VERIFY_HELD_MS; one not held is left to finish, as before.
+    for (const id of new Set(toResolve.map((r) => r.nodeId))) {
+      const st = id == null ? undefined : this.verifyOwed.get(id);
+      if (id == null || st?.heldAt == null || st.confirm) continue;
+      if (oc.openEpisodes().some((ep) => ep.nodeId === id)) continue;
+      if (this.trial?.view(now).open?.nodeId === id) continue;
+      this.withdrawHeldVerification(id, st, 'its last open episode closed', Math.max(0, now - st.heldAt));
     }
     // The AFTER-window burst, timed to land inside the window it fills (v0.36.3).
     //
@@ -2481,6 +2575,10 @@ class ZwaveDataImpl implements ZwaveData {
     return st == null || st.confirm ? 0 : st.left;
   }
 
+  verifyHeld(nodeId: number): boolean {
+    return this.verifyOwed.get(nodeId)?.heldAt != null;
+  }
+
   /** The sweep's OWN candidate predicate, published (v0.47.0) — imported, never
    *  re-derived, so a screen's notion of "probeable" cannot drift from the
    *  lane that actually does the probing. */
@@ -2663,6 +2761,8 @@ class ZwaveDataImpl implements ZwaveData {
     // debt is never paid, and REMEDY and DETAIL would call the score pending.
     if (this.autoPingSnapshotFn == null) return false;
     const cur = this.verifyOwed.get(nodeId);
+    // A new entry, so no `heldAt` (v0.82.0 review): a booking asks about a new
+    // window, and starts VERIFY_HELD_MS afresh for a node not probed now.
     this.verifyOwed.set(nodeId, {
       left: Math.max(cur?.left ?? 0, probes),
       nextAt: cur?.nextAt ?? 0,
@@ -2740,12 +2840,25 @@ class ZwaveDataImpl implements ZwaveData {
    * than three packets in one second (which would be one observation's worth
    * of information and three times the airtime).
    */
-  drainVerifyRequests(now = Date.now(), skip?: (nodeId: number) => boolean): { id: number; first: boolean; confirm?: true }[] {
+  drainVerifyRequests(now = Date.now(), skip?: (nodeId: number) => boolean, notProbed?: (nodeId: number) => string | null): { id: number; first: boolean; confirm?: true }[] {
     const due: number[] = [];
     const confirms: number[] = [];
     for (const [id, st] of this.verifyOwed) {
       if (st.left <= 0) { this.verifyOwed.delete(id); continue; }
       if (now < st.nextAt) continue;
+      // A node auto-ping will not probe at all (v0.82.0 review): left OWED, as
+      // a held one is below, and withdrawn unsent at the first drain
+      // VERIFY_HELD_MS into the hold (sooner when the node's last open episode
+      // closes, updateEpisodes). Through v0.81.0 a Dead node's burst was
+      // handed out here and dropped by the runner's filter, one probe a tick,
+      // none of them sent.
+      const why = notProbed?.(id) ?? null;
+      if (why != null) {
+        st.heldAt ??= now;
+        if (now - st.heldAt >= VERIFY_HELD_MS) this.withdrawHeldVerification(id, st, why, now - st.heldAt);
+        continue;
+      }
+      delete st.heldAt;
       // Held by the runner (v0.71.0): left OWED, not handed out — handing it
       // out would spend the burst on a probe the runner will not send.
       if (skip?.(id)) continue;
@@ -2781,6 +2894,24 @@ class ZwaveDataImpl implements ZwaveData {
   }
 
   /**
+   * Withdraw held probes for a node auto-ping will not probe (v0.82.0 review),
+   * on the record: the ring and the add-on log. The line names what was owed,
+   * how long none of it was sent, and why it goes now: the node's state at a
+   * drain VERIFY_HELD_MS into the span (nothing about earlier in the span),
+   * or its last open episode closing. The verb comes before the counts: the
+   * Log list row keeps about 45 columns of text at 80.
+   */
+  private withdrawHeldVerification(id: number, st: { left: number; confirm?: true }, why: string, heldMs: number): void {
+    this.verifyOwed.delete(id);
+    const m = Math.round(heldMs / 60_000);
+    const text = st.confirm
+      ? `auto-ping: node ${id} confirmation withdrawn unsent — rtt-degraded probe not sent in ${m}m; ${why}`
+      : `auto-ping: node ${id} burst withdrawn unsent — ${st.left} verification probe${st.left === 1 ? '' : 's'} owed, none sent in ${m}m; ${why}`;
+    this.log(text);
+    this.logEngineAction('info', id, text);
+  }
+
+  /**
    * Fold a freshly-probed node's improved evidence into its OPEN episodes'
    * before-window (v0.36) — the point of the probes at episode open.
    */
@@ -2809,9 +2940,11 @@ class ZwaveDataImpl implements ZwaveData {
   baselineHold(nodeId: number): 'symptomatic' | 'held' | 'arming' | 'rtt-over-line' | null {
     if (!this.baselines) return null;
     if (this.lastQuarantineSym.has(nodeId)) return 'symptomatic';
-    // A held symptom (matured, kept live while it cannot be judged) holds the
-    // baseline as arming does, but nothing is arming (v0.82.0 review). One
-    // shown on a carried tick while still flagged held is symptomatic above.
+    // A held symptom (matured, kept live but not shown while it cannot be
+    // judged or while a larger event owns the cause, as an edge cluster's head
+    // under a mesh or controller event) holds the baseline as arming does, but
+    // nothing is arming (v0.82.0 review). One shown on a carried tick while
+    // still flagged held is symptomatic above.
     if (this.lastQuarantineHeld.has(nodeId)) return 'held';
     if (this.lastQuarantineArm.has(nodeId)) return 'arming';
     // The RTT average is over the line with no breach started (v0.78.0).
@@ -2891,12 +3024,36 @@ class ZwaveDataImpl implements ZwaveData {
     return this.lastNodeDownHeld;
   }
 
+  /** When the problem behind a node's RAISED node-down began (v0.82.0
+   *  review): the start of the shown quiet-node handed to it, else its own
+   *  dwell start, as `problemSinceMs ?? sinceMs` of the symptom reads. Read
+   *  from the dwell, which the engine keeps while the node is off the roster
+   *  and does not judge it, so Home Assistant's recommendation dates a summons
+   *  kept through a roster blink as it did before the blink. */
+  nodeDownSince(nodeId: number): number | null {
+    const e = this.symptomState.get(`${nodeId}:node-down`);
+    return e?.latched === true ? (e.handedSince ?? e.since) : null;
+  }
+
+  /** A node's name (v0.82.0 review): the roster's; for a node off the roster
+   *  that the data layer still holds (not yet evicted), the name the roster
+   *  gave it, from its registry device, as buildNode does; else null. */
+  nodeName(nodeId: number): string | null {
+    const on = this.lastNodes.find((n) => n.nodeId === nodeId);
+    if (on != null) return on.name;
+    if (!this.prevStatus.has(nodeId)) return null;
+    return this.deviceByNodeId.get(nodeId)?.name ?? `Node ${nodeId}`;
+  }
+
   /** M6 interference view — memoized on the ~10s sample cadence. The diurnal
    *  aggregation folds every node's coarse buckets (~26k), so it must NOT run
-   *  per render frame (the screen redraws at 1 Hz). */
+   *  per render frame (the screen redraws at 1 Hz). Keyed on the tick's
+   *  symptom list too (v0.82.0 review): a view built before a tick was served
+   *  after it for up to 10 s, so a frame drawn just before the tick read
+   *  "✓ No correlated mesh degradation." beside what that tick raised. */
   interference(): InterferenceView {
     const now = Date.now();
-    if (this.lastInterference && now - this.lastInterference.at < 10_000) return this.lastInterference.view;
+    if (this.lastInterference && this.lastInterference.symptoms === this.lastSymptoms && now - this.lastInterference.at < 10_000) return this.lastInterference.view;
     const bgChannels =
       this.driverBgRssi && now - this.driverBgRssi.at <= 90_000 && this.driverHomeOk()
         ? this.driverBgRssi.channels
@@ -2911,8 +3068,10 @@ class ZwaveDataImpl implements ZwaveData {
     }
     const controllerSamples = this.evidenceStore ? this.evidenceStore.controllerSamples() : [];
     const controllerCoarse = this.evidenceStore ? this.evidenceStore.controllerCoarse() : [];
-    const view = computeInterference({ now, bgChannels, controllerSamples, controllerCoarse, coarseByNode, symptoms: this.lastSymptoms });
-    this.lastInterference = { at: now, view };
+    // The tick's held keys, as its symptoms: both are set by the same pass.
+    const heldMesh = heldSymptoms(this.symptomState).some((h) => h.nodeId == null && h.kind === 'mesh-interference');
+    const view = computeInterference({ now, bgChannels, controllerSamples, controllerCoarse, coarseByNode, symptoms: this.lastSymptoms, heldMesh });
+    this.lastInterference = { at: now, symptoms: this.lastSymptoms, view };
     return view;
   }
 
@@ -2941,8 +3100,9 @@ class ZwaveDataImpl implements ZwaveData {
    */
   resolveIdentityDecision(choice: IdentityChoice): boolean {
     if (!this.pendingIdentity()) return false;
-    // Every answer replaces the ledger's open episodes: the refresh trial's
-    // open decision cannot be scored across it (v0.75.0 review).
+    // An answer can change the ledger under the refresh trial's open decision
+    // (a fresh start discards its open episodes, keep and resume reload its
+    // learning), so no decision is scored across one (v0.75.0 review).
     this.trial?.dropOpen(null, 'mesh identity decision', Date.now());
     // …and any answer forgets the episodes' dwell starts (v0.78.0): a fresh
     // start discards the episodes, so a live symptom re-opening is a first
@@ -2950,7 +3110,24 @@ class ZwaveDataImpl implements ZwaveData {
     // open too, erring toward confounding.
     this.episodeDwellStart.clear();
     let ok = true;
-    if (this.outcomes && !this.outcomes.resolveIdentity(choice)) ok = false;
+    if (this.outcomes) {
+      if (!this.outcomes.resolveIdentity(choice)) ok = false;
+      // The ledger's fresh start reset() the episodes opened while the
+      // question waited (v0.82.0 review), so what they were owed goes too:
+      // their confirmation timers (confirmBurstSent follows at the next
+      // engine tick) and every burst still owed (theirs, or the refresh
+      // trial's, whose decision went above). It follows the ledger's own
+      // answer, not `ok`: a store refusing below leaves the episodes gone all
+      // the same. An rtt-degraded confirmation serves no episode and asks
+      // about this network's round trip, so it stays. Keep and resume leave
+      // those episodes open, and what they are owed. Through 0.81.0 a fresh
+      // start kept it all: an episode confirming its end was still sent its
+      // confirmation burst, and its key stayed confirming.
+      else if (choice === 'fresh') {
+        this.pendingResolve.clear();
+        for (const [id, st] of this.verifyOwed) if (!st.confirm) this.verifyOwed.delete(id);
+      }
+    }
     if (this.baselines && !this.baselines.resolveIdentity(choice)) ok = false;
     if (this.historyStore && !this.historyStore.resolveIdentity(choice)) ok = false;
     // Keep and resume reload the ledger, and a pre-v0.64.6 one has its
@@ -3393,19 +3570,24 @@ class ZwaveDataImpl implements ZwaveData {
     // evidence must be EVICTED — node-id reuse would otherwise merge two
     // physical devices' histories and pre-satisfy the ghost detector's
     // coverage precondition. 5-min dwell rides out transient roster glitches.
-    // replace_failed_node does not reach the eviction. The id is off the
-    // roster only between the failed node's removal and the new node's
-    // addition (zwave-js-server-python drops the id at "node removed" and
-    // adds it back at "node added"): for an S0 or S2 replacement that spans
-    // the security bootstrap, and for one without security it can fall
-    // between two polls (zwave-js Controller.ts; that the bootstrap ends well
-    // inside the dwell is inferred). The first poll that misses the id marks
-    // its feeds suspect (v0.79.6, below). A replacement that HA registers as
-    // another device is caught at a registry load
-    // instead (forgetSwappedDevice), which the roster asks for below, while
-    // the add-on keeps running: an add-on restart before that load leaves
-    // nothing to compare against. One HA keeps as the same device keeps the
-    // failed device's state.
+    // replace_failed_node takes the id off the roster too, between the
+    // failed node's removal and the new node's addition: zwave-js emits
+    // "node removed" (reason Replaced) and deletes the node, then assigns the
+    // new one its SUC return routes and runs the security bootstrap before
+    // it emits "node added" (Controller.ts replaceFailedNodeTask), and
+    // network_status lists zwave-js-server-python's controller.nodes, which
+    // drops the id at the one and adds it back at the other. Without security,
+    // or with a quick S0 bootstrap, the gap can fall between two polls; an S2
+    // bootstrap waits up to 240 s (TAI1) for the grant and up to 240 s (TAI2)
+    // for the PIN, so its gap can outlast the dwell, and is then evicted here
+    // like a departure. The first poll that misses
+    // the id marks its feeds suspect (v0.79.6, below), and the replacement
+    // comes back Alive and not ready (returnedUnready). A replacement that HA
+    // registers as another device is caught at the registry load sent once it
+    // reads ready (forgetSwappedDevice), which the roster asks for below,
+    // while the add-on keeps running: an add-on restart before that load
+    // leaves nothing to compare against. One HA keeps as the same device
+    // keeps the failed device's state unless the gap was evicted.
     {
       const present = new Set(nodes.map((n) => n.nodeId));
       const now = Date.now();
@@ -3486,6 +3668,13 @@ class ZwaveDataImpl implements ZwaveData {
       }
       for (const id of [...this.prevStatus.keys()]) {
         if (present.has(id)) {
+          // Back after an absence, read not ready: another node object,
+          // interviewed (v0.82.0). Its ready was set above. The keys logged
+          // now are those of the device that left; a later return keeps them.
+          if (this.missingSince.has(id) && this.prevReady.get(id) !== true && !this.returnedUnready.has(id)) {
+            const keys = [...this.loggedSymptomKeys.keys()].filter((k) => k.startsWith(`${id}:`));
+            if (keys.length > 0) this.returnedUnready.set(id, new Set(keys));
+          }
           this.missingSince.delete(id);
           continue;
         }
@@ -3514,8 +3703,9 @@ class ZwaveDataImpl implements ZwaveData {
           // removal issued from THIS TUI. A node excluded or removed from HA's
           // own UI arrives here with its learned normals still keyed to the id
           // — and a re-include on that id is different hardware measured
-          // against a dead device's yardstick. (replace_failed_node never
-          // arrives here: see forgetSwappedDevice.)
+          // against a dead device's yardstick. (replace_failed_node arrives
+          // here only when its gap outlasts the dwell; otherwise see
+          // forgetSwappedDevice.)
           // Idempotent with the hook; the 5-minute dwell above is what makes
           // this safe against a transient roster glitch wiping weeks of
           // learning.
@@ -3572,6 +3762,7 @@ class ZwaveDataImpl implements ZwaveData {
           this.prevStatus.delete(id);
           this.prevReady.delete(id);
           this.missingSince.delete(id);
+          this.returnedUnready.delete(id);
           this.driverLastSeen.delete(id);
           this.driverListening.delete(id);
           this.driverDeclared.delete(id);
@@ -3619,11 +3810,15 @@ class ZwaveDataImpl implements ZwaveData {
     // cleared. Not while the home id is changing (the branch below starts the
     // records afresh and asks for its own load) or not yet bound (the first
     // poll of a run that succeeds; the run's own load came before it, perhaps
-    // before failed polls): then the next poll's load serves it. Limit: a
-    // replacement that reads Alive while still interviewing, before its ready
-    // change, is read by the engine before Home Assistant lists its hardware
-    // ids (inferred: that zwave-js reports Alive during an interview was not
-    // checked).
+    // before failed polls): then the next poll's load serves it. Limit:
+    // zwave-js marks a replacement alive before it adds it (Controller.ts),
+    // so one whose interview spans an engine tick is read Alive before Home
+    // Assistant lists its hardware ids, and a node-down raised for the failed
+    // device ends then. The Log does not judge what it had logged for the id
+    // meanwhile when a poll saw the id off the roster (returnedUnready); one
+    // whose gap falls between two polls (no security, or a quick S0
+    // bootstrap) is judged at once, and its failed device's node-down is
+    // logged as cleared.
     if (!this.registriesLoaded && this.lastHomeId != null && ctrl.home_id === this.lastHomeId) {
       await this.ensureRegistries();
       // A fetch that was already out when the ask was made does not serve it.
@@ -3704,8 +3899,15 @@ class ZwaveDataImpl implements ZwaveData {
         this.measurementRerouteAt.clear();
         this.episodeDwellStart.clear();
         this.rttConfirmAt.clear();
-        // An owed confirmation asks about the old network's round trip.
-        for (const [id, st] of this.verifyOwed) if (st.confirm) this.verifyOwed.delete(id);
+        // Every owed probe is the old network's (v0.82.0 review): a
+        // confirmation asks about one of its round trips, and a burst serves
+        // one of its episodes or the refresh trial's decision, both discarded
+        // here. Through 0.81.0 only the confirmations went, and a burst still
+        // owed was sent to any node on the same id on the new network (with
+        // none there, it was handed out unsent).
+        // (confirmBurstSent follows pendingResolve, cleared below: the next
+        // engine tick drops every key not confirming.)
+        this.verifyOwed.clear();
         this.measurementSent.clear();
         this.lastProbeAt.clear();
         this.plannedProbeAt.clear();
@@ -3718,6 +3920,7 @@ class ZwaveDataImpl implements ZwaveData {
         this.countedStatus.clear();
         this.prevSampleSig.clear();
         this.missingSince.clear();
+        this.returnedUnready.clear();
         // The controller cache belongs to the OLD network — post-reset samples
         // must not be recorded from its counters (review).
         this.ctrlStats = null;
@@ -3770,8 +3973,9 @@ class ZwaveDataImpl implements ZwaveData {
         this.driverWs?.stop();
         this.driverWs?.start();
         // Every node of the old network goes from auto-ping too (v0.82.0): an
-        // id absent from the new roster would keep its summons for the
-        // runner's roster dwell, and one on both names another device.
+        // id absent from the new roster would keep its summons, since
+        // auto-ping keeps a node off the roster until it is handed over, and
+        // one on both names another device.
         for (const id of this.prevStatus.keys()) this.departedNodes.add(id);
         this.removedNodes.clear();
         this.prevStatus.clear(); // else the first poll logs spurious status transitions
@@ -3832,11 +4036,16 @@ class ZwaveDataImpl implements ZwaveData {
   private async fetchRegistries(): Promise<void> {
     const asks = this.registryAsks;
     this.failSeqAtLoad = this.failSeq;
+    // The ids read ready when the list is asked for (v0.82.0): Home Assistant
+    // has filed their interviewed hardware ids by then.
+    const readyAtSend = [...this.returnedUnready.keys()].filter((id) => this.prevReady.get(id) === true);
     const [devices, entities] = await Promise.all([
       this.client.send<RawDevice[]>({ type: 'config/device_registry/list' }),
       this.client.send<RawEntity[]>({ type: 'config/entity_registry/list' }),
     ]);
     this.buildRegistryMaps(devices ?? [], entities ?? []);
+    // Their swap, if any, was acted on above: the Log judges them again.
+    for (const id of readyAtSend) this.returnedUnready.delete(id);
     // An ask made while this fetch was out is still owed (v0.79.5).
     this.registriesLoaded = this.registryAsks === asks;
     this.log(`registry join: ${this.deviceByNodeId.size} z-wave nodes, ${this.entityCount} entities`);
@@ -4103,18 +4312,19 @@ class ZwaveDataImpl implements ZwaveData {
 
   /** A node's own device changed in Home Assistant (v0.79.5): drop what
    *  belongs to the old device — its dwells (a raised node-down included),
-   *  evidence, baselines, readings, sparklines, open episodes and the refresh
-   *  trial's open decision. Its symptoms did not end, so none is logged as
-   *  cleared. What the roster, the driver link and the probes hold for the id
-   *  is kept: it describes the device on the id now. The node's statistics
-   *  and status subscriptions are re-subscribed (v0.79.6, rearmNodeFeeds):
-   *  Home Assistant bound them to the node object it resolved when they were
-   *  made, and a node replaced or included is another node object there, so
-   *  they heard nothing from the new device. A node whose interview misread
-   *  its hardware ids is the same node object, and is re-subscribed all the
-   *  same. The old device's state is dropped at the
-   *  load that shows the change, so what the new device built before that
-   *  load goes too: the roster asks for one when the node becomes ready
+   *  evidence, baselines, readings, sparklines, open episodes and owed
+   *  verification probes (v0.82.0 review), and the refresh trial's open
+   *  decision. Its symptoms did not end, so none is logged as cleared. What
+   *  the roster, the driver link and the stamps of the probes already sent or
+   *  planned hold for the id is kept: it describes the device on the id now.
+   *  The node's statistics and status subscriptions are re-subscribed
+   *  (v0.79.6, rearmNodeFeeds): Home Assistant bound them to the node object
+   *  it resolved when they were made, and a node replaced or included is
+   *  another node object there, so they heard nothing from the new device. A
+   *  node whose interview misread its hardware ids is the same node object,
+   *  and is re-subscribed all the same. The old device's state is dropped at
+   *  the load that shows the change, so what the new device built before
+   *  that load goes too: the roster asks for one when the node becomes ready
    *  (refresh). The change is one of:
    *  - a replacement by another product: HA files the node under a new
    *    device and strips the old one to an orphan;
@@ -4817,12 +5027,13 @@ class ZwaveDataImpl implements ZwaveData {
   }
 
   /** The nodes handed over as gone since the last call (v0.82.0). Auto-ping
-   *  keeps a node off the roster for its own dwell (ROSTER_DEPART_MS), so a
-   *  roster blink costs it nothing; these tell it sooner, and on the roster
-   *  too: the eviction (a device included on the freed id within the runner's
-   *  dwell would inherit the old one's miss count), a swap (the replacement),
-   *  a home-id change (every node of the old network) and the operator's own
-   *  removal (its summons, read in Home Assistant, would last to the eviction). */
+   *  keeps a node off the roster until it is handed over here, so a roster
+   *  blink costs it nothing, and a hand-over missed would keep its summons
+   *  until the id returned. They are the eviction (a device included on the
+   *  freed id would inherit the old one's miss count), a swap (the
+   *  replacement), a home-id change (every node of the old network) and the
+   *  operator's own removal (its summons, read in Home Assistant, would last to
+   *  the eviction), on the roster or off it. */
   drainDepartedNodes(): number[] {
     const out = [...this.departedNodes];
     this.departedNodes.clear();
@@ -5800,10 +6011,13 @@ const SEV_ORDER: Record<Severity, number> = { watch: 0, warn: 1, crit: 2 };
 export function diffSymptomLog(
   prev: ReadonlyMap<string, LoggedSymptom>,
   live: readonly Symptom[],
-  /** Keys held through a dark lane (v0.76.0): kept as logged, never "cleared". */
+  /** Keys kept as logged, never "cleared": the held symptoms (heldSymptoms:
+   *  s2-desync through a dark lane, v0.76.0; missed-replies, a held
+   *  edge-cluster head, a held mesh-interference, v0.82.0) and the logged keys
+   *  of a node off the roster (v0.82.0 review). */
   held: ReadonlySet<string> = new Set(),
-  /** Matured held keys dropped unjudged this tick (v0.82.0 review): withdrawn,
-   *  not "cleared", since nothing saw them end. */
+  /** Matured held keys dropped this tick with no verdict, neither seen to end
+   *  nor shown again (heldExpired, v0.82.0 review): withdrawn, not "cleared". */
   withdrawn: ReadonlySet<string> = new Set(),
   /** Shown keys another kind on the same node took over this tick, each with
    *  that kind (v0.82.0 review: a quiet-node at node-down's raise): handed

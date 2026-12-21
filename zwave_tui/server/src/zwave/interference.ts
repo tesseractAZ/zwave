@@ -40,6 +40,10 @@ export interface InterferenceInput {
   coarseByNode: Map<number, CoarseBucket[]>;
   /** Live symptoms — the correlated-degradation state + degraded-node count. */
   symptoms: Symptom[];
+  /** A shown mesh-interference HELD under controller-degraded (v0.82.0
+   *  review): live, its breadth still over the release line, but not among
+   *  `symptoms`. Absent reads as false. */
+  heldMesh?: boolean;
 }
 
 const HOURS = 24;
@@ -179,14 +183,24 @@ export function computeInterference(input: InterferenceInput): InterferenceView 
   const degradedNodes = new Set(
     input.symptoms.filter((s) => s.nodeId != null && s.kind !== 'controller-degraded' && s.kind !== 'edge-cluster').map((s) => s.nodeId),
   ).size;
+  // HELD (v0.82.0 review): a shown mesh event whose breadth goes on while
+  // controller-degraded is raised is not emitted, so it is not in `symptoms`;
+  // read from them alone it drew the green all-clear, or "not correlated",
+  // while the engine kept it live and its episode open. Its narrative states
+  // the ladder's rank and claims no cause: the held event may be the flooding
+  // variant, whose own text names that traffic as the likely cause.
+  const held = mesh == null && input.heldMesh === true;
   const correlated = {
     active: mesh != null,
+    held,
     degradedNodes,
     narrative: mesh
       ? mesh.narrative
-      : degradedNodes > 0
-        ? `${degradedNodes} node${degradedNodes === 1 ? '' : 's'} degraded, but not correlated into a mesh event.`
-        : 'No correlated mesh degradation.',
+      : held
+        ? 'Many nodes are still degraded together, but controller-degraded is raised and outranks a mesh event, so the mesh event is held — live, but not among the shown symptoms.'
+        : degradedNodes > 0
+          ? `${degradedNodes} node${degradedNodes === 1 ? '' : 's'} degraded, but not correlated into a mesh event.`
+          : 'No correlated mesh degradation.',
   };
 
   return {

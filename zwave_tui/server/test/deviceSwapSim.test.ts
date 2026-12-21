@@ -111,9 +111,13 @@ class Zwave {
     this.nodes.get(n)!.status = status;
     this.ready(n);
   }
-  /** Node added, its interview still running (ready false, Unknown). */
-  addPending(n: number): void {
-    this.nodes.set(n, { p: null, ready: false, status: 0 });
+  /** Node added, its interview still running (ready false, Unknown unless
+   *  `status` says otherwise). zwave-js marks a node alive before it emits
+   *  "node added" (Controller.ts, `newNode.markAsAlive()` in the inclusion and
+   *  the replace tasks), so a replacement as the roster reads it is
+   *  `addPending(n, 4)` (v0.82.0). */
+  addPending(n: number, status = 0): void {
+    this.nodes.set(n, { p: null, ready: false, status });
     this.register(n);
   }
   interview(n: number, p: string, status = 4): void {
@@ -381,6 +385,374 @@ test('registry loads (v0.82.0 review): an engine tick while a replaced node is o
     assert.equal(r.swaps(60), 1, 'fixture guard: the swap is acted on');
     assert.equal(r.tick(60), false, 'the failed device\'s node-down is not carried onto the replacement');
     assert.equal(r.cleared(60), false, 'nor logged as cleared after the swap');
+  });
+});
+
+/* ── v0.82.0: the gap of a replace, as zwave-js and Home Assistant run it ────
+ * zwave-js emits "node removed" (reason Replaced) and deletes the failed
+ * node, marks the new one alive, assigns its SUC return routes and runs the
+ * security bootstrap, then emits "node added" (Controller.ts
+ * replaceFailedNodeTask); zwave-js-server-python drops the id from
+ * controller.nodes at the one and adds it back at the other, and
+ * network_status lists controller.nodes (zwave_js api.py). Home Assistant
+ * keeps the failed node's device at a Replaced removal and files the new
+ * hardware ids when the replacement becomes ready. */
+
+/** A logged line about node `n` (newest last), as the Log shows it. */
+const logOf = (r: Run, n: number) => r.zd.events().filter((e) => e.nodeId === n || e.text.startsWith(`node ${n}'s`) || e.text.startsWith(`node ${n} `))
+  .reverse().map((e) => (/^node-down: /.test(e.text) ? 'node-down onset' : e.text.replace(/^Dev [^ ]+ → /, 'status → ')));
+
+test('registry loads (v0.82.0): a replacement comes back Alive and not ready, and the Log judges nothing of the id until the load sent at its ready shows the swap — the failed device\'s node-down is never logged as cleared, though its dwell ends at the Alive reading', async () => {
+  const s = baseSim();
+  await withSim(s, async (r) => {
+    raise(r, 60);
+    s.zw.removeNode(60, 'replaced');
+    await r.poll();
+    assert.ok(!r.zd.snapshot().some((x) => x.nodeId === 60), 'fixture guard: off the roster in the gap');
+    r.tick(60);
+    s.zw.addPending(60, 4);
+    const n = r.joins();
+    await r.poll();
+    const back = r.zd.snapshot().find((x) => x.nodeId === 60)!;
+    assert.deepEqual([back.status, back.ready, r.joins() - n], [4, false, 0], 'fixture guard: back Alive, interviewed, and no load asked');
+    assert.equal(r.tick(60), false, 'fixture guard: the dwell ended at the Alive reading');
+    assert.equal(r.cleared(60), false, 'the Log does not judge the id while it is interviewed');
+    r.tick(60);
+    s.zw.interview(60, P3, 4);
+    await r.poll();
+    assert.equal(r.swaps(60), 1, 'fixture guard: the load sent at its ready shows the swap');
+    r.tick(60);
+    assert.deepEqual(logOf(r, 60), ['node-down onset', 'status → alive', 'node 60\'s device changed in Home Assistant — its baselines + evidence discarded'],
+      'through the gap and the interview: no "node-down cleared"');
+  });
+});
+
+test('registry loads (v0.82.0): a replacement by the same product is judged once the load sent at its ready has run — the same device to Home Assistant, so its revival is logged as cleared then, not while it is interviewed', async () => {
+  const s = baseSim();
+  await withSim(s, async (r) => {
+    raise(r, 60);
+    s.zw.removeNode(60, 'replaced');
+    await r.poll();
+    s.zw.addPending(60, 4);
+    await r.poll();
+    r.tick(60);
+    assert.equal(r.cleared(60), false, 'fixture guard: held while interviewed');
+    s.zw.interview(60, P1, 4);
+    const n = r.joins();
+    await r.poll();
+    assert.deepEqual([r.joins() - n, r.swaps(60)], [1, 0], 'fixture guard: one load, no swap');
+    r.tick(60);
+    assert.equal(r.cleared(60), true, 'judged again after that load');
+  });
+});
+
+test('registry loads (v0.82.0): a load sent while the replacement is still interviewed (a reconnect) does not lift the hold — Home Assistant has not filed its hardware ids yet', async () => {
+  const s = baseSim();
+  await withSim(s, async (r) => {
+    raise(r, 60);
+    s.zw.removeNode(60, 'replaced');
+    await r.poll();
+    s.zw.addPending(60, 4);
+    await r.poll();
+    const n = r.joins();
+    await r.reconnect();
+    assert.equal(r.joins(), n + 1, 'fixture guard: a load ran while it reads not ready');
+    r.tick(60);
+    assert.equal(r.cleared(60), false, 'still held');
+    s.zw.interview(60, P3, 4);
+    await r.poll();
+    r.tick(60);
+    assert.deepEqual([r.swaps(60), r.cleared(60)], [1, false]);
+  });
+});
+
+test('registry loads (v0.82.0): a node back from a roster blink reading ready is judged at once — its revival is logged as cleared at the next tick, though the load its ready asks for waits out the spacing', async () => {
+  const s = baseSim();
+  await withSim(s, async (r) => {
+    raise(r, 60);
+    // Node 7's interview restarts and ends: a load, which starts the spacing.
+    s.zw.nodes.get(7)!.ready = false;
+    await r.poll();
+    s.zw.nodes.get(7)!.ready = true;
+    await r.poll();
+    const n = r.joins();
+    const was = s.zw.nodes.get(60)!;
+    s.zw.nodes.delete(60);
+    await r.poll();
+    s.zw.nodes.set(60, { ...was, status: 4 });
+    await r.poll();
+    assert.equal(r.joins(), n, 'fixture guard: no load in the spacing');
+    assert.ok(alive(r, 60), 'fixture guard: back Alive and ready');
+    r.tick(60);
+    assert.equal(r.cleared(60), true, 'judged at once');
+  });
+});
+
+test('registry loads (v0.82.0): a node that reads not ready without leaving the roster (its interview restarted, or a driver restart that reads it from its cache) is judged as before — its revival is logged as cleared at the next tick', async () => {
+  const s = baseSim();
+  await withSim(s, async (r) => {
+    raise(r, 60);
+    const x = s.zw.nodes.get(60)!;
+    x.ready = false; x.status = 4;
+    await r.poll();
+    const n60 = r.zd.snapshot().find((y) => y.nodeId === 60)!;
+    assert.deepEqual([n60.status, n60.ready], [4, false], 'fixture guard: Alive and not ready, on the roster throughout');
+    r.tick(60);
+    assert.equal(r.cleared(60), true);
+  });
+});
+
+test('registry loads (v0.82.0): a replacement whose security bootstrap keeps the id off the roster past the eviction dwell (an S2 grant and PIN may take 240 s each) is evicted like a departure, and the load sent at its ready drops what it built while interviewed once more', async () => {
+  const s = baseSim();
+  await withSim(s, async (r) => {
+    raise(r, 60);
+    s.zw.removeNode(60, 'replaced');
+    await r.poll();
+    skip += 4 * MIN;
+    await r.poll();
+    assert.equal(r.logs.some((l) => l.startsWith('node 60 left the network')), false, 'inside the dwell: kept');
+    skip += 2 * MIN;
+    await r.poll();
+    assert.ok(r.logs.some((l) => l.startsWith('node 60 left the network')), 'past it: evicted');
+    s.zw.addPending(60, 4);
+    const n = r.joins();
+    await r.poll();
+    assert.equal(r.joins(), n + 1, 'the evicted id back asks for a load, which records the device Home Assistant kept');
+    r.tick(60);
+    r.build(60); r.build(60);
+    assert.ok(r.zd.evidence(60).length > 0, 'fixture guard: the replacement builds evidence while interviewed');
+    s.zw.interview(60, P3, 4);
+    await r.poll();
+    r.tick(60);
+    assert.equal(r.zd.evidence(60).length, 0, 'the swap at its ready drops it');
+    assert.deepEqual(logOf(r, 60), ['node-down onset', 'node 60 left the network — its baselines + evidence discarded',
+      'node 60\'s device changed in Home Assistant — its baselines + evidence discarded'], 'no status line: the eviction forgot its status');
+  }, 5 * MIN);
+});
+
+const heldMark = (r: Run, n: number) => ((r.zd as unknown as { returnedUnready: Map<number, unknown> }).returnedUnready).has(n);
+const logged = (r: Run) => (r.zd as unknown as { loggedSymptomKeys: Map<string, { severity: string; nodeId: number | null; kind: string }> }).loggedSymptomKeys;
+/** Replace node 60 (node-down raised) and read the replacement back Alive and not ready. */
+async function replacedBack(r: Run, s: Sim, status = 4): Promise<void> {
+  raise(r, 60);
+  s.zw.removeNode(60, 'replaced');
+  await r.poll();
+  s.zw.addPending(60, status);
+  await r.poll();
+}
+/** Node 60 read Dead until its node-down is raised, then Alive again. */
+async function dieAndRevive(r: Run, s: Sim): Promise<void> {
+  s.zw.nodes.get(60)!.status = 3;
+  await r.poll();
+  let up = false;
+  for (let i = 0; i < 30 && !up; i++) up = r.tick(60);
+  assert.ok(up, 'fixture guard: node-down raised');
+  s.zw.nodes.get(60)!.status = 4;
+  await r.poll();
+  r.tick(60);
+}
+
+test('registry loads (v0.82.0): a replacement whose interview has not ended is judged on what it raises itself — a node-down raised and ended after it came back is logged cleared, the failed device having had none logged', async () => {
+  const s = baseSim();
+  await withSim(s, async (r) => {
+    s.zw.removeNode(60, 'replaced');
+    await r.poll();
+    s.zw.addPending(60, 4);
+    await r.poll();
+    r.tick(60);
+    await dieAndRevive(r, s);
+    assert.equal(s.zw.nodes.get(60)!.ready, false, 'fixture guard: still interviewed');
+    assert.equal(r.cleared(60), true);
+  });
+});
+
+test('registry loads (v0.82.0): a key of another kind the replacement raises after it came back is judged while the failed device\'s node-down is held', async () => {
+  const s = baseSim();
+  await withSim(s, async (r) => {
+    await replacedBack(r, s);
+    r.tick(60);
+    logged(r).set('60:rtt-degraded', { severity: 'warn', nodeId: 60, kind: 'rtt-degraded' }); // raised after the return (white-box)
+    r.tick(60);
+    assert.equal(r.zd.events().some((e) => e.text === 'rtt-degraded cleared'), true, 'its end is logged');
+    assert.equal(r.cleared(60), false, 'the failed device\'s node-down is still held');
+    // A second roster blink keeps the first set: the key raised in between is not taken for the failed device's.
+    logged(r).set('60:quiet-node', { severity: 'info', nodeId: 60, kind: 'quiet-node' });
+    const was = s.zw.nodes.get(60)!;
+    s.zw.nodes.delete(60);
+    await r.poll();
+    s.zw.nodes.set(60, was);
+    await r.poll();
+    r.tick(60);
+    assert.equal(r.zd.events().some((e) => e.text === 'quiet-node cleared'), true);
+  });
+});
+
+test('registry loads (v0.82.0): a key of another kind the failed device had logged is held too', async () => {
+  const s = baseSim();
+  await withSim(s, async (r) => {
+    raise(r, 60);
+    logged(r).set('60:rtt-degraded', { severity: 'warn', nodeId: 60, kind: 'rtt-degraded' }); // white-box
+    s.zw.removeNode(60, 'replaced');
+    await r.poll();
+    s.zw.addPending(60, 4);
+    await r.poll();
+    r.tick(60);
+    assert.equal(r.zd.events().some((e) => e.text === 'rtt-degraded cleared'), false);
+  });
+});
+
+test('registry loads (v0.82.0): an edge cluster the failed device headed is judged on its members while the replacement is held — the detector dropping it is logged cleared', async () => {
+  const s = baseSim();
+  await withSim(s, async (r) => {
+    raise(r, 60);
+    logged(r).set('60:edge-cluster', { severity: 'warn', nodeId: 60, kind: 'edge-cluster' }); // white-box: shown, its dwell gone
+    s.zw.removeNode(60, 'replaced');
+    await r.poll();
+    s.zw.addPending(60, 4);
+    await r.poll();
+    r.tick(60);
+    assert.equal(r.zd.events().some((e) => e.text === 'edge-cluster cleared'), true);
+    assert.equal(r.cleared(60), false);
+  });
+});
+
+test('registry loads (v0.82.0): a replacement back Asleep, or back Dead and then Alive, while interviewed is held as one back Alive', async () => {
+  for (const status of [1, 3]) {
+    const s = baseSim();
+    await withSim(s, async (r) => {
+      await replacedBack(r, s, status);
+      r.tick(60);
+      s.zw.nodes.get(60)!.status = status === 3 ? 4 : 1;
+      await r.poll();
+      r.tick(60);
+      assert.equal(r.cleared(60), false, `back with status ${status}`);
+    });
+  }
+});
+
+test('registry loads (v0.82.0): the hold lasts until the load sent at its ready — not lifted at the ready reading when the spacing holds that load, nor before the load\'s list has been read', async () => {
+  const s = baseSim();
+  await withSim(s, async (r) => {
+    await replacedBack(r, s);
+    r.tick(60);
+    s.zw.nodes.get(7)!.ready = false;
+    await r.poll();
+    s.zw.nodes.get(7)!.ready = true;
+    await r.poll(); // node 7's ready load starts the spacing
+    s.zw.interview(60, P3, 4);
+    const n = r.joins();
+    await r.poll();
+    assert.equal(r.joins(), n, 'fixture guard: held by the spacing');
+    r.tick(60);
+    assert.equal(r.cleared(60), false, 'not judged at the ready reading');
+    skip += 61_000;
+    const dg = gate();
+    s.devicesGate = dg;
+    const p = r.poll();
+    await waitFor(() => dg.arrived);
+    r.tick(60); // an engine tick while the load's list is out
+    assert.equal(r.cleared(60), false, 'not judged while the load is out');
+    dg.open();
+    await p;
+    r.tick(60);
+    assert.deepEqual([r.swaps(60), r.cleared(60)], [1, false]);
+  });
+});
+
+test('registry loads (v0.82.0): a load sent before the replacement reads ready that lands after the roster read it ready does not lift the hold — the poll\'s own second load does', async () => {
+  const s = baseSim();
+  await withSim(s, async (r) => {
+    await replacedBack(r, s);
+    r.tick(60);
+    const sg = gate();
+    s.statusGate = sg;
+    const p = r.poll();
+    await waitFor(() => sg.arrived);
+    const dg = gate();
+    s.devicesGate = dg;
+    r.ha.fireReady();
+    await waitFor(() => dg.arrived);
+    s.zw.interview(60, P3, 4);
+    sg.open();
+    await sleep(20);
+    const dg2 = gate();
+    s.devicesGate = dg2;
+    dg.open();
+    await waitFor(() => dg2.arrived);
+    r.tick(60);
+    assert.equal(r.cleared(60), false, 'not judged between the two loads');
+    dg2.open();
+    await p;
+    r.tick(60);
+    assert.deepEqual([r.swaps(60), r.cleared(60)], [1, false]);
+  });
+});
+
+test('registry loads (v0.82.0): a replacement off the roster again and back ready inside the spacing is still held', async () => {
+  const s = baseSim();
+  await withSim(s, async (r) => {
+    await replacedBack(r, s);
+    r.tick(60);
+    s.zw.nodes.get(7)!.ready = false;
+    await r.poll();
+    s.zw.nodes.get(7)!.ready = true;
+    await r.poll();
+    const was = s.zw.nodes.get(60)!;
+    s.zw.nodes.delete(60);
+    await r.poll();
+    s.zw.nodes.set(60, was);
+    s.zw.interview(60, P3, 4);
+    await r.poll();
+    r.tick(60);
+    assert.equal(r.cleared(60), false);
+  });
+});
+
+test('registry loads (v0.82.0): an eviction or a home-id change drops the hold — a node on the id afterwards is judged on its own node-down', async () => {
+  for (const how of ['evict', 'home'] as const) {
+    const s = baseSim();
+    await withSim(s, async (r) => {
+      await replacedBack(r, s);
+      assert.ok(heldMark(r, 60), 'fixture guard: held');
+      if (how === 'evict') {
+        s.zw.removeNode(60, 'excluded');
+        await r.poll();
+        skip += 6 * MIN;
+        await r.poll();
+      } else {
+        s.zw.home = HOME_K;
+        s.zw.nodes.clear();
+        s.zw.nodes.set(1, { p: '271:1:1', ready: true, status: 4 });
+        s.zw.setup(true);
+        await r.poll();
+        await r.poll();
+      }
+      assert.equal(heldMark(r, 60), false, how);
+      s.zw.addPending(60, 4);
+      await r.poll();
+      r.tick(60);
+      await dieAndRevive(r, s);
+      assert.equal(r.cleared(60), true, how);
+    }, 5 * MIN);
+  }
+});
+
+test('registry loads (v0.82.0): a held key whose hold runs out while the replacement is interviewed is logged withdrawn unjudged, not cleared after the hold lifts', async () => {
+  const s = baseSim();
+  await withSim(s, async (r) => {
+    await replacedBack(r, s);
+    r.tick(60);
+    const now = Date.now();
+    logged(r).set('60:missed-replies', { severity: 'warn', nodeId: 60, kind: 'missed-replies' }); // white-box: the failed device's held missed-replies
+    (r.zd as unknown as { symptomState: Map<string, unknown> }).symptomState.set('60:missed-replies', { since: now - 3 * DAY, lastSeen: now - DAY - MIN, hits: 50, raised: true, held: true });
+    // The mark was taken before the key existed here; take it again with the key.
+    (r.zd as unknown as { returnedUnready: Map<number, Set<string>> }).returnedUnready.get(60)!.add('60:missed-replies');
+    r.tick(60);
+    s.zw.interview(60, P1, 4);
+    await r.poll();
+    r.tick(60);
+    const lines = r.zd.events().filter((e) => e.text.startsWith('missed-replies')).map((e) => e.text);
+    assert.deepEqual(lines, ['missed-replies withdrawn unjudged — its hold ran out with no verdict']);
   });
 });
 

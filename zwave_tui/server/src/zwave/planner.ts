@@ -222,9 +222,13 @@ export function planFor(symptom: Symptom, node: NodeSnapshot | undefined, ctx: P
       // as node-down prices it, with no warning that it could mark the node
       // Dead, and the "silence is often not a fault" check gives way to
       // node-down's physical step. HA's recommendation names the same step
-      // before and after the hand-over.
-      if (node?.status === NodeStatus.Dead) {
+      // before and after the hand-over. Dead as the symptom's tick read it, not
+      // the live roster (refreshed apart from the tick), so the card agrees
+      // with the narrative and evidence above it, both ways (review).
+      if (symptom.nodeDead === true) {
         headline = 'Node is quiet and now marked Dead — the driver proved it, a ping often revives it';
+        // 81 columns: REMEDY's head row holds 74 at 80 columns (v0.80.0 rule).
+        headlineShort = 'Quiet and now marked Dead — a ping often revives it';
         candidates.push({ action: 'ping', title: 'Ping the node', rationale: 'The node hasn’t communicated in a while, and the driver now marks it Dead — a transmission to it failed and none has since succeeded. That is a measured verdict, not an inference from silence. A ping is the cheapest thing that can disprove it — a node whose radio is still present often answers and returns to Alive immediately.', basis: 'source', cost: 'safe', blocked: gateExecutable(node, ctx, { probes: true }) });
         candidates.push({ action: null, title: 'Power-cycle the device, then exclude/re-include if it persists', rationale: 'If pings do not bring it back, the runbook is physical: power-cycle the device, and if it stays dead, exclude and re-include it. A route rebuild cannot repair a node that cannot be reached — the rebuild\u2019s first step is to query the node, which a dead node cannot answer.', basis: 'lore', cost: 'physical', blocked: null });
         break;

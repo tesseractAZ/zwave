@@ -36,6 +36,7 @@ import { PAUSE_ENTITY } from '../../zwave/autonomyPause';
 import { c, clipWords, truncate, visLen } from '../ansi';
 import { provenance, weight, unscoreableReason } from '../ledgerText';
 import { REFUSAL_INDICTS } from '../../zwave/planner';
+import { metricOf } from '../../zwave/outcomes';
 import { frame } from '../chrome';
 import type { ScreenCtx, SymptomKind, ActionKind } from '../../types';
 
@@ -281,7 +282,8 @@ export function renderEngine(ctx: ScreenCtx): string[] {
         n.gaveUp || n.launchGaveUp ? 0 : n.deadSinceMs != null ? 1 : n.missStreak > 0 ? 2 : 3;
       tracked.sort((a, b) => rank(a) - rank(b) || a.nodeId - b.nodeId);
       for (const n of tracked.slice(0, 8)) {
-        const name = data.nodeById?.(n.nodeId)?.name ?? `node ${n.nodeId}`;
+        // Off the roster, the registry's name (v0.82.0 review).
+        const name = data.nodeById?.(n.nodeId)?.name ?? data.nodeName?.(n.nodeId) ?? `node ${n.nodeId}`;
         // ALARMS FIRST. These two are the only rows that ask for a human, so
         // they must survive a narrow terminal; everything after them is
         // context that can be dropped with a disclosed count.
@@ -289,6 +291,14 @@ export function renderEngine(ctx: ScreenCtx): string[] {
         if (n.gaveUp) bits.push(c.red('GAVE UP — needs a human'));
         if (n.launchGaveUp) bits.push(c.red('CANNOT SEND — our fault, not the node\'s'));
         if (n.talkingWhileDead) bits.push(c.yellow('reads Dead but TALKING — stale flag'));
+        // A row kept for a node off the roster says so (v0.82.0 review): the
+        // header's candidates and dead count the roster of auto-ping's last
+        // pass, so without it `dead 0` sat over a DEAD row with nothing to say
+        // why. A node back since that pass is on the roster, so its row says
+        // when it was off.
+        if (n.offRosterSinceMs != null) {
+          bits.push(c.yellow(data.nodeById?.(n.nodeId) == null ? `off the roster ${age(now - n.offRosterSinceMs)}` : 'off the roster last pass'));
+        }
         if (n.deadSinceMs != null) bits.push(c.red(`DEAD ${age(now - n.deadSinceMs)}`));
         if (n.launchFailures > 0) bits.push(c.red(`${n.launchFailures} unsent`));
         if (n.attempts > 0) bits.push(c.yellow(`attempt ${n.attempts}/${ap.config.maxAttempts}`));
@@ -499,10 +509,23 @@ export function renderEngine(ctx: ScreenCtx): string[] {
       // lifecycle state and the arm this episode will (or will not) feed come
       // FIRST, because a clipped "confounded" reads as a clean control point —
       // the v0.35 lesson about the basis glyph, applied to the ledger.
+      //
+      // A KIND WITH NO RECOVERY METRIC FEEDS NO ARM (v0.82.0 review). No
+      // reading can score ghost-suspect, chatty-device, edge-cluster or a
+      // mesh-scoped kind (metricOf 'none'): computeVerdict closes it
+      // `refused-misdiagnosis` after a refused removal, `unverifiable`
+      // otherwise, and neither verdict reaches an arm. Its row read `confirming
+      // — symptom absent, scoring · no action — control arm`, two claims of
+      // something that never happens. It now says `no arm`, `unscoreable` (or
+      // the refusal that decides its verdict), and no `fresh=N`: that window is
+      // evidence no score will read. Present facts, never the close: an
+      // eviction, a device swap, a mesh-identity change or a restart discards
+      // the episode with no verdict at all.
+      const unscored = metricOf(ep.kind) === 'none';
       const arm = ep.confounded ? c.grey('confounded — neither arm')
-        : ep.actionKind ? c.white(`action: ${ep.actionKind}`)
-          : c.grey('no action — control arm');
-      const rest = [c.grey(`open ${age(now - ep.onsetMs)}`), ...(ep.beforeFreshN != null ? [c.grey(`fresh=${ep.beforeFreshN}`)] : [])];
+        : ep.actionKind ? c.white(`action: ${ep.actionKind}${unscored ? ' — no arm' : ''}`)
+          : c.grey(unscored ? 'no action — no arm' : 'no action — control arm');
+      const rest = [c.grey(`open ${age(now - ep.onsetMs)}`), ...(ep.beforeFreshN != null && !unscored ? [c.grey(`fresh=${ep.beforeFreshN}`)] : [])];
       const head = '  ' + who + ' ' + c.white(ep.kind) + '  ';
       // THE LIFECYCLE FORM IS CHOSEN BY FIT (v0.80.0). The long form is 36
       // columns, so at 80 fitBits shed the ARM bit behind it — a confounded
@@ -515,11 +538,13 @@ export function renderEngine(ctx: ScreenCtx): string[] {
       // `confounded`, `control arm`, and `action: X` → `X` → `action`. The
       // first rung that survives is used; the last is shed like any bit.
       const life = ep.confirming ? c.green('confirming') : c.yellow('degraded');
-      const long = fitBits(head, [ep.confirming ? c.green('confirming — symptom absent, scoring') : c.yellow('degraded — symptom live'), arm, ...rest], view.cols);
+      const scoring = !unscored ? 'scoring' : ep.actionRefused === true ? `${ep.actionKind} refused` : 'unscoreable';
+      const long = fitBits(head, [ep.confirming ? c.green(`confirming — symptom absent, ${scoring}`) : c.yellow('degraded — symptom live'), arm, ...rest], view.cols);
       const short = fitBits(head, [life, arm, ...rest], view.cols);
       const armShort = ep.confounded ? [c.grey('confounded')]
-        : ep.actionKind ? [c.white(`action: ${ep.actionKind}`), c.white(ep.actionKind), c.white('action')]
-          : [c.grey('control arm')];
+        : ep.actionKind && unscored ? [c.white(`action: ${ep.actionKind} — no arm`), c.white(`${ep.actionKind} — no arm`), c.white('no arm')]
+          : ep.actionKind ? [c.white(`action: ${ep.actionKind}`), c.white(ep.actionKind), c.white('action')]
+            : [c.grey(unscored ? 'no arm' : 'control arm')];
       const fitted = armShort.map((a) => fitBits(head, [life, a, ...rest], view.cols));
       const k = fitted.findIndex((r, i) => r.includes(armShort[i]));
       push(long.includes(arm) ? long
