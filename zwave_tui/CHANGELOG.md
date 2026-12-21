@@ -211,9 +211,9 @@ instead.
   Assistant already waited for the tick.
 - With no symptom card to show while the Log holds a symptom open, REMEDY
   reads `◷ No symptom is shown, but 1 has not been seen to end:` (title `not
-  seen to end`) and lists each with its reason: its node is off the roster or
-  its interview is not finished, or it cannot be judged now. ENGINE's empty
-  ledger then points to REMEDY. Through 0.81.0 a faulty node that dropped off
+  seen to end`) and lists each with its reason, such as its node off the
+  roster or its interview not finished. ENGINE's empty ledger then points to
+  REMEDY. Through 0.81.0 a faulty node that dropped off
   the roster for a moment read `✓ All clear`.
 - A card of a kind the ledger never scores (`node-down`, `missed-report`,
   `repeated-frames`, `missed-replies`) no longer says its node's owed
@@ -423,7 +423,7 @@ instead.
 
 ### Tests
 
-- 2,420 tests. 3,159 mutation-harness entries (21 labelled equivalent).
+- 2,424 tests. 3,160 mutation-harness entries (21 labelled equivalent).
 
 ## 0.81.0
 

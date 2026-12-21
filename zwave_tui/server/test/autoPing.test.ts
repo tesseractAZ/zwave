@@ -697,7 +697,7 @@ test('a ladder ping judged unanswered on a node that no longer reads Dead earns 
     const r = await blinkRunner({ read: true });
     try {
       let m = 0;
-      for (; r.pings.length === 0; m++) await r.at(m);
+      for (; r.pings.length === 0 && m < 60; m++) await r.at(m);
       const sent = m - 1;
       for (; (m - sent) * MIN < ANSWER_GRACE_MS; m++) await r.at(m);
       for (let judged = false; !judged; m++) {
@@ -725,7 +725,7 @@ test('a routed read or ladder ping held through a roster gap is credited only wi
     const r = await blinkRunner({ read: true });
     try {
       let m = 0;
-      for (; r.reads.length === 0; m++) await r.at(m);
+      for (; r.reads.length === 0 && m < 60; m++) await r.at(m);
       const sent = T + (m - 1) * MIN;
       r.set(null);
       for (const end = m + 5; m < end; m++) await r.at(m);

@@ -1272,8 +1272,8 @@ class ZwaveDataImpl implements ZwaveData {
   /** Symptom key → first tick it went absent, for the confirmation-window before
    *  an episode is resolved (an improvement must HOLD, not just blink). */
   private readonly pendingResolve = new Map<string, number>();
-  /** Episode key → the first engine tick nothing judged its symptom, and why
-   *  (v0.82.0 review). Kept through the confirmation window that follows an
+  /** Episode key → the first engine tick nothing judged its symptom (v0.82.0
+   *  review); why is read at the frame, `unjudgedWhy`. Kept through the confirmation window that follows an
    *  unjudged span: a symptom absent when it is judged again was last seen
    *  before the span, so that is where its live time ends, and an action sent
    *  since is not what ended it. Dropped when the symptom is live again. */

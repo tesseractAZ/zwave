@@ -46,7 +46,7 @@ const UNJUDGED_TEXT: Record<Unjudged, string> = {
   'off-roster': 'node off the roster',
   interview: 'interview unfinished',
   registry: 'node just interviewed',
-  back: 'node back since the last tick',
+  back: 'node back on the roster',
 };
 
 /** Kinds worth a LEARNED row — the ledger only scores these. */

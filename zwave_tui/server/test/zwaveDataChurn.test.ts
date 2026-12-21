@@ -6828,6 +6828,7 @@ test('through the real engine pass: an edge cluster under a mesh event, and the 
     }
     assert.deepEqual(r.lines().slice(2), ['mesh onset controller-degraded'], 'the mesh event is not logged cleared at the controller event');
     assert.equal(r.haState(), '1 controller-degraded');
+    assert.deepEqual(r.zd.unshownSymptoms().filter((u) => u.nodeId == null), [{ nodeId: null, kind: 'mesh-interference', why: 'held' }], 'held, as a symptom of the mesh, of no node off the roster');
     r.tick(19);
     assert.equal(r.episode('mesh:mesh-interference')?.confirming, false, 'nor its episode confirming an end');
     r.setNak(0);
@@ -7962,7 +7963,7 @@ for (const gap of [1, 3]) {
     const r = await blinkRig();
     try {
       let m = 0;
-      for (; r.pings().length === 0; m++) await r.step(m, m < 6 ? 'alive' : 'dead');
+      for (; r.pings().length === 0 && m < 60; m++) await r.step(m, m < 6 ? 'alive' : 'dead');
       for (const end = m + gap; m < end; m++) assert.equal((await r.step(m, 'gone')).attempts, 1, 'kept through the gap');
       r.setReady(false);
       assert.deepEqual(await r.step(m, 'alive'), FORGOTTEN);
@@ -8853,7 +8854,7 @@ test('ENGINE says why a node its header counts Dead has no row: the pass that cl
     try {
       let m = 0;
       for (; m < 60; m++) await r.step(m, m < 6 ? 'alive' : 'dead');
-      if (how === 'evicted and back') { for (; !r.evicted(); m++) await r.pollAt(m, 'gone'); r.relisten(); await r.pollAt(m, 'dead'); }
+      if (how === 'evicted and back') { for (; !r.evicted() && m < 90; m++) await r.pollAt(m, 'gone'); r.relisten(); await r.pollAt(m, 'dead'); }
       else if (how === 'replaced') { await r.pollAt(60, 'gone'); r.setReady(false); await r.pollAt(60.5, 'dead'); }
       else if (how === 'a home-id change') { homeOverride = HOME + 1; await r.pollAt(60, 'dead'); r.relisten(); await r.pollAt(60.5, 'dead'); }
       else { r.setRunnerRoster(r.zd.snapshot()); r.zd.noteNodeRemoved(7); await r.pollAt(60, 'gone'); }
@@ -8995,7 +8996,7 @@ test('a symptom not seen to end says why by where its node stands, and goes with
     // ENGINE's row for its open episode gives the same reason in the same frame
     // (round 43: it kept the last tick's, "node off the roster" of a node back on it).
     const text = { 'off-roster': 'off the roster', interview: 'interview unfinished', registry: 'just interviewed', back: 'back, not judged yet' };
-    const engine = { 'off-roster': 'node off the roster', interview: 'interview unfinished', registry: 'node just interviewed', back: 'node back since the last tick' };
+    const engine = { 'off-roster': 'node off the roster', interview: 'interview unfinished', registry: 'node just interviewed', back: 'node back on the roster' };
     const reads = (w: keyof typeof text, when: string) => {
       assert.deepEqual(why(), [`5 return-path-degraded ${w}`], when);
       assert.ok(rigScreen(r, renderRemedy, 'remedy', 80, 30).includes(`\n    #5 Node 5 — return-path-degraded (${text[w]})\n`), when);
@@ -9027,6 +9028,30 @@ test('a symptom not seen to end says why by where its node stands, and goes with
     assert.deepEqual(q.zd.unshownSymptoms(), [], 'evicted by the poll');
     assert.doesNotMatch(blinkScreen(q, 'remedy', 80).join('\n'), /seen to end|#7/);
   } finally { q.done(); }
+  // Round 44: through the real registry load, which runs in the poll that reads
+  // the interview finished, the row goes from `interview unfinished` straight to
+  // `back`. It read "node back since the last tick" of a node every tick of the
+  // interview had read on the roster.
+  const w = await blinkRig();
+  try {
+    let bad = true;
+    const stores = w.zd as unknown as { baselines: object; evidenceStore: { forNode: (id: number) => unknown[] } };
+    stores.baselines = Object.assign(Object.create(Object.getPrototypeOf(stores.baselines)), stores.baselines, { timeoutNormal: () => ({ rate: 0.02, trials: 500, ready: true, days: 5 }) });
+    stores.evidenceStore.forNode = (id) => id !== 7 ? [] : Array.from({ length: 12 }, (_, i) => ({ t: w.now() - (11 - i) * 60_000, dTx: 100, dTimeout: bad ? 40 : 0, dDropTx: 0, dRx: 5, dFlaps: 0, dRouteChanges: 0, dS2Resync: 0, fresh: true, rtt: 30, rssi: -60, rateKbps: 100, routeKey: 'direct', status: 4, lastSeen: null, isListening: null, isFrequentListening: null }));
+    const rows = () => [blinkScreen(w, 'engine', 120).find((l) => l.startsWith('  #7 return-path-degraded  '))?.replace(/ · .*/, '').trim(),
+      blinkScreen(w, 'remedy', 80).find((l) => l.startsWith('    #7 Node Seven — return-path-degraded'))?.trim()];
+    for (let m = 0; m <= 8; m++) await w.step(m, 'alive');
+    bad = false;
+    await w.step(9, 'gone');
+    w.setReady(false);
+    for (let m = 10; m <= 20; m++) await w.step(m, 'alive');
+    assert.deepEqual(rows(), ['#7 return-path-degraded  not judged — interview unfinished', '#7 Node Seven — return-path-degraded (interview unfinished)']);
+    w.setReady(true);
+    await w.pollAt(20.5, 'alive');
+    assert.deepEqual(rows(), ['#7 return-path-degraded  not judged — node back on the roster', '#7 Node Seven — return-path-degraded (back, not judged yet)']);
+    await w.step(21, 'alive');
+    assert.deepEqual(rows(), ['#7 return-path-degraded  confirming — symptom absent, scoring', undefined], 'judged by the next tick');
+  } finally { w.done(); }
 });
 
 /* ── v0.82.0 review, round 42 ─────────────────────────────────────────── */
