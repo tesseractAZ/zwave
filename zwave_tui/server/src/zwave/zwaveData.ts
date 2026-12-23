@@ -4517,6 +4517,8 @@ class ZwaveDataImpl implements ZwaveData {
     // The operator's removal of the old device is served with it (v0.82.0 review).
     this.removedNodes.delete(nodeId);
     for (const k of [...this.symptomState.keys()]) if (k.startsWith(`${nodeId}:`)) this.symptomState.delete(k);
+    // Nor was the new device ever a member of a cluster it was in (v0.82.1 review).
+    for (const e of this.symptomState.values()) e.onHead?.delete(nodeId);
     this.dropLoggedSymptoms('its device changed', `${nodeId}:`);
     this.forgetNodeBaselines(nodeId);
     this.statsByNode.delete(nodeId);

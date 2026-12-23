@@ -173,7 +173,8 @@ export interface DwellEntry {
    *  `problemSinceMs`. In memory only. */
   handedSince?: number;
   /** edge-cluster (v0.82.1): when each member's route in use last ran through
-   *  the head, so a shown cluster outlives a member's brief failover. */
+   *  the head while the cluster was shown or held, so it outlives a member's
+   *  brief failover. */
   onHead?: Map<number, number>;
   /** rtt-degraded (v0.79.1): the newest fresh reading of a MATURED breach —
    *  the average, what was judged against the line after the restart
@@ -1832,19 +1833,21 @@ export function detectSymptoms(input: DetectInput, state: SymptomState): Symptom
     const e = state.get(key(rep, 'edge-cluster'));
     return e != null && e.lastSeen - e.since >= DWELL_MS;
   };
-  // The shown clusters each node was on the head of less than DWELL_MS ago
-  // (v0.82.1): it still counts there, off that route or not. The driver
-  // rewrites `lwr` from every transmit report, so one send that failed over
-  // and a next one that did not ended the cluster, logged "cleared" with its
-  // members still breaching, opened an episode for each and raised the cluster
-  // again a dwell later. A route given up for good stops counting a dwell
-  // after it was last used, as a breach starts to after one. A cluster still
-  // arming has no such grace: it needs its quorum on the head itself on every
-  // tick of its dwell.
+  // The shown clusters each node was a member of, its route through the head,
+  // less than DWELL_MS ago (v0.82.1). Off every one of those heads, it still
+  // counts for them, and for them alone. The driver rewrites `lwr` from every
+  // transmit report, so one send that failed over and a next one that did not
+  // ended the cluster, logged "cleared" with its members still breaching,
+  // opened an episode for each and raised the cluster again a dwell later.
+  // Counted for the repeater that one send went through as well, it could be
+  // claimed there by a cluster of the same size or larger, with the same end
+  // (review). A route given up for good stops counting a dwell after it was
+  // last used, as a breach starts to after one. A cluster still arming has no
+  // such grace: it needs its quorum on the head itself on every tick.
   const lately = new Map<number, number[]>();
   for (const [k, e] of state) {
+    if (e.onHead == null) continue; // only a cluster shown or held has one
     const rep = Number(k.slice(0, -EDGE_SUFFIX.length));
-    if (e.onHead == null || !edgeShown(rep)) continue;
     for (const [id, at] of e.onHead) {
       if (Math.abs(now - at) < DWELL_MS) (lately.get(id) ?? lately.set(id, []).get(id)!).push(rep);
     }
@@ -1859,13 +1862,15 @@ export function detectSymptoms(input: DetectInput, state: SymptomState): Symptom
     for (const node of nodes) {
       if (node.isController) continue;
       if (!degradingNow.get(node.nodeId)) continue; // only genuinely-degrading dependents
-      // The route in use only (v0.82.1), and for a dwell the one it was in a
-      // shown cluster by. The previous one (`nlwr`) counted too, for as long as
+      // The route in use only (v0.82.1), or for a dwell after leaving it the
+      // one it was in a shown cluster by. The previous one (`nlwr`) counted too, for as long as
       // the driver kept it, and the card says its members route through the
       // head. In a 10-day reference log every cluster (3, 17 h of warning)
       // reached its quorum through a previous route. A node on another route
       // shows its own card.
-      for (const r of new Set([...(node.stats.lwr?.repeaters ?? []), ...(lately.get(node.nodeId) ?? [])])) {
+      const inUse = node.stats.lwr?.repeaters ?? [];
+      const kept = lately.get(node.nodeId) ?? [];
+      for (const r of new Set(kept.length === 0 || kept.some((h) => inUse.includes(h)) ? inUse : kept)) {
         if (r === node.nodeId) continue; // never cluster a node under itself
         const head = nodeById.get(r);
         if (head == null && !edgeShown(r)) continue; // off the roster: only a shown cluster's head, judged on its members alone
@@ -1889,9 +1894,11 @@ export function detectSymptoms(input: DetectInput, state: SymptomState): Symptom
       const since = dwell(state, k, true, now);
       edgeReps.add(rep);
       const e = state.get(k)!;
-      const onHead = (e.onHead ??= new Map());
       const here = members.filter((m) => nodeById.get(m)?.stats.lwr?.repeaters.includes(rep));
-      for (const m of here) onHead.set(m, now);
+      if (since != null) {
+        const onHead = (e.onHead ??= new Map<number, number>());
+        for (const m of here) onHead.set(m, now);
+      }
       if (!nodeById.has(rep)) {
         e.held = true;
         heldOffRoster.push({ key: k, members });
@@ -1941,7 +1948,7 @@ export function detectSymptoms(input: DetectInput, state: SymptomState): Symptom
       : `and that repeater is not marked degrading (its own card${headKinds.length === 1 ? '' : 's'}: ${headKinds.join(', ')})`;
     const via = away === 0
       ? `that all route through repeater #${rep} (${repName})`
-      : `that route through repeater #${rep} (${repName}), ${away} of them off that route for less than ${DWELL_MS / 60_000} minutes,`;
+      : `that route through repeater #${rep} (${repName}), ${away} of them last seen on that route less than ${DWELL_MS / 60_000} minutes ago,`;
     out.push({
       kind: 'edge-cluster', nodeId: rep, members, severity: 'warn', sinceMs: since, basis: 'measured',
       evidence: [
@@ -2092,7 +2099,7 @@ const MISSED_REPLIES_SUFFIX = ':missed-replies';
 export function armingKeys(state: SymptomState, now: number): Set<string> {
   const s = new Set<string>();
   for (const [k, e] of state) {
-    if (e.held !== true && e.lastSeen - e.since < DWELL_MS && now - e.lastSeen < DWELL_MS) s.add(k);
+    if (e.held !== true && e.lastSeen - e.since < DWELL_MS && now - e.lastSeen <= DWELL_MS) s.add(k);
   }
   return s;
 }

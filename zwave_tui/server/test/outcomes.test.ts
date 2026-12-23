@@ -464,6 +464,20 @@ test('lifecycle: after a hold the close still waits for a probe in flight, up to
   assert.equal(at(confirm + 180_000 + EPISODE_SETTLE_CAP_MS, false).toResolve.length, 1);
 });
 
+test('lifecycle: an action settling after a hold moves the close on, and the settle cap with it (v0.82.1 review)', () => {
+  const open = [openEp(57, 'return-path-degraded')];
+  const confirm = 600_000;
+  const pending = new Map<string, number>(), held = new Map<string, number>();
+  const at = (now: number, arming: boolean, acted: number | null, settle: number | null) => planEpisodeLifecycle([], open, pending, now, confirm, () => acted, () => settle,
+    { arming: new Set(arming ? ['57:return-path-degraded'] : []), held }).toResolve.map((x) => x.closeAt);
+  at(0, false, null, null);
+  assert.deepEqual(at(confirm, true, null, null), [], 'fixture guard: held');
+  const acted = confirm + 60_000, due = acted + confirm;
+  assert.deepEqual(at(acted, false, acted, null), [], 'the window starts again at the action\'s settle');
+  assert.deepEqual(at(due, false, acted, due + 29_000), [], 'a probe in flight at the new close');
+  assert.deepEqual(at(due + 30_000, false, acted, due + 29_000), [due]);
+});
+
 test('lifecycle: a mesh-wide episode\'s close waits for its own breach too (v0.82.1 review)', () => {
   const open = [openEp(null, 'mesh-interference')];
   const pending = new Map<string, number>(), held = new Map<string, number>();

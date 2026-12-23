@@ -56,7 +56,7 @@ health endpoint.
 | --- | --- |
 | Server | about 38,000 lines of TypeScript; 9 screens; SSH, browser and Home Assistant entity interfaces |
 | Detection | 15 per-node detectors, 2 cross-node correlations, controller serial-link health |
-| Verification | 2,438 tests; a mutation-testing harness of 3,207 hand-written mutants (21 labelled equivalent), run in full on each release |
+| Verification | 2,440 tests; a mutation-testing harness of 3,212 hand-written mutants (21 labelled equivalent), run in full on each release |
 | Integration | Home Assistant Core WebSocket (roster, statistics, gated actions) plus a read-only Z-Wave JS driver WebSocket (noise floor, capabilities, log stream) |
 
 ![The Overview screen: a live node table sorted worst-health-first, with per-node health scores, SNR margin, RTT, timeout rate, hop count, data rate and triage flags](docs/screenshots/overview.svg)

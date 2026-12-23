@@ -42,8 +42,8 @@ device answered or only acknowledged. The stored files keep their format.
 
 ### Verification
 
-- 2,438 tests, 13 of them new. 3,207 mutation-harness entries (21 labelled
-  equivalent): 46 new.
+- 2,440 tests, 15 of them new. 3,212 mutation-harness entries (21 labelled
+  equivalent): 51 new.
 
 ## 0.82.0
 

@@ -545,6 +545,9 @@ test('the add-on log carries each symptom raised, and why one the data layer for
       logged(r).set('mesh:mesh-interference', { severity: 'warn', nodeId: null, kind: 'mesh-interference' });
       // One whose id only begins like this node's, and a cluster this node heads.
       logged(r).set('600:rtt-degraded', { severity: 'watch', nodeId: 600, kind: 'rtt-degraded' });
+      const dwells = (r.zd as unknown as { symptomState: Map<string, { since: number; lastSeen: number; hits: number; onHead?: Map<number, number> }> }).symptomState;
+      const onHead = new Map([[60, Date.now()], [600, Date.now()]]); // a cluster it was a member of
+      if (how === 'swap') dwells.set('9:edge-cluster', { since: Date.now(), lastSeen: Date.now(), hits: 1, onHead });
       logged(r).set('60:edge-cluster', { severity: 'warn', nodeId: 60, kind: 'edge-cluster', since: Date.UTC(2026, 0, 2), members: [6, 7] });
       if (how === 'home') {
         s.zw.home = HOME_K;
@@ -564,6 +567,7 @@ test('the add-on log carries each symptom raised, and why one the data layer for
         ? [raised, gone, `symptom 7:rtt-degraded dropped (${why})`, `symptom mesh:mesh-interference dropped (${why})`, `symptom 600:rtt-degraded dropped (${why})`, cluster]
         : [raised, gone, cluster], how);
       assert.equal(r.cleared(60), false, `${how}: and the Log says nothing cleared`);
+      if (how === 'swap') assert.deepEqual([...onHead.keys()], [600], 'the new device was never on that cluster\'s head');
       assert.deepEqual([...logged(r).keys()], how === 'home' ? [] : ['7:rtt-degraded', 'mesh:mesh-interference', '600:rtt-degraded'], how);
     }, 5 * MIN);
   }

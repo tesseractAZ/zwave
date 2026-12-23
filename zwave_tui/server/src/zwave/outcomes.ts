@@ -1738,7 +1738,8 @@ export function planEpisodeLifecycle(
    *  review): a probe sent just before the window's end is ACKed into the
    *  evidence at once, but its missing reply — a timeout — reaches it seconds
    *  later, so cutting first scored one timed-out read as 0 of 5. Waits at
-   *  most EPISODE_SETTLE_CAP_MS past the window. */
+   *  most EPISODE_SETTLE_CAP_MS past the window, or past the last tick a breach
+   *  already back held the close. */
   settleAt?: (nodeId: number | null) => number | null,
   /** The keys whose breach is back but still in its dwell (`armingKeys`,
    *  v0.82.1), and the closes such a breach has held, each with the last tick
@@ -1746,8 +1747,9 @@ export function planEpisodeLifecycle(
    *  was invisible here, so an episode closed while the same problem was already
    *  running again: a node hovering at its RTT line was booked "improved (no
    *  action)" at a reading still over it, and the raise minutes later opened
-   *  another episode with another burst of reads. A breach leaves `arming` within
-   *  its dwell, so the wait is bounded by it. */
+   *  another episode with another burst of reads. A breach leaves `arming` once it
+   *  has lasted DWELL_MS, has ended or has gone DWELL_MS unjudged, so one holds a
+   *  close for at most 5 minutes while it is judged and 10 where it is not. */
   rearming?: { arming: ReadonlySet<string>; held: Map<string, number> },
 ): { toOpen: { nodeId: number | null; kind: SymptomKind }[]; toResolve: { nodeId: number | null; kind: SymptomKind; key: string; absentSinceMs: number; closeAt: number; closeHeld: boolean }[] } {
   const epKey = (nodeId: number | null, kind: SymptomKind): string => `${nodeId ?? 'mesh'}:${kind}`;
