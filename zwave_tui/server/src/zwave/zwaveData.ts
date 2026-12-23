@@ -285,9 +285,10 @@ const VERIFY_MAX_PER_TICK = 4;
  *
  * Ten minutes, the episode's confirmation window, outlasts the window a
  * confirmation burst is booked for: it is booked five minutes into the
- * confirmation window, and its episode closes at most EPISODE_SETTLE_CAP_MS
- * past that window's end, seven minutes after the booking at most. So a node
- * back while that window is open still gets the burst into it. An open
+ * confirmation window, and its episode closes at that window's end, or up to
+ * EPISODE_SETTLE_CAP_MS later while a probe settles. So a node back while that
+ * window is open still gets the burst into it. A close a breach already back
+ * holds (v0.82.1) can fall past the span. An open
  * burst's degraded window stays open while the symptom is live, but an
  * episode whose node reads Dead is confounded, credited to neither arm,
  * except dead-flap's, whose before-window is its flaps, which no probe adds
@@ -1274,7 +1275,7 @@ class ZwaveDataImpl implements ZwaveData {
   private readonly pendingResolve = new Map<string, number>();
   /** Closes held because the same symptom's breach is arming again (v0.82.1);
    *  planEpisodeLifecycle owns it, and drops a key whose timer is gone. */
-  private readonly closeHeldRearming = new Set<string>();
+  private readonly closeHeldRearming = new Map<string, number>();
   /** Episode key → the first engine tick nothing judged its symptom (v0.82.0
    *  review); why is read at the frame, `unjudgedWhy`. Kept through the confirmation window that follows an
    *  unjudged span: a symptom absent when it is judged again was last seen
@@ -2070,7 +2071,8 @@ class ZwaveDataImpl implements ZwaveData {
     // A node off the roster is not judged at all, so its logged symptoms are
     // kept, not cleared: none ended (v0.82.0 review: an excluded node, a
     // roster blink and a replace_failed_node gap each logged "cleared"). Its
-    // eviction drops them silently, as a device swap does. An edge cluster is
+    // eviction drops them with no Log event, as a device swap does (the
+    // add-on's own log says dropped, v0.82.1). An edge cluster is
     // judged on its members, which are on the roster: the detector holds an
     // off-roster head's cluster while they still make a quorum (it is among
     // `held` then) and drops the key when they do not, so the Log follows the
@@ -3854,8 +3856,9 @@ class ZwaveDataImpl implements ZwaveData {
           // Unknown reading now, so a device that reuses the id would re-raise
           // it while it is interviewed — and it would be carried.
           for (const k of [...this.symptomState.keys()]) if (k.startsWith(`${id}:`)) this.symptomState.delete(k);
-          // Its logged symptoms go without a line (v0.82.0 review): none ended,
-          // and the departure is logged on its own.
+          // Its logged symptoms leave the Log screen with no event of their own
+          // (v0.82.0 review): none ended, and the departure is logged. The
+          // add-on's own log says each was dropped (v0.82.1).
           this.dropLoggedSymptoms('its node left the network', `${id}:`);
           // Baselines too (v0.35 review): the onNodeRemoved hook only covers a
           // removal issued from THIS TUI. A node excluded or removed from HA's
@@ -6197,6 +6200,10 @@ export function symptomLogLine(key: string, what: string, was: Pick<LoggedSympto
     (was.members?.length ? ` members=${was.members.join(',')}` : '');
 }
 
+/** The key each mesh-wide event is logged under, by the id its members'
+ *  `subsumedBy` carries (v0.82.1). A cluster's id is its key already. */
+const EVENT_KEYS: Record<string, string> = { ctrl: 'mesh:controller-degraded', mesh: 'mesh:mesh-interference' };
+
 const SEV_ORDER: Record<Severity, number> = { watch: 0, warn: 1, crit: 2 };
 
 /**
@@ -6252,7 +6259,7 @@ export function diffSymptomLog(
     if (!was) {
       events.push({ severity: sevOf(sym.severity), nodeId: sym.nodeId,
         text: `${sym.kind}${subsumptionLabel(sym.subsumedBy, ' ')}: ${firstSentence(sym.narrative)}` });
-      lines.push(symptomLogLine(k, `raised (${sym.severity}${sym.subsumedBy != null ? `, under ${sym.subsumedBy}` : ''})`, cur));
+      lines.push(symptomLogLine(k, `raised (${sym.severity}${sym.subsumedBy != null ? `, under ${EVENT_KEYS[sym.subsumedBy] ?? sym.subsumedBy}` : ''})`, cur));
     } else if (SEV_ORDER[sym.severity] > SEV_ORDER[was.severity]) {
       events.push({ severity: sevOf(sym.severity), nodeId: sym.nodeId,
         text: `${sym.kind} escalated ${was.severity} → ${sym.severity}: ${firstSentence(sym.narrative)}` });

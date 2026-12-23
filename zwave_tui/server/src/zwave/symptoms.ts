@@ -172,6 +172,9 @@ export interface DwellEntry {
    *  the shown quiet-node handed to it, carried onto the symptom as
    *  `problemSinceMs`. In memory only. */
   handedSince?: number;
+  /** edge-cluster (v0.82.1): when each member's route in use last ran through
+   *  the head, so a shown cluster outlives a member's brief failover. */
+  onHead?: Map<number, number>;
   /** rtt-degraded (v0.79.1): the newest fresh reading of a MATURED breach —
    *  the average, what was judged against the line after the restart
    *  allowance, its time, and the two newest raw round trips — kept so the
@@ -1829,8 +1832,25 @@ export function detectSymptoms(input: DetectInput, state: SymptomState): Symptom
     const e = state.get(key(rep, 'edge-cluster'));
     return e != null && e.lastSeen - e.since >= DWELL_MS;
   };
+  // The shown clusters each node was on the head of less than DWELL_MS ago
+  // (v0.82.1): it still counts there, off that route or not. The driver
+  // rewrites `lwr` from every transmit report, so one send that failed over
+  // and a next one that did not ended the cluster, logged "cleared" with its
+  // members still breaching, opened an episode for each and raised the cluster
+  // again a dwell later. A route given up for good stops counting a dwell
+  // after it was last used, as a breach starts to after one. A cluster still
+  // arming has no such grace: it needs its quorum on the head itself on every
+  // tick of its dwell.
+  const lately = new Map<number, number[]>();
+  for (const [k, e] of state) {
+    const rep = Number(k.slice(0, -EDGE_SUFFIX.length));
+    if (e.onHead == null || !edgeShown(rep)) continue;
+    for (const [id, at] of e.onHead) {
+      if (Math.abs(now - at) < DWELL_MS) (lately.get(id) ?? lately.set(id, []).get(id)!).push(rep);
+    }
+  }
   const edgeReps = new Set<number>(); // repeater ids that head a cluster judged at quorum this tick
-  const edgeClusters: { rep: number; repName: string; key: string; members: number[]; since: number }[] = [];
+  const edgeClusters: { rep: number; repName: string; key: string; members: number[]; away: number; since: number }[] = [];
   const heldOffRoster: { key: string; members: number[] }[] = []; // held this tick with its head off the roster
   {
     const nodeById = new Map(nodes.map((n) => [n.nodeId, n] as const));
@@ -1839,13 +1859,13 @@ export function detectSymptoms(input: DetectInput, state: SymptomState): Symptom
     for (const node of nodes) {
       if (node.isController) continue;
       if (!degradingNow.get(node.nodeId)) continue; // only genuinely-degrading dependents
-      // The route in use only (v0.82.1). The previous one (`nlwr`) counted too,
-      // and a node that has left a repeater says nothing about it: its fault is
-      // measured on the route it uses now. In a 10-day reference log every
-      // cluster (3, 17 h of warning) reached its quorum through a previous
-      // route, so the card said all its members route through a repeater one of
-      // them had left. A node on another route shows its own card.
-      for (const r of new Set(node.stats.lwr?.repeaters ?? [])) {
+      // The route in use only (v0.82.1), and for a dwell the one it was in a
+      // shown cluster by. The previous one (`nlwr`) counted too, for as long as
+      // the driver kept it, and the card says its members route through the
+      // head. In a 10-day reference log every cluster (3, 17 h of warning)
+      // reached its quorum through a previous route. A node on another route
+      // shows its own card.
+      for (const r of new Set([...(node.stats.lwr?.repeaters ?? []), ...(lately.get(node.nodeId) ?? [])])) {
         if (r === node.nodeId) continue; // never cluster a node under itself
         const head = nodeById.get(r);
         if (head == null && !edgeShown(r)) continue; // off the roster: only a shown cluster's head, judged on its members alone
@@ -1869,13 +1889,16 @@ export function detectSymptoms(input: DetectInput, state: SymptomState): Symptom
       const since = dwell(state, k, true, now);
       edgeReps.add(rep);
       const e = state.get(k)!;
+      const onHead = (e.onHead ??= new Map());
+      const here = members.filter((m) => nodeById.get(m)?.stats.lwr?.repeaters.includes(rep));
+      for (const m of here) onHead.set(m, now);
       if (!nodeById.has(rep)) {
         e.held = true;
         heldOffRoster.push({ key: k, members });
       } else if (meshEventId) e.held = true;
       else {
         delete e.held;
-        if (since != null) edgeClusters.push({ rep, repName: nodeById.get(rep)?.name ?? `#${rep}`, key: k, members, since });
+        if (since != null) edgeClusters.push({ rep, repName: nodeById.get(rep)?.name ?? `#${rep}`, key: k, members, away: members.length - here.length, since });
       }
     }
   }
@@ -1907,7 +1930,7 @@ export function detectSymptoms(input: DetectInput, state: SymptomState): Symptom
   // cluster (mirrors the mesh subsumption) so the operator sees one shared cause,
   // not N scattered cards. chatty-device is exempt (a flooding member is its own
   // story), as is the head repeater (nodeId), which is never a member.
-  for (const { rep, repName, key: clusterKey, members, since } of edgeClusters) {
+  for (const { rep, repName, key: clusterKey, members, away, since } of edgeClusters) {
     // The head passed the gate, so nothing marked it degrading, but it can still
     // show a card of a kind that does not mark (missed-replies, quiet-node,
     // node-down …). Every per-node card is in `out` by now: name it, rather
@@ -1916,6 +1939,9 @@ export function detectSymptoms(input: DetectInput, state: SymptomState): Symptom
     const headClause = headKinds.length === 0
       ? 'and that repeater itself is not flagged'
       : `and that repeater is not marked degrading (its own card${headKinds.length === 1 ? '' : 's'}: ${headKinds.join(', ')})`;
+    const via = away === 0
+      ? `that all route through repeater #${rep} (${repName})`
+      : `that route through repeater #${rep} (${repName}), ${away} of them off that route for less than ${DWELL_MS / 60_000} minutes,`;
     out.push({
       kind: 'edge-cluster', nodeId: rep, members, severity: 'warn', sinceMs: since, basis: 'measured',
       evidence: [
@@ -1927,7 +1953,7 @@ export function detectSymptoms(input: DetectInput, state: SymptomState): Symptom
         // REMEDY, shed as whole tokens; a count survives truncation intact.
         { label: 'degraded downstream', value: `${members.length} node(s)` },
       ],
-      narrative: `${members.length} nodes that all route through repeater #${rep} (${repName}) are degrading together while the rest of the mesh is healthy, ${headClause} — the shared dependency (its link, power, or placement) is the likely common cause, not each node individually. Check that repeater before touching the downstream devices.`,
+      narrative: `${members.length} nodes ${via} are degrading together while the rest of the mesh is healthy, ${headClause} — the shared dependency (its link, power, or placement) is the likely common cause, not each node individually. Check that repeater before touching the downstream devices.`,
     });
     for (const s of out) {
       if (s.nodeId != null && s.kind !== 'chatty-device' && s.kind !== 'edge-cluster' && members.includes(s.nodeId)) {
@@ -2053,16 +2079,21 @@ const CHRONIC_RP_SUFFIX = ':chronic-return-path';
 const MISSED_REPLIES_SUFFIX = ':missed-replies';
 
 /**
- * The keys breaching on this tick whose breach has not lasted DWELL_MS yet
+ * The keys whose breach has begun and has not been seen to last DWELL_MS yet
  * (v0.82.1): the symptom is not shown, but its problem is there. The episode
- * lifecycle holds a close that falls due over one (planEpisodeLifecycle). An
- * entry this tick did not judge breaching (kept across a window it could not
- * judge, or its node off the roster) is not one. A kind with a longer dwell
- * counts for its first DWELL_MS only, so no breach holds a close for longer.
+ * lifecycle holds a close that falls due over one (planEpisodeLifecycle). A
+ * judged tick without the breach deletes the entry, and so the key. A tick
+ * that could not judge it (too few sends in the window, the node off the
+ * roster) does not: the detector keeps such an entry and matures it from its
+ * first `since`. It stops counting DWELL_MS after it was last judged, as the
+ * detector's own keep rule does. A kind with a longer dwell counts for its
+ * first DWELL_MS only.
  */
 export function armingKeys(state: SymptomState, now: number): Set<string> {
   const s = new Set<string>();
-  for (const [k, e] of state) if (e.held !== true && e.lastSeen === now && now - e.since < DWELL_MS) s.add(k);
+  for (const [k, e] of state) {
+    if (e.held !== true && e.lastSeen - e.since < DWELL_MS && now - e.lastSeen < DWELL_MS) s.add(k);
+  }
   return s;
 }
 

@@ -321,6 +321,16 @@ test('every logged symptom event has one line for the add-on log: its key, what 
   const q = step(new Map(), [symFix({ kind: 'quiet-node', sinceMs: since }), symFix({ kind: 's2-desync', sinceMs: since }), symFix({ sinceMs: since })]).next;
   assert.deepEqual(step(q, [], new Set(['7:rtt-degraded']), new Set(['7:s2-desync']), new Map([['7:quiet-node', 'node-down']])).lines,
     [`symptom 7:quiet-node handed to node-down ${S}`, `symptom 7:s2-desync withdrawn unjudged ${S}`]);
+  // Through a hold a symptom keeps its start and its members, whichever way it ends.
+  const h0 = step(new Map(), [cl(), symFix({ kind: 's2-desync', sinceMs: since })]).next;
+  const h1 = step(h0, [], new Set(['3:edge-cluster', '7:s2-desync']));
+  assert.deepEqual(h1.lines, [], 'held: nothing said');
+  assert.deepEqual(step(h1.next, [], new Set(), new Set(['7:s2-desync'])).lines,
+    [`symptom 3:edge-cluster cleared ${S} members=68,69`, `symptom 7:s2-desync withdrawn unjudged ${S}`]);
+  // A mesh-wide event is named by the key its own lines carry.
+  for (const [id, key] of [['ctrl', 'mesh:controller-degraded'], ['mesh', 'mesh:mesh-interference']]) {
+    assert.deepEqual(step(new Map(), [symFix({ sinceMs: since, subsumedBy: id })]).lines, [`symptom 7:rtt-degraded raised (warn, under ${key}) ${S}`]);
+  }
   // A start that is no date costs the line its date, never the tick.
   for (const bad of [NaN, Infinity, 8.7e15]) assert.deepEqual(step(new Map(), [symFix({ sinceMs: bad })]).lines, ['symptom 7:rtt-degraded raised (warn)']);
 });

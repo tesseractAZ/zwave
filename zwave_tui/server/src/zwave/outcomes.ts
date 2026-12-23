@@ -1712,9 +1712,10 @@ export function createOutcomeStore(opts: OutcomeStoreOptions = {}): OutcomeStore
  *   • …but not over a breach of the same symptom already in its dwell
  *     (`arming`, v0.82.1): the close waits until that breach is shown (the
  *     same episode goes on) or ends (it closes then). */
-/** The longest an episode's close waits past its confirmation window for a
- *  probe's outcome to land (v0.75.3): a node probed without pause cannot hold
- *  its episode open for ever. */
+/** The longest an episode's close waits for a probe's outcome to land, past
+ *  its confirmation window (v0.75.3) or past the last tick a breach already
+ *  back held it (v0.82.1): a node probed without pause cannot hold its episode
+ *  open for ever. */
 export const EPISODE_SETTLE_CAP_MS = 2 * 60_000;
 
 export function planEpisodeLifecycle(
@@ -1740,14 +1741,14 @@ export function planEpisodeLifecycle(
    *  most EPISODE_SETTLE_CAP_MS past the window. */
   settleAt?: (nodeId: number | null) => number | null,
   /** The keys whose breach is back but still in its dwell (`armingKeys`,
-   *  v0.82.1), and the closes such a breach has held: a mutable set this
-   *  function owns, as it does `pending`. Absent from the symptoms, the breach
+   *  v0.82.1), and the closes such a breach has held, each with the last tick
+   *  it did: a mutable map this function owns, as it does `pending`. Absent from the symptoms, the breach
    *  was invisible here, so an episode closed while the same problem was already
    *  running again: a node hovering at its RTT line was booked "improved (no
    *  action)" at a reading still over it, and the raise minutes later opened
    *  another episode with another burst of reads. A breach leaves `arming` within
    *  its dwell, so the wait is bounded by it. */
-  rearming?: { arming: ReadonlySet<string>; held: Set<string> },
+  rearming?: { arming: ReadonlySet<string>; held: Map<string, number> },
 ): { toOpen: { nodeId: number | null; kind: SymptomKind }[]; toResolve: { nodeId: number | null; kind: SymptomKind; key: string; absentSinceMs: number; closeAt: number; closeHeld: boolean }[] } {
   const epKey = (nodeId: number | null, kind: SymptomKind): string => `${nodeId ?? 'mesh'}:${kind}`;
   // A symptom is "live" (must NOT resolve) whenever it is present — INCLUDING
@@ -1762,7 +1763,7 @@ export function planEpisodeLifecycle(
   }
   // A close held is one still pending: a symptom shown again, an episode dropped
   // or a ledger wiped took its timer, and the hold goes with it.
-  if (rearming) for (const k of rearming.held) if (!pending.has(k)) rearming.held.delete(k);
+  if (rearming) for (const k of rearming.held.keys()) if (!pending.has(k)) rearming.held.delete(k);
   const openSet = new Set(openEpisodes.map((e) => e.key));
   const toOpen: { nodeId: number | null; kind: SymptomKind }[] = [];
   for (const s of symptoms) {
@@ -1777,8 +1778,12 @@ export function planEpisodeLifecycle(
     const held = holdUntil?.(ep.nodeId) ?? null;
     const start = held == null ? since : Math.max(since, held);
     const settle = settleAt?.(ep.nodeId) ?? null;
-    const settled = settle == null || now >= settle || now - start >= confirmMs + EPISODE_SETTLE_CAP_MS;
-    if (now - start >= confirmMs && rearming?.arming.has(ep.key)) { rearming.held.add(ep.key); continue; }
+    // The cap counts from the end of a hold (v0.82.1 review): counted from the
+    // nominal close, a hold of two minutes had spent it, and the probe whose
+    // acknowledgement ended the breach closed the episode before its missing
+    // reply could bring the breach back.
+    const settled = settle == null || now >= settle || now >= Math.max(start + confirmMs, rearming?.held.get(ep.key) ?? 0) + EPISODE_SETTLE_CAP_MS;
+    if (now - start >= confirmMs && rearming?.arming.has(ep.key)) { rearming.held.set(ep.key, now); continue; }
     if (now - start >= confirmMs && settled) {
       // closeAt is the NOMINAL close (v0.75.3 review). When the close waited,
       // for a probe to settle or for a breach to mature or end (v0.82.1), the

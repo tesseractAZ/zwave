@@ -1059,8 +1059,8 @@ test('the Frame row tells a routed-read history from a NoOp one, and splits a mi
     const lines = renderDetail(ctx(mkView(120, 60), d.data, d.nodes));
     return (raw ? lines : lines.map(strip)).find((l) => /Frame/.test(strip(l))) ?? '';
   };
-  assert.match(frameRow({ probesReadAsked: 0, probesReadAnswered: 0 }), /all NoOp pings: reached on a stored route/);
-  assert.match(frameRow({ probesAsked: 30, probesAnswered: 30, probesReadAsked: 30, probesReadAnswered: 30 }), /all routed reads: reached by any route, reply or not/);
+  assert.match(frameRow({ probesReadAsked: 0, probesReadAnswered: 0 }), /all NoOp pings: reached = on a stored route/);
+  assert.match(frameRow({ probesAsked: 30, probesAnswered: 30, probesReadAsked: 30, probesReadAnswered: 30 }), /all routed reads: reached = by any route, reply or not/);
   assert.match(frameRow({ probesReadAsked: 10, probesReadAnswered: 10 }), /read 10\/10 \(100%, any route\) · ping 17\/20 \(85%, stored routes\)/,
     'the lifetime tally split by frame');
   const raw = frameRow({ probesReadAsked: 10, probesReadAnswered: 10 }, true);
@@ -1090,9 +1090,9 @@ test('the all-NoOp and all-read Frame forms fit whole, 50 to 200 columns (v0.71.
   // DETAIL screen shows first.
   const cases: Array<[Record<string, number>, RegExp]> = [
     [{ probesAsked: 30, probesAnswered: 29, probesReadAsked: 0, probesReadAnswered: 0 },
-      /(all NoOp pings: reached on a stored route|all NoOp pings \(stored routes only\))\s*$/],
+      /(all NoOp pings: reached = on a stored route|all NoOp pings \(stored routes only\))\s*$/],
     [{ probesAsked: 30, probesAnswered: 30, probesReadAsked: 30, probesReadAnswered: 30 },
-      /(all routed reads: reached by any route, reply or not|all routed reads \(any route\))\s*$/],
+      /(all routed reads: reached = by any route, reply or not|all routed reads \(any route\))\s*$/],
   ];
   for (const [p, want] of cases) {
     const d = withProbes(p as never);

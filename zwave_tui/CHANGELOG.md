@@ -12,15 +12,18 @@ device answered or only acknowledged. The stored files keep their format.
   one before it, so a node that had left a repeater still counted against it.
   In a 10-day log all three such warnings (17 hours) had reached two members
   that way, and their own cards were folded under the wrong repeater. Only the
-  route in use counts now; a node on another route shows its own card.
+  route in use counts now; a node on another route shows its own card. A warning
+  already shown keeps a node for 5 minutes off the route, so that one failed
+  send does not end it.
 
 ### Fixed — an episode closed as improved while the problem was already back
 
 - An episode closes after its symptom has been gone for 10 minutes. A breach
   that had returned but not yet lasted its 5-minute dwell was not looked at, so
   the episode closed over it, and the warning minutes later opened a second one
-  with up to ten more test reads. The close now waits, at most 5 minutes, until
-  the breach is shown again (the same episode goes on) or ends (it closes then).
+  with up to ten more test reads. The close now waits until the breach is shown
+  again (the same episode goes on) or ends (it closes then): 5 minutes at most,
+  or 10 where the device sends too little to be judged.
 
 ### Added — symptoms in the add-on log
 
@@ -39,8 +42,8 @@ device answered or only acknowledged. The stored files keep their format.
 
 ### Verification
 
-- 2,434 tests, 9 of them new. 3,189 mutation-harness entries (21 labelled
-  equivalent): 28 new.
+- 2,438 tests, 13 of them new. 3,207 mutation-harness entries (21 labelled
+  equivalent): 46 new.
 
 ## 0.82.0
 

@@ -525,10 +525,10 @@ export function renderDetail(ctx: ScreenCtx): string[] {
           const toneOf = (p: number): ((s: string) => string) => (p >= 95 ? c.green : p >= 75 ? c.yellow : c.red);
           let frameText: string;
           if (ra === 0) {
-            const long = 'all NoOp pings: reached on a stored route';
+            const long = 'all NoOp pings: reached = on a stored route';
             frameText = c.grey(room >= long.length ? long : 'all NoOp pings (stored routes only)');
           } else if (na === 0) {
-            const long = 'all routed reads: reached by any route, reply or not';
+            const long = 'all routed reads: reached = by any route, reply or not';
             frameText = c.grey(room >= long.length ? long : 'all routed reads (any route)');
           } else {
             const p = pctOf(rk, ra);

@@ -543,6 +543,9 @@ test('the add-on log carries each symptom raised, and why one the data layer for
       // White-box: another node's, and a mesh one, which only a network change forgets.
       logged(r).set('7:rtt-degraded', { severity: 'watch', nodeId: 7, kind: 'rtt-degraded' });
       logged(r).set('mesh:mesh-interference', { severity: 'warn', nodeId: null, kind: 'mesh-interference' });
+      // One whose id only begins like this node's, and a cluster this node heads.
+      logged(r).set('600:rtt-degraded', { severity: 'watch', nodeId: 600, kind: 'rtt-degraded' });
+      logged(r).set('60:edge-cluster', { severity: 'warn', nodeId: 60, kind: 'edge-cluster', since: Date.UTC(2026, 0, 2), members: [6, 7] });
       if (how === 'home') {
         s.zw.home = HOME_K;
         s.zw.nodes.clear();
@@ -556,10 +559,12 @@ test('the add-on log carries each symptom raised, and why one the data layer for
         if (how === 'evict') skip += 6 * MIN; else { s.zw.addPending(60); await r.poll(); s.zw.interview(60, P3, 4); }
         await r.poll();
       }
-      const gone = `symptom 60:node-down dropped (${why}) since=…`;
-      assert.deepEqual(symptomLines(r), how === 'home' ? [raised, gone, `symptom 7:rtt-degraded dropped (${why})`, `symptom mesh:mesh-interference dropped (${why})`] : [raised, gone], how);
+      const gone = `symptom 60:node-down dropped (${why}) since=…`, cluster = `symptom 60:edge-cluster dropped (${why}) since=… members=6,7`;
+      assert.deepEqual(symptomLines(r), how === 'home'
+        ? [raised, gone, `symptom 7:rtt-degraded dropped (${why})`, `symptom mesh:mesh-interference dropped (${why})`, `symptom 600:rtt-degraded dropped (${why})`, cluster]
+        : [raised, gone, cluster], how);
       assert.equal(r.cleared(60), false, `${how}: and the Log says nothing cleared`);
-      assert.deepEqual([...logged(r).keys()], how === 'home' ? [] : ['7:rtt-degraded', 'mesh:mesh-interference'], how);
+      assert.deepEqual([...logged(r).keys()], how === 'home' ? [] : ['7:rtt-degraded', 'mesh:mesh-interference', '600:rtt-degraded'], how);
     }, 5 * MIN);
   }
 });
@@ -578,7 +583,7 @@ test('the add-on log carries a symptom\'s end as the Log does: cleared, from the
 });
 
 const heldMark = (r: Run, n: number) => ((r.zd as unknown as { returnedUnready: Map<number, unknown> }).returnedUnready).has(n);
-const logged = (r: Run) => (r.zd as unknown as { loggedSymptomKeys: Map<string, { severity: string; nodeId: number | null; kind: string }> }).loggedSymptomKeys;
+const logged = (r: Run) => (r.zd as unknown as { loggedSymptomKeys: Map<string, { severity: string; nodeId: number | null; kind: string; since?: number; members?: number[] }> }).loggedSymptomKeys;
 /** Replace node 60 (node-down raised) and read the replacement back Alive and not ready. */
 async function replacedBack(r: Run, s: Sim, status = 4): Promise<void> {
   raise(r, 60);

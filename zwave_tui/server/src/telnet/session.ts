@@ -1171,7 +1171,7 @@ export class TuiSession {
     // miss as a LOG line. With no runner nothing judges it, and the notice
     // keeps HA's own caveat: the request was sent, the answer is not known.
     const pingNote = res.ok && action.kind === 'ping'
-      ? (this.data.autoPingState?.() != null ? 'auto-ping judges whether it answered — see LOG (e)' : 'HA does not return the answer — watch its Status / Last-seen')
+      ? (this.data.autoPingState?.() != null ? 'auto-ping judges whether it was reached — see LOG (e)' : 'HA does not return the answer — watch its Status / Last-seen')
       : '';
     const note = [res.ok ? res.message.split(' — ').slice(1).join(' — ') : '', pingNote].filter(Boolean).join(' · ');
     this.actionNotice = res.ok ? `✓  ${action.label}` : res.unknown ? `◷  ${res.message}` : `✗  ${res.message}`;

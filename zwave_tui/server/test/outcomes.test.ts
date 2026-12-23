@@ -405,15 +405,15 @@ test('lifecycle: a close that falls due over a breach already re-arming waits fo
   const open = [openEp(57, 'rtt-degraded')];
   const confirm = 600_000;
   const K = '57:rtt-degraded';
-  const run = (pending: Map<string, number>, held: Set<string>, now: number, arming: string[], syms: Sym[] = []) =>
+  const run = (pending: Map<string, number>, held: Map<string, number>, now: number, arming: string[], syms: Sym[] = []) =>
     planEpisodeLifecycle(syms, open, pending, now, confirm, undefined, undefined, { arming: new Set(arming), held });
   // The breach is back before the window ends, and still in its dwell when it does.
-  let pending = new Map<string, number>(), held = new Set<string>();
+  let pending = new Map<string, number>(), held = new Map<string, number>();
   run(pending, held, 0, []);
   assert.equal(run(pending, held, confirm - 60_000, [K]).toResolve.length, 0);
   assert.equal(held.size, 0, 'nothing is held before the window ends');
   assert.equal(run(pending, held, confirm, [K]).toResolve.length, 0, 'the close is due, and waits');
-  assert.deepEqual([pending.get(K), [...held]], [0, [K]], 'its window is kept, not started again');
+  assert.deepEqual([pending.get(K), [...held]], [0, [[K, confirm]]], 'its window is kept, not started again');
   // It matures: the symptom is shown again, and the episode never closed.
   let r = run(pending, held, confirm + 240_000, [], [{ nodeId: 57, kind: 'rtt-degraded' }]);
   assert.deepEqual([r.toResolve.length, r.toOpen.length, pending.size, held.size], [0, 0, 0, 0], 'one episode throughout; the hold went with its timer');
@@ -423,7 +423,7 @@ test('lifecycle: a close that falls due over a breach already re-arming waits fo
   assert.deepEqual(r.toResolve.map((x) => [x.closeAt, x.closeHeld]), [[2_000_000 + confirm, false]]);
 
   // Or it ends in its dwell: closed on that tick, at the nominal close.
-  pending = new Map(); held = new Set();
+  pending = new Map(); held = new Map();
   run(pending, held, 0, []);
   run(pending, held, confirm, [K]);
   assert.equal(run(pending, held, confirm + 60_000, [K]).toResolve.length, 0);
@@ -433,14 +433,47 @@ test('lifecycle: a close that falls due over a breach already re-arming waits fo
   assert.deepEqual([pending.size, held.size], [0, 0]);
 
   // Another symptom's breach, or another node's, holds nothing.
-  pending = new Map(); held = new Set();
+  pending = new Map(); held = new Map();
   run(pending, held, 0, []);
   assert.equal(run(pending, held, confirm, ['57:route-churn', '5:rtt-degraded']).toResolve.length, 1);
 });
 
+test('lifecycle: after a hold the close still waits for a probe in flight, up to the cap counted from the end of the hold (v0.82.1 review)', () => {
+  // The probe's acknowledgement dilutes the rate and ends the breach on one
+  // tick; its missing reply, which brings the breach back, lands on the next.
+  const open = [openEp(57, 'return-path-degraded')];
+  const confirm = 600_000, S = 10_000;
+  const K = '57:return-path-degraded';
+  for (const hold of [60_000, 120_000, 180_000, 270_000]) {
+    const pending = new Map<string, number>(), held = new Map<string, number>();
+    const end = confirm + hold;
+    const at = (now: number, arming: boolean, settle: number) =>
+      planEpisodeLifecycle([], open, pending, now, confirm, undefined, () => settle, { arming: new Set(arming ? [K] : []), held });
+    at(0, false, 0);
+    for (let t = confirm; t < end; t += S) assert.equal(at(t, true, t + 29_000).toResolve.length, 0, `held ${hold}: +${t}`);
+    for (let t = end; t < end + 30_000; t += S) assert.equal(at(t, false, end + 29_000).toResolve.length, 0, `held ${hold}: the breach is over, the probe in flight`);
+    assert.deepEqual(at(end + 30_000, false, end + 29_000).toResolve.map((x) => [x.closeAt, x.closeHeld]), [[confirm, true]], `held ${hold}: closed once it settled`);
+    assert.deepEqual([pending.size, held.size], [0, 0]);
+  }
+  // A node probed without pause: the cap, from the last tick the breach held it.
+  const pending = new Map<string, number>(), held = new Map<string, number>();
+  const at = (now: number, arming: boolean) => planEpisodeLifecycle([], open, pending, now, confirm, undefined, () => now + 30_000, { arming: new Set(arming ? [K] : []), held });
+  at(0, false);
+  at(confirm + 180_000, true);
+  assert.equal(at(confirm + 180_000 + EPISODE_SETTLE_CAP_MS - 1, false).toResolve.length, 0);
+  assert.equal(at(confirm + 180_000 + EPISODE_SETTLE_CAP_MS, false).toResolve.length, 1);
+});
+
+test('lifecycle: a mesh-wide episode\'s close waits for its own breach too (v0.82.1 review)', () => {
+  const open = [openEp(null, 'mesh-interference')];
+  const pending = new Map<string, number>(), held = new Map<string, number>();
+  const at = (now: number, arming: string[]) => planEpisodeLifecycle([], open, pending, now, 600_000, undefined, undefined, { arming: new Set(arming), held }).toResolve.length;
+  assert.deepEqual([at(0, []), at(600_000, ['mesh:mesh-interference']), at(660_000, [])], [0, 0, 1]);
+});
+
 test('lifecycle: a breach re-arming that ended before the window did leaves the close as it was (v0.82.1)', () => {
   const open = [openEp(57, 'rtt-degraded')];
-  const pending = new Map<string, number>(), held = new Set<string>();
+  const pending = new Map<string, number>(), held = new Map<string, number>();
   const at = (now: number, arming: string[]) => planEpisodeLifecycle([], open, pending, now, 600_000, undefined, undefined, { arming: new Set(arming), held });
   at(0, []);
   at(300_000, ['57:rtt-degraded']);

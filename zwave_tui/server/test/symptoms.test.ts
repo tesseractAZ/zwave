@@ -365,13 +365,103 @@ test('EDGE-CLUSTER: members are grouped by the route in use, never by a previous
   // The other way round: the previous route says nothing against the one in use.
   const moved = run(via([10], [11]), via([10], []));
   assert.deepEqual([moved.cluster?.nodeId, moved.cluster?.members], [10, [6, 7]]);
-  // A shown cluster ends when a member's route in use leaves the head.
-  const left = run(via([10], null), via([], [10]), both.state, T + 9 * MIN, 0);
-  assert.equal(left.cluster, undefined, 'the quorum is gone on that tick');
+  // Both routes through the head count once, and a hop that failed on the route
+  // in use neither drops it nor brings the previous one in.
+  const failed = (s: NodeStats): NodeStats => ({ ...s, lwr: { ...s.lwr!, routeFailedBetween: [10, 6] } });
+  assert.deepEqual(run(via([10], [10, 11]), via([10], null)).cluster?.members, [6, 7], 'the head is on both of #6\'s routes');
+  assert.deepEqual(run(failed(via([10], null)), via([10], null)).cluster?.members, [6, 7], 'a failed hop on the route in use');
+  assert.equal(run(failed(via([11], [10])), via([10], null)).cluster, undefined, 'a failed route in use does not count the previous one');
+  // A shown cluster ends once a member has been off the head for a dwell.
+  const left = run(via([10], null), via([], [10]), both.state, T + 9 * MIN, 4);
+  assert.equal(left.cluster, undefined, 'last on #10 five minutes ago: the quorum is gone');
   assert.deepEqual(left.own, [6, 7]);
 });
 
-test('EDGE-CLUSTER: a shown cluster held under a mesh event, or with its head off the roster, also ends when a member\'s route in use leaves the head (v0.82.1)', () => {
+test('EDGE-CLUSTER: a member\'s brief failover does not end a shown cluster, nor its own card show meanwhile; five minutes off the head do, and one still arming has no such grace (v0.82.1 review)', () => {
+  const S = 10_000;
+  const bad = (now: number) => window(now, 12, BAD);
+  const at = (now: number, sixOn: boolean, sevenOn: boolean, sevenBad = true, extra: number[] = []) => input({ now,
+    nodes: [node(1), node(10, { name: 'Hall', stats: st([]) }), node(11, { stats: st([]) }), node(6, { stats: st(sixOn ? [10] : [11]) }), node(7, { stats: st(sevenOn ? [10] : [11]) }),
+      ...extra.map((n) => node(n, { stats: st([11]) }))],
+    recent: new Map([[10, window(now, 12, OK)], [11, window(now, 12, OK)], [6, bad(now)], [7, sevenBad ? bad(now) : window(now, 12, OK)], ...extra.map((n) => [n, bad(now)] as [number, EvidenceSample[]])]) });
+  const cardOf = (out: Symptom[]) => out.find((s) => s.kind === 'edge-cluster');
+  const own = (out: Symptom[]) => out.filter((s) => s.kind === 'return-path-degraded' && s.subsumedBy == null).map((s) => s.nodeId).sort();
+  const shown = (): SymptomState => {
+    const state: SymptomState = new Map();
+    let out: Symptom[] = [];
+    for (let t = 0; t <= DWELL_MS; t += S) out = detectSymptoms(at(T + t, true, true), state);
+    assert.deepEqual(cardOf(out)?.members, [6, 7], 'fixture guard: shown');
+    return state;
+  };
+  const T1 = T + DWELL_MS; // the last tick both were on #10
+
+  // Ninety minutes, #7 on another route for one tick in every twenty minutes.
+  {
+    const state: SymptomState = new Map();
+    let ticks = 0;
+    for (let t = 0; t <= 90 * MIN; t += S) {
+      const off = t > 0 && t % (20 * MIN) === 10 * MIN;
+      const out = detectSymptoms(at(T + t, true, !off), state);
+      if (t < DWELL_MS) continue;
+      ticks++;
+      const c = cardOf(out);
+      assert.deepEqual([c?.members, c?.sinceMs, own(out)], [[6, 7], T, []], `+${t / 1000} s`);
+      assert.equal(c!.narrative.includes('that all route through repeater #10 (Hall) are degrading'), !off, `+${t / 1000} s: ${c!.narrative}`);
+      if (off) assert.match(c!.narrative, /^2 nodes that route through repeater #10 \(Hall\), 1 of them off that route for less than 5 minutes, are degrading together/);
+    }
+    assert.equal(ticks, 511);
+  }
+  // Off for good: it counts until a dwell after it was last on the head.
+  {
+    const state = shown();
+    for (let t = S; t < DWELL_MS; t += S) assert.ok(cardOf(detectSymptoms(at(T1 + t, true, false), state)), `+${t / 1000} s off`);
+    const out = detectSymptoms(at(T1 + DWELL_MS, true, false), state);
+    assert.deepEqual([cardOf(out), own(out), state.has('10:edge-cluster')], [undefined, [6, 7], false]);
+  }
+  // Back on it in between, the time off starts again.
+  {
+    const state = shown();
+    for (let t = S; t < 4 * MIN; t += S) detectSymptoms(at(T1 + t, true, false), state);
+    detectSymptoms(at(T1 + 4 * MIN, true, true), state);
+    assert.ok(cardOf(detectSymptoms(at(T1 + 8 * MIN, true, false), state)), 'four minutes off, twice');
+    assert.equal(cardOf(detectSymptoms(at(T1 + 9 * MIN, true, false), state)), undefined);
+  }
+  // A member that recovers is gone at once, off the head or on it: only the route has the grace.
+  {
+    const state = shown();
+    detectSymptoms(at(T1 + S, true, false), state);
+    detectSymptoms(at(T1 + 2 * S, true, false, false), state);
+    assert.equal(state.has('10:edge-cluster'), false);
+  }
+  // A cluster still arming needs its quorum on the head on every tick.
+  {
+    const state: SymptomState = new Map();
+    for (let t = 0; t < DWELL_MS; t += S) detectSymptoms(at(T + t, true, true), state);
+    detectSymptoms(at(T1, true, false), state);
+    assert.equal(state.has('10:edge-cluster'), false, 'a tick off ends its dwell');
+    detectSymptoms(at(T1 + S, true, true), state);
+    assert.equal(state.get('10:edge-cluster')?.since, T1 + S, 'and the next one starts afresh');
+  }
+  // A node that was never a member is not one for having routed through the head while it was well.
+  {
+    const state: SymptomState = new Map();
+    const with8 = (now: number, eightOn: boolean, eightBad: boolean) => {
+      const b = at(now, true, true);
+      const w = eightBad ? bad(now) : window(now, 12, OK);
+      return { ...b, nodes: [...b.nodes, node(8, { stats: st(eightOn ? [10] : [11]) })], recent: (id: number) => (id === 8 ? w : b.recent(id)), latest: (id: number) => (id === 8 ? w.at(-1) : b.latest(id)) };
+    };
+    for (let t = 0; t <= DWELL_MS; t += S) detectSymptoms(with8(T + t, true, false), state);
+    assert.deepEqual(cardOf(detectSymptoms(with8(T1 + S, false, true), state))?.members, [6, 7]);
+  }
+  // A clock stepped back past the last time on the head ends the count, not stretches it.
+  {
+    const state = shown();
+    assert.equal(cardOf(detectSymptoms(at(T1 - 60 * MIN, true, false), state)), undefined);
+    assert.equal(state.has('10:edge-cluster'), false);
+  }
+});
+
+test('EDGE-CLUSTER: a shown cluster held under a mesh event, or with its head off the roster, also ends when a member has been off the head for five minutes, not at a brief failover (v0.82.1)', () => {
   const on: NodeStats = st([10]);
   const gone: NodeStats = { ...st([]), nlwr: st([10]).lwr };
   const fill = [20, 21, 22, 23, 24, 25, 26, 27];
@@ -385,24 +475,32 @@ test('EDGE-CLUSTER: a shown cluster held under a mesh event, or with its head of
     assert.ok(settle((now) => at(now, on, true, false), state, T, 8).some((s) => s.kind === 'edge-cluster'), `${tag}: fixture guard, shown`);
     settle((now) => at(now, on, mesh, mesh), state, T + 9 * MIN, 8);
     assert.equal(state.get('10:edge-cluster')?.held, true, `${tag}: fixture guard, held`);
-    detectSymptoms(at(T + 18 * MIN, gone, mesh, mesh), state);
+    for (const m of [18, 19, 20, 21]) {
+      detectSymptoms(at(T + m * MIN, gone, mesh, mesh), state);
+      assert.equal(state.get('10:edge-cluster')?.held, true, `${tag}: ${m - 17} min off the head, still held`);
+    }
+    detectSymptoms(at(T + 22 * MIN, gone, mesh, mesh), state);
     assert.equal(state.has('10:edge-cluster'), false, `${tag}: below its quorum, it ends`);
   }
 });
 
-test('armingKeys: a breach judged on this tick and still in its first DWELL_MS; not a matured, held or unjudged one (v0.82.1)', () => {
+test('armingKeys: a breach not yet seen to last DWELL_MS, judged on this tick or within a dwell of it; not a matured or held one (v0.82.1)', () => {
   const state: SymptomState = new Map([
     ['5:rtt-degraded', { since: T - 60_000, lastSeen: T, hits: 2 }],
     ['6:rtt-degraded', { since: T, lastSeen: T, hits: 1 }],                        // began on this tick
     ['7:rtt-degraded', { since: T - DWELL_MS + 1, lastSeen: T, hits: 9 }],
     ['8:rtt-degraded', { since: T - DWELL_MS, lastSeen: T, hits: 9 }],             // matured: shown
-    ['9:rtt-degraded', { since: T - 60_000, lastSeen: T - 10_000, hits: 2 }],      // not judged on this tick
+    ['9:rtt-degraded', { since: T - 60_000, lastSeen: T - 10_000, hits: 2 }],      // this tick could not judge it
+    ['14:return-path-degraded', { since: T - DWELL_MS - 60_000, lastSeen: T - 61_000, hits: 5 }], // older than a dwell, never judged so
+    ['15:return-path-degraded', { since: T - DWELL_MS - 60_000, lastSeen: T - DWELL_MS + 1, hits: 2 }],
+    ['16:return-path-degraded', { since: T - DWELL_MS - 60_000, lastSeen: T - DWELL_MS, hits: 2 }], // unjudged for a dwell
     ['11:s2-desync', { since: T - 60_000, lastSeen: T, hits: 2, held: true }],     // held
     ['12:chronic-return-path', { since: T - 60_000, lastSeen: T, hits: 2 }],
     ['13:chronic-return-path', { since: T - 60 * 60_000, lastSeen: T, hits: 60 }], // two days to go: not waited for
     ['mesh:mesh-interference', { since: T - 60_000, lastSeen: T, hits: 2 }],
   ]);
-  assert.deepEqual([...armingKeys(state, T)].sort(), ['12:chronic-return-path', '5:rtt-degraded', '6:rtt-degraded', '7:rtt-degraded', 'mesh:mesh-interference']);
+  assert.deepEqual([...armingKeys(state, T)].sort(), ['12:chronic-return-path', '14:return-path-degraded', '15:return-path-degraded',
+    '5:rtt-degraded', '6:rtt-degraded', '7:rtt-degraded', '9:rtt-degraded', 'mesh:mesh-interference']);
 });
 
 test('EDGE-CLUSTER: a head showing a card of its own that does not mark it degrading is named, not "not flagged" (v0.82.0 review)', () => {
@@ -787,7 +885,7 @@ test('EDGE-CLUSTER: a shown cluster is HELD under a mesh event while it keeps it
   assert.deepEqual(kindsOf(out), ['edge-cluster'], 'fixture guard: the cluster is shown');
   for (let m = 7; m <= 12; m++) out = detectSymptoms(supInput(T + m * MIN, [2, 3, 4, 5, 6]), state);
   assert.deepEqual(kindsOf(out), ['mesh-interference'], 'the mesh event is shown, the cluster is not');
-  assert.deepEqual({ ...state.get('10:edge-cluster'), lastSeen: 0, hits: 0 }, { since: T, lastSeen: 0, hits: 0, held: true }, 'held, from its first since');
+  assert.deepEqual({ ...state.get('10:edge-cluster'), lastSeen: 0, hits: 0, onHead: 0 }, { onHead: 0, since: T, lastSeen: 0, hits: 0, held: true }, 'held, from its first since');
   assert.ok(heldSymptoms(state).some((h) => h.key === '10:edge-cluster' && h.nodeId === 10), 'live for the Log and the episode');
   for (let m = 13; m <= 16; m++) out = detectSymptoms(supInput(T + m * MIN, [2, 3, 4, 5, 6]), state);
   assert.equal(state.get('10:edge-cluster')?.held, true, 'held for as long as the event lasts');
@@ -984,7 +1082,7 @@ test('EDGE-CLUSTER: a held cluster whose head degrades too under the event stays
     const out = detectSymptoms(supInput(T + m * MIN, [2, 3, 4, 5, 6, 10]), state);
     assert.deepEqual(kindsOf(out), ['mesh-interference'], `T+${m}: fixture guard, the event goes on`);
     assert.ok(state.has('10:return-path-degraded'), `T+${m}: fixture guard, the head degrades`);
-    assert.deepEqual({ ...state.get('10:edge-cluster'), lastSeen: 0, hits: 0 }, { since: T, lastSeen: 0, hits: 0, held: true }, `T+${m}: still held, from its first since`);
+    assert.deepEqual({ ...state.get('10:edge-cluster'), lastSeen: 0, hits: 0, onHead: 0 }, { onHead: 0, since: T, lastSeen: 0, hits: 0, held: true }, `T+${m}: still held, from its first since`);
   }
   // The event ends with the head healthy again: shown at once, from T.
   const back = detectSymptoms(supInput(T + 17 * MIN, [2, 3]), state);

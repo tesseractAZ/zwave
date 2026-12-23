@@ -108,7 +108,7 @@ configuration:
       never proven alive, so an unplugged outlet can read "Alive" indefinitely —
       and a lone unanswered ping can mark a working one Dead, which is why the
       sweep reads. Every node is asked on the same
-      cadence, chatty or not, so its answered/asked ratio measures reachability
+      cadence, chatty or not, so its reached/asked ratio measures reachability
       rather than how talkative it is. One probe per tick, stalest first, under
       the same suppressors as auto-ping. A tick comes once a minute, so asking N
       nodes takes at least N minutes, even when this value is lower. Runs only
