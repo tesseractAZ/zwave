@@ -530,6 +530,53 @@ test('registry loads (v0.82.0): a replacement whose security bootstrap keeps the
   }, 5 * MIN);
 });
 
+/** The add-on log's symptom lines, their dates out (v0.82.1). */
+const symptomLines = (r: Run) => r.logs.filter((l) => l.startsWith('symptom ')).map((l) => l.replace(/ since=\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ/, ' since=…'));
+
+test('the add-on log carries each symptom raised, and why one the data layer forgets has no end: its node left, its device changed, or another network took over (v0.82.1)', async () => {
+  for (const [how, why] of [['evict', 'its node left the network'], ['swap', 'its device changed'], ['home', 'another network']] as const) {
+    const s = baseSim();
+    await withSim(s, async (r) => {
+      raise(r, 60);
+      const raised = 'symptom 60:node-down raised (crit) since=…';
+      assert.deepEqual(symptomLines(r), [raised], `${how}: one line at the raise, none per tick`);
+      // White-box: another node's, and a mesh one, which only a network change forgets.
+      logged(r).set('7:rtt-degraded', { severity: 'watch', nodeId: 7, kind: 'rtt-degraded' });
+      logged(r).set('mesh:mesh-interference', { severity: 'warn', nodeId: null, kind: 'mesh-interference' });
+      if (how === 'home') {
+        s.zw.home = HOME_K;
+        s.zw.nodes.clear();
+        s.zw.nodes.set(1, { p: '271:1:1', ready: true, status: 4 });
+        s.zw.setup(true);
+        await r.poll();
+        await r.poll();
+      } else {
+        s.zw.removeNode(60, how === 'evict' ? 'excluded' : 'replaced');
+        await r.poll();
+        if (how === 'evict') skip += 6 * MIN; else { s.zw.addPending(60); await r.poll(); s.zw.interview(60, P3, 4); }
+        await r.poll();
+      }
+      const gone = `symptom 60:node-down dropped (${why}) since=…`;
+      assert.deepEqual(symptomLines(r), how === 'home' ? [raised, gone, `symptom 7:rtt-degraded dropped (${why})`, `symptom mesh:mesh-interference dropped (${why})`] : [raised, gone], how);
+      assert.equal(r.cleared(60), false, `${how}: and the Log says nothing cleared`);
+      assert.deepEqual([...logged(r).keys()], how === 'home' ? [] : ['7:rtt-degraded', 'mesh:mesh-interference'], how);
+    }, 5 * MIN);
+  }
+});
+
+test('the add-on log carries a symptom\'s end as the Log does: cleared, from the dwell start it was raised with (v0.82.1)', async () => {
+  const s = baseSim();
+  await withSim(s, async (r) => {
+    raise(r, 60);
+    const at = r.logs.find((l) => l.startsWith('symptom 60:node-down raised'))!.split('since=')[1];
+    s.zw.nodes.get(60)!.status = 4;
+    await r.poll();
+    assert.equal(r.tick(60), false, 'fixture guard: ended');
+    assert.equal(r.cleared(60), true, 'fixture guard: the Log says so');
+    assert.deepEqual(r.logs.filter((l) => l.startsWith('symptom ')).slice(1), [`symptom 60:node-down cleared since=${at}`]);
+  });
+});
+
 const heldMark = (r: Run, n: number) => ((r.zd as unknown as { returnedUnready: Map<number, unknown> }).returnedUnready).has(n);
 const logged = (r: Run) => (r.zd as unknown as { loggedSymptomKeys: Map<string, { severity: string; nodeId: number | null; kind: string }> }).loggedSymptomKeys;
 /** Replace node 60 (node-down raised) and read the replacement back Alive and not ready. */

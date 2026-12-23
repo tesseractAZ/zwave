@@ -71,7 +71,7 @@ import { createBaselineStore, bandOf, N_BANDS, RTT_MAD_FLOOR, type BaselineStore
 import { refusalScope } from './planner';
 import { noteDrop, burstsOf, type Burst } from './repeatedFrames';
 import { sleeperWatch, latchWatch, type Declared, type SleeperWatch, type WatchLatch } from './missedReport';
-import { detectSymptoms, symptomaticNodes, armingNodes, heldOnlyNodes, heldSymptoms, nodeDownCarry, seedNodeDown, type DriverStart, windowTimeoutRate, rttFoldResidue, rttYardstick, type RttYardstick, WINDOW_MS as SYMPTOM_WINDOW_MS, DWELL_MS as SYMPTOM_DWELL_MS, WEAK_EVENT_LOOKBACK_MS, CHRONIC_DAYS_MS, type Symptom, type SymptomKind, type SymptomState, type Severity } from './symptoms';
+import { detectSymptoms, symptomaticNodes, armingKeys, armingNodes, heldOnlyNodes, heldSymptoms, nodeDownCarry, seedNodeDown, type DriverStart, windowTimeoutRate, rttFoldResidue, rttYardstick, type RttYardstick, WINDOW_MS as SYMPTOM_WINDOW_MS, DWELL_MS as SYMPTOM_DWELL_MS, WEAK_EVENT_LOOKBACK_MS, CHRONIC_DAYS_MS, type Symptom, type SymptomKind, type SymptomState, type Severity } from './symptoms';
 import { createOutcomeStore, windowMetrics, degradedSpan, confirmBurstDue, planEpisodeLifecycle, metricOf, type OutcomeStore, type Efficacy, rttSeedBefore } from './outcomes';
 import { isPingCandidate, ANSWER_GRACE_MS, ROSTER_DEPART_MS, type AutoPingSnapshot } from './autoPing';
 import { createNodeDownHold } from './nodeDownHold';
@@ -1272,6 +1272,9 @@ class ZwaveDataImpl implements ZwaveData {
   /** Symptom key → first tick it went absent, for the confirmation-window before
    *  an episode is resolved (an improvement must HOLD, not just blink). */
   private readonly pendingResolve = new Map<string, number>();
+  /** Closes held because the same symptom's breach is arming again (v0.82.1);
+   *  planEpisodeLifecycle owns it, and drops a key whose timer is gone. */
+  private readonly closeHeldRearming = new Set<string>();
   /** Episode key → the first engine tick nothing judged its symptom (v0.82.0
    *  review); why is read at the frame, `unjudgedWhy`. Kept through the confirmation window that follows an
    *  unjudged span: a symptom absent when it is judged again was last seen
@@ -2084,9 +2087,12 @@ class ZwaveDataImpl implements ZwaveData {
       return !expired.has(k) && !handed.has(k);
     };
     for (const [k, was] of this.loggedSymptomKeys) if (notJudged(k, was.nodeId, was.kind)) unjudged.add(k);
-    const { next, events } = diffSymptomLog(this.loggedSymptomKeys, symptoms, unjudged, expired, handed);
+    const { next, events, lines } = diffSymptomLog(this.loggedSymptomKeys, symptoms, unjudged, expired, handed);
     this.loggedSymptomKeys = next;
     for (const e of events) this.pushEvent('net', e.severity, 'symptom', e.nodeId, e.text);
+    // The add-on log too (v0.82.1): the ring is in memory and holds the newest
+    // LOG_MAX events, so once a card was gone nothing told when it had been up.
+    for (const l of lines) this.log(l);
     const shownKeys = new Set(symptoms.map((s) => `${s.nodeId ?? 'mesh'}:${s.kind}`));
     this.lastUnshown = [...next].filter(([k]) => !shownKeys.has(k)).map(([k, was]) => ({ key: k, nodeId: was.nodeId, kind: was.kind,
       held: !notJudged(k, was.nodeId, was.kind) && (was.nodeId == null || onRoster.has(was.nodeId)) }));
@@ -2186,7 +2192,8 @@ class ZwaveDataImpl implements ZwaveData {
     // experiment for it, as it is for a subsumed one.
     const live = symptoms.map((s) => (s.heldUnder != null ? { ...s, held: true } : s));
     const { toOpen, toResolve } = planEpisodeLifecycle([...live, ...held.map((h) => ({ nodeId: h.nodeId, kind: h.kind, held: true }))], oc.openEpisodes(), this.pendingResolve, now, CONFIRM_MS,
-      (nodeId) => this.holdRelease(nodeId, now), (nodeId) => this.probeSettleAt(nodeId));
+      (nodeId) => this.holdRelease(nodeId, now), (nodeId) => this.probeSettleAt(nodeId),
+      { arming: armingKeys(this.symptomState, now), held: this.closeHeldRearming });
     // Capture the degraded before-window at onset and the settled after-window
     // at resolution (well past the transition, thanks to the confirm window).
     //
@@ -2349,7 +2356,7 @@ class ZwaveDataImpl implements ZwaveData {
       // that first absence to tell a blink from a sampling limit (v0.64.6).
       // Through v0.64.5 it saw only open-to-resolve, at least 10 minutes by
       // construction, so every blink closed "undersampled".
-      const ep = oc.resolve(r.nodeId, r.kind, now, r.heldForProbe ? this.heldAfterWindow(r.nodeId, r.closeAt) : this.nodeWindow(r.nodeId, now),
+      const ep = oc.resolve(r.nodeId, r.kind, now, r.closeHeld ? this.heldAfterWindow(r.nodeId, r.closeAt) : this.nodeWindow(r.nodeId, now),
         // …and an unjudged span the absence ended is not live time either
         // (v0.82.0 review): a five-minute roster blink read `live=11m`.
         { unprobeable, absentSinceMs: this.unjudgedSince.get(r.key) ?? r.absentSinceMs });
@@ -3849,7 +3856,7 @@ class ZwaveDataImpl implements ZwaveData {
           for (const k of [...this.symptomState.keys()]) if (k.startsWith(`${id}:`)) this.symptomState.delete(k);
           // Its logged symptoms go without a line (v0.82.0 review): none ended,
           // and the departure is logged on its own.
-          for (const k of [...this.loggedSymptomKeys.keys()]) if (k.startsWith(`${id}:`)) this.loggedSymptomKeys.delete(k);
+          this.dropLoggedSymptoms('its node left the network', `${id}:`);
           // Baselines too (v0.35 review): the onNodeRemoved hook only covers a
           // removal issued from THIS TUI. A node excluded or removed from HA's
           // own UI arrives here with its learned normals still keyed to the id
@@ -4099,7 +4106,7 @@ class ZwaveDataImpl implements ZwaveData {
         // A network change WIPES state; it does not "resolve" symptoms. No
         // clearance events on this path — the old mesh's symptoms did not end,
         // they stopped being ours to know about.
-        this.loggedSymptomKeys.clear();
+        this.dropLoggedSymptoms('another network');
         // M5 ledger is per-mesh too — wipe episodes + learned efficacy AND
         // persist the empty state, else a restart would reload the OLD network's
         // learning from /data (the reset must write THROUGH to disk).
@@ -4507,7 +4514,7 @@ class ZwaveDataImpl implements ZwaveData {
     // The operator's removal of the old device is served with it (v0.82.0 review).
     this.removedNodes.delete(nodeId);
     for (const k of [...this.symptomState.keys()]) if (k.startsWith(`${nodeId}:`)) this.symptomState.delete(k);
-    for (const k of [...this.loggedSymptomKeys.keys()]) if (k.startsWith(`${nodeId}:`)) this.loggedSymptomKeys.delete(k);
+    this.dropLoggedSymptoms('its device changed', `${nodeId}:`);
     this.forgetNodeBaselines(nodeId);
     this.statsByNode.delete(nodeId);
     this.routeFailMark.delete(nodeId);
@@ -4676,6 +4683,17 @@ class ZwaveDataImpl implements ZwaveData {
       ...extra,
     });
     if (this.logRing.length > LOG_MAX) this.logRing.length = LOG_MAX;
+  }
+
+  /** Forget the logged symptoms of a node, or all of them (v0.82.1). None ended,
+   *  so the ring gets no "cleared"; the add-on log says why each raise has no
+   *  end, or it would read as one still up. */
+  private dropLoggedSymptoms(why: string, prefix = ''): void {
+    for (const [k, was] of [...this.loggedSymptomKeys]) {
+      if (!k.startsWith(prefix)) continue;
+      this.loggedSymptomKeys.delete(k);
+      this.log(symptomLogLine(k, `dropped (${why})`, was));
+    }
   }
 
   /** Has a reconnect superseded the run that captured `epoch`? Logged once per
@@ -6160,6 +6178,23 @@ export interface LoggedSymptom {
   severity: Severity;
   nodeId: number | null;
   kind: SymptomKind;
+  /** Its dwell start when it was raised (v0.82.1). */
+  since?: number;
+  /** Every member an edge-cluster has had while shown, ids ascending (v0.82.1). */
+  members?: number[];
+}
+
+/**
+ * One symptom transition as the add-on's own log carries it (v0.82.1):
+ * `symptom 3:edge-cluster cleared since=2026-12-22T03:56:50Z members=68,69`.
+ * The key reads as the episode lines' does. Ids only, no device names: an
+ * operator may paste this log into an issue.
+ */
+export function symptomLogLine(key: string, what: string, was: Pick<LoggedSymptom, 'since' | 'members'>): string {
+  const at = was.since == null ? NaN : new Date(was.since).getTime(); // NaN too for a date out of range
+  return `symptom ${key} ${what}` +
+    (Number.isFinite(at) ? ` since=${new Date(at).toISOString().slice(0, 19)}Z` : '') +
+    (was.members?.length ? ` members=${was.members.join(',')}` : '');
 }
 
 const SEV_ORDER: Record<Severity, number> = { watch: 0, warn: 1, crit: 2 };
@@ -6200,33 +6235,40 @@ export function diffSymptomLog(
    *  that kind (v0.82.0 review: a quiet-node at node-down's raise): handed
    *  over, not "cleared", since the problem went on under the other kind. */
   handedOver: ReadonlyMap<string, SymptomKind> = new Map(),
-): { next: Map<string, LoggedSymptom>; events: { severity: LogEvent['severity']; nodeId: number | null; text: string }[] } {
+): { next: Map<string, LoggedSymptom>; events: { severity: LogEvent['severity']; nodeId: number | null; text: string }[]; lines: string[] } {
   const sevOf = (s: Severity): LogEvent['severity'] => (s === 'crit' ? 'error' : s === 'warn' ? 'warn' : 'info');
   const next = new Map<string, LoggedSymptom>();
   const events: { severity: LogEvent['severity']; nodeId: number | null; text: string }[] = [];
+  // One line per event, for the add-on's own log (v0.82.1).
+  const lines: string[] = [];
 
   for (const sym of live) {
     const k = `${sym.nodeId ?? 'mesh'}:${sym.kind}`;
     if (next.has(k)) continue; // one entry per key, matching the detector lifecycle
     const was = prev.get(k);
-    next.set(k, { severity: sym.severity, nodeId: sym.nodeId, kind: sym.kind });
+    const members = [...new Set([...(was?.members ?? []), ...(sym.members ?? [])])].sort((a, b) => a - b);
+    const cur: LoggedSymptom = { severity: sym.severity, nodeId: sym.nodeId, kind: sym.kind, since: was?.since ?? sym.sinceMs, ...(members.length > 0 ? { members } : {}) };
+    next.set(k, cur);
     if (!was) {
       events.push({ severity: sevOf(sym.severity), nodeId: sym.nodeId,
         text: `${sym.kind}${subsumptionLabel(sym.subsumedBy, ' ')}: ${firstSentence(sym.narrative)}` });
+      lines.push(symptomLogLine(k, `raised (${sym.severity}${sym.subsumedBy != null ? `, under ${sym.subsumedBy}` : ''})`, cur));
     } else if (SEV_ORDER[sym.severity] > SEV_ORDER[was.severity]) {
       events.push({ severity: sevOf(sym.severity), nodeId: sym.nodeId,
         text: `${sym.kind} escalated ${was.severity} → ${sym.severity}: ${firstSentence(sym.narrative)}` });
+      lines.push(symptomLogLine(k, `escalated ${was.severity} → ${sym.severity}`, cur));
     }
   }
   for (const [k, was] of prev) {
     if (next.has(k)) continue;
     if (held.has(k)) { next.set(k, was); continue; }
-    if (withdrawn.has(k)) { events.push({ severity: 'info', nodeId: was.nodeId, text: `${was.kind} withdrawn unjudged — its hold ran out with no verdict` }); continue; }
     const to = handedOver.get(k);
+    lines.push(symptomLogLine(k, withdrawn.has(k) ? 'withdrawn unjudged' : to != null ? `handed to ${to}` : 'cleared', was));
+    if (withdrawn.has(k)) { events.push({ severity: 'info', nodeId: was.nodeId, text: `${was.kind} withdrawn unjudged — its hold ran out with no verdict` }); continue; }
     if (to != null) { events.push({ severity: 'info', nodeId: was.nodeId, text: `${was.kind} handed to ${to} — the problem did not end` }); continue; }
     events.push({ severity: 'info', nodeId: was.nodeId, text: `${was.kind} cleared` });
   }
-  return { next, events };
+  return { next, events, lines };
 }
 
 /** The shortest spacing of the carry's prompt saves (v0.79.3). */

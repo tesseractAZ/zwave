@@ -2039,7 +2039,7 @@ export function startAutoPing(o: AutoPingRunnerOptions): {
           : selfProven
             ? `(already heard ${silence} ago on its own — confirming)`
             : echoOnly
-              ? `(nothing heard past our last probe's answer ${silence} ago — probing for its own voice)`
+              ? `(nothing heard since our last probe reached it ${silence} ago — probing for its own voice)`
               : `(unheard for ${silence}, threshold ${Math.round(o.config.staleMs / 60_000)}m)`) +
         frameNote(frame, nodeId, t) + slotNote(at);
       // DELIBERATELY still info on BOTH sinks (re-affirmed v0.50.0).
@@ -2331,7 +2331,7 @@ export function startAutoPing(o: AutoPingRunnerOptions): {
         if (answered && ownKill) {
           // A death on our own measurement probe (v0.71.0): bounded by the hold
           // and counted in `probeKills`, so it does not spend the cap below.
-          const m = `auto-ping: node ${nodeId} answered our routed read after its ping went unanswered — ` +
+          const m = `auto-ping: node ${nodeId} was reached by our routed read after its ping went unanswered — ` +
             `its stored routes are suspect (the controller found another); it went Dead on our own probe, so this ` +
             `revival does not count against the ${READ_REVIVAL_CAP}-per-24 h read cap`;
           o.log('info', nodeId, m);
@@ -2339,7 +2339,7 @@ export function startAutoPing(o: AutoPingRunnerOptions): {
         } else if (answered) {
           const revivals = [...(state.readRevivals.get(nodeId) ?? []).filter((at) => t - at < READ_REVIVAL_WINDOW_MS), t];
           state.readRevivals.set(nodeId, revivals);
-          const m = `auto-ping: node ${nodeId} answered our routed read after its ping went unanswered — ` +
+          const m = `auto-ping: node ${nodeId} was reached by our routed read after its ping went unanswered — ` +
             `its stored routes are suspect (the controller found another)`;
           o.log('info', nodeId, m);
           o.log2?.(m);
@@ -2371,12 +2371,12 @@ export function startAutoPing(o: AutoPingRunnerOptions): {
         // `p` reported "sent" and then said nothing. One line per key a person
         // pressed, so it is not the per-probe noise of the sweep below.
         if (lane === 'manual') {
-          const m = `node ${nodeId} answered your ping (lastSeen advanced)`;
+          const m = `node ${nodeId} acknowledged your ping (lastSeen advanced)`;
           o.log('info', nodeId, m);
           o.log2?.(`auto-ping: ${m}`);
           continue;
         }
-        o.log2?.debug?.(`auto-ping: node ${nodeId} answered its probe`);
+        o.log2?.debug?.(`auto-ping: node ${nodeId} was reached by its probe`);
         continue;
       }
       // A FIRST miss is information; a streak is a warning. Measured on the live

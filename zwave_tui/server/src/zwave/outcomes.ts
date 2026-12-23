@@ -1708,7 +1708,10 @@ export function createOutcomeStore(opts: OutcomeStoreOptions = {}): OutcomeStore
  *   • an open episode absent through the whole `confirmMs` window → RESOLVE,
  *     carrying `absentSinceMs` (the FIRST tick it was seen absent) so the ledger
  *     can tell how long the symptom was live; the window itself is not live
- *     time (v0.64.6). */
+ *     time (v0.64.6);
+ *   • …but not over a breach of the same symptom already in its dwell
+ *     (`arming`, v0.82.1): the close waits until that breach is shown (the
+ *     same episode goes on) or ends (it closes then). */
 /** The longest an episode's close waits past its confirmation window for a
  *  probe's outcome to land (v0.75.3): a node probed without pause cannot hold
  *  its episode open for ever. */
@@ -1736,7 +1739,16 @@ export function planEpisodeLifecycle(
    *  later, so cutting first scored one timed-out read as 0 of 5. Waits at
    *  most EPISODE_SETTLE_CAP_MS past the window. */
   settleAt?: (nodeId: number | null) => number | null,
-): { toOpen: { nodeId: number | null; kind: SymptomKind }[]; toResolve: { nodeId: number | null; kind: SymptomKind; key: string; absentSinceMs: number; closeAt: number; heldForProbe: boolean }[] } {
+  /** The keys whose breach is back but still in its dwell (`armingKeys`,
+   *  v0.82.1), and the closes such a breach has held: a mutable set this
+   *  function owns, as it does `pending`. Absent from the symptoms, the breach
+   *  was invisible here, so an episode closed while the same problem was already
+   *  running again: a node hovering at its RTT line was booked "improved (no
+   *  action)" at a reading still over it, and the raise minutes later opened
+   *  another episode with another burst of reads. A breach leaves `arming` within
+   *  its dwell, so the wait is bounded by it. */
+  rearming?: { arming: ReadonlySet<string>; held: Set<string> },
+): { toOpen: { nodeId: number | null; kind: SymptomKind }[]; toResolve: { nodeId: number | null; kind: SymptomKind; key: string; absentSinceMs: number; closeAt: number; closeHeld: boolean }[] } {
   const epKey = (nodeId: number | null, kind: SymptomKind): string => `${nodeId ?? 'mesh'}:${kind}`;
   // A symptom is "live" (must NOT resolve) whenever it is present — INCLUDING
   // when it is merely subsumed under a mesh event. Subsumption demotes the
@@ -1748,13 +1760,16 @@ export function planEpisodeLifecycle(
     live.add(k);
     pending.delete(k); // present again → cancel any pending resolution
   }
+  // A close held is one still pending: a symptom shown again, an episode dropped
+  // or a ledger wiped took its timer, and the hold goes with it.
+  if (rearming) for (const k of rearming.held) if (!pending.has(k)) rearming.held.delete(k);
   const openSet = new Set(openEpisodes.map((e) => e.key));
   const toOpen: { nodeId: number | null; kind: SymptomKind }[] = [];
   for (const s of symptoms) {
     if (s.subsumedBy != null || s.held) continue;
     if (!openSet.has(epKey(s.nodeId, s.kind))) toOpen.push({ nodeId: s.nodeId, kind: s.kind });
   }
-  const toResolve: { nodeId: number | null; kind: SymptomKind; key: string; absentSinceMs: number; closeAt: number; heldForProbe: boolean }[] = [];
+  const toResolve: { nodeId: number | null; kind: SymptomKind; key: string; absentSinceMs: number; closeAt: number; closeHeld: boolean }[] = [];
   for (const ep of openEpisodes) {
     if (live.has(ep.key)) continue;
     const since = pending.get(ep.key) ?? now;
@@ -1763,12 +1778,15 @@ export function planEpisodeLifecycle(
     const start = held == null ? since : Math.max(since, held);
     const settle = settleAt?.(ep.nodeId) ?? null;
     const settled = settle == null || now >= settle || now - start >= confirmMs + EPISODE_SETTLE_CAP_MS;
+    if (now - start >= confirmMs && rearming?.arming.has(ep.key)) { rearming.held.add(ep.key); continue; }
     if (now - start >= confirmMs && settled) {
-      // closeAt is the NOMINAL close (v0.75.3 review). When the close waited
-      // for a probe to settle (heldForProbe), the after-window keeps its start
-      // there, so the burst's first read is never aged out of it.
+      // closeAt is the NOMINAL close (v0.75.3 review). When the close waited,
+      // for a probe to settle or for a breach to mature or end (v0.82.1), the
+      // after-window keeps its start there, so the burst's first read is never
+      // aged out of it.
       const closeAt = start + confirmMs;
-      toResolve.push({ nodeId: ep.nodeId, kind: ep.kind, key: ep.key, absentSinceMs: since, closeAt, heldForProbe: settle != null && settle > closeAt });
+      const waited = rearming?.held.delete(ep.key) === true;
+      toResolve.push({ nodeId: ep.nodeId, kind: ep.kind, key: ep.key, absentSinceMs: since, closeAt, closeHeld: waited || (settle != null && settle > closeAt) });
       pending.delete(ep.key);
     }
   }

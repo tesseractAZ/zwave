@@ -719,7 +719,7 @@ test('a ladder ping judged unanswered on a node that no longer reads Dead earns 
 test('a routed read or ladder ping held through a roster gap is credited only with a frame inside its answer grace: a node heard later in the gap was not shown to answer it, and it is not judged (v0.82.0 review)', async () => {
   // `lastSeen` is the newest frame alone. Judged when the node is back, a held
   // read was credited with any frame since: a node power-cycled in the gap
-  // "answered our routed read", its stored routes suspect, and the revival
+  // "was reached by our routed read", its stored routes suspect, and the revival
   // counted against the read cap.
   const run = async (heardAfterMs: number | null, back: 'alive' | 'dead') => {
     const r = await blinkRunner({ read: true });
@@ -738,7 +738,7 @@ test('a routed read or ladder ping held through a roster gap is credited only wi
         pending: r.n7()?.pending ?? 0 };
     } finally { r.h.stop(); }
   };
-  const answered = { said: ['info auto-ping: node 7 answered our routed read after its ping went unanswered'], pending: 0 };
+  const answered = { said: ['info auto-ping: node 7 was reached by our routed read after its ping went unanswered'], pending: 0 };
   assert.deepEqual(await run(ANSWER_GRACE_MS, 'alive'), answered, 'a frame at the end of the grace is its answer');
   assert.deepEqual(await run(ANSWER_GRACE_MS + 1, 'alive'), { said: [], pending: 0 }, 'one past it is not');
   assert.deepEqual(await run(4 * MIN, 'dead'), { said: [], pending: 0 }, 'heard in the gap, back Dead: not a miss either');
@@ -1408,7 +1408,7 @@ test('an UNANSWERED probe is warned on both destinations; the answered case stay
   h.tick();                       // judged
   assert.ok(server.some((l) => /did NOT answer/.test(l)),
     `an unanswered probe is the signal — it must reach the container log: ${JSON.stringify(server)}`);
-  assert.ok(!debugged.some((l) => /answered its probe/.test(l)),
+  assert.ok(!debugged.some((l) => /was reached by its probe/.test(l)),
     'and a node that never answered must not also be logged as answering');
   h.stop();
 });
@@ -1785,7 +1785,7 @@ test('a node heard ONLY answering our probe is not "on its own" — the echo is 
   clock = T0 + 240 * MIN; h.tick();                      // sweep 2: only contact is our echo
   const echo = lines.find((l) => l.includes('liveness sweep'));
   assert.ok(echo, 'the node is swept again at cadence');
-  assert.match(echo!, /nothing heard past our last probe's answer \d+m ago — probing for its own voice/,
+  assert.match(echo!, /nothing heard since our last probe reached it \d+m ago — probing for its own voice/,
     `the echo must not read as the node's own voice: ${echo}`);
   assert.ok(!/on its own — confirming/.test(echo!), 'and never as confirming');
 
@@ -1869,7 +1869,7 @@ test('a probe-echo-only node reads ECHO past the threshold too — the label fol
   h.stop();
   const probe = lines.find((l) => l.includes('liveness sweep'));
   assert.ok(probe, 'the node is swept');
-  assert.match(probe!, /nothing heard past our last probe's answer \d+m ago — probing for its own voice/,
+  assert.match(probe!, /nothing heard since our last probe reached it \d+m ago — probing for its own voice/,
     `attribution routes the label even past the threshold, and carries the measured silence: ${probe}`);
   assert.ok(!/unheard for/.test(probe!), 'a node answering our probes is never "unheard"');
 });
@@ -3296,8 +3296,8 @@ test('a read the node answers revives it and says so; recovery then clears the r
   const L = await ladder();
   await L.until(() => L.reads.length === 1);
   L.seen(L.reads[0].at + 1_000);                 // the Get was ACKed
-  await L.until(() => L.lines.some((l) => /answered our routed read/.test(l.text)), 10);
-  assert.ok(L.lines.some((l) => /answered our routed read after its ping went unanswered/.test(l.text)), 'the revival is attributed in the log');
+  await L.until(() => L.lines.some((l) => /was reached by our routed read/.test(l.text)), 10);
+  assert.ok(L.lines.some((l) => /was reached by our routed read after its ping went unanswered/.test(l.text)), 'the revival is attributed in the log');
   assert.equal(L.node7()?.readRevivals24h, 1, 'and counted');
   L.status(NodeStatus.Alive);
   await L.step();
@@ -3348,7 +3348,7 @@ test('a second routed-read revival in 24 h raises a WARN and withholds the next 
     const before = L.reads.length;
     await L.until(() => L.reads.length === before + 1);
     L.seen(L.at());
-    await L.until(() => L.lines.filter((l) => /answered our routed read/.test(l.text)).length === cycle, 10);
+    await L.until(() => L.lines.filter((l) => /was reached by our routed read/.test(l.text)).length === cycle, 10);
     L.status(NodeStatus.Alive);
     await L.step(2);
     L.status(NodeStatus.Dead);                   // it dies again, on nothing of ours
@@ -3781,7 +3781,7 @@ test('a read revival after a death on our own measurement probe does not spend t
   setStatus(n7, NodeStatus.Alive);
   await R.step(3);
   R.h.stop();
-  assert.ok(R.lines.some((l) => /answered our routed read after its ping went unanswered .* it went Dead on our own probe, so this revival does not count against the 2-per-24 h read cap/.test(l)),
+  assert.ok(R.lines.some((l) => /was reached by our routed read after its ping went unanswered .* it went Dead on our own probe, so this revival does not count against the 2-per-24 h read cap/.test(l)),
     JSON.stringify(R.lines.filter((l) => /routed read/.test(l))));
   assert.equal(R.snap(7)?.readRevivals24h ?? 0, 0, 'the cap is untouched');
 });
@@ -4483,12 +4483,12 @@ test("an ANSWERED manual ping reaches the event ring, in the operator's words (v
     h.notePending(8, 'sweep', T);        // control: our own probe, answered the same way
     clock = T + 2 * MIN;                 // past the answer grace
     h.tick();
-    const mine = ring.filter((r) => /answered your ping/.test(r.text));
-    assert.deepEqual(mine, [{ sev: 'info', id: 7, text: 'node 7 answered your ping (lastSeen advanced)' }],
+    const mine = ring.filter((r) => /acknowledged your ping/.test(r.text));
+    assert.deepEqual(mine, [{ sev: 'info', id: 7, text: 'node 7 acknowledged your ping (lastSeen advanced)' }],
       `exactly the manual one, at info: ${JSON.stringify(ring)}`);
-    assert.ok(server.some((l) => /node 7 answered your ping/.test(l)), 'and the container log');
+    assert.ok(server.some((l) => /node 7 acknowledged your ping/.test(l)), 'and the container log');
     assert.ok(!ring.some((r) => /node 8/.test(r.text)), 'an answered sweep probe stays off the ring');
-    assert.ok(debugged.some((l) => /node 8 answered its probe/.test(l)), 'at debug, as before');
+    assert.ok(debugged.some((l) => /node 8 was reached by its probe/.test(l)), 'at debug, as before');
   } finally { h.stop(); }
 });
 

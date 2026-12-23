@@ -1839,11 +1839,13 @@ export function detectSymptoms(input: DetectInput, state: SymptomState): Symptom
     for (const node of nodes) {
       if (node.isController) continue;
       if (!degradingNow.get(node.nodeId)) continue; // only genuinely-degrading dependents
-      const reps = new Set<number>();
-      for (const rt of [node.stats.lwr, node.stats.nlwr]) {
-        if (rt) for (const r of rt.repeaters) reps.add(r);
-      }
-      for (const r of reps) {
+      // The route in use only (v0.82.1). The previous one (`nlwr`) counted too,
+      // and a node that has left a repeater says nothing about it: its fault is
+      // measured on the route it uses now. In a 10-day reference log every
+      // cluster (3, 17 h of warning) reached its quorum through a previous
+      // route, so the card said all its members route through a repeater one of
+      // them had left. A node on another route shows its own card.
+      for (const r of new Set(node.stats.lwr?.repeaters ?? [])) {
         if (r === node.nodeId) continue; // never cluster a node under itself
         const head = nodeById.get(r);
         if (head == null && !edgeShown(r)) continue; // off the roster: only a shown cluster's head, judged on its members alone
@@ -2049,6 +2051,20 @@ const NODE_DOWN_SUFFIX = ':node-down';
 
 const CHRONIC_RP_SUFFIX = ':chronic-return-path';
 const MISSED_REPLIES_SUFFIX = ':missed-replies';
+
+/**
+ * The keys breaching on this tick whose breach has not lasted DWELL_MS yet
+ * (v0.82.1): the symptom is not shown, but its problem is there. The episode
+ * lifecycle holds a close that falls due over one (planEpisodeLifecycle). An
+ * entry this tick did not judge breaching (kept across a window it could not
+ * judge, or its node off the roster) is not one. A kind with a longer dwell
+ * counts for its first DWELL_MS only, so no breach holds a close for longer.
+ */
+export function armingKeys(state: SymptomState, now: number): Set<string> {
+  const s = new Set<string>();
+  for (const [k, e] of state) if (e.held !== true && e.lastSeen === now && now - e.since < DWELL_MS) s.add(k);
+  return s;
+}
 
 /**
  * Nodes with a dwell entry: the arming half of zwaveData's quarantine, whose
