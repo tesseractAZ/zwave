@@ -4,7 +4,7 @@
 
 Four fixes to what the add-on says about a fault: which devices share a
 repeater, whether a problem has ended, when a warning was up, and whether a
-device answered or only acknowledged. The stored files keep their format.
+device answered or was only heard from. The stored files keep their format.
 
 ### Fixed — a shared-repeater warning counted a device's previous route
 
@@ -37,7 +37,7 @@ device answered or only acknowledged. The stored files keep their format.
 
 - A probe counts when the device is heard from, and an acknowledgement is
   enough. DETAIL's Probes and Frame rows, the sweep and ladder log lines and
-  the manual ping's result now say `reached` or `acknowledged`; they said
+  the manual ping's result now say `reached` or `heard from`; they said
   `answered` of a device whose every reply was missing. The counts are the same.
 
 ### Verification

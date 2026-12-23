@@ -4,6 +4,7 @@ import assert from 'node:assert/strict';
 import { detectSymptoms, heldSymptoms, windowTimeoutRate, rttRestartResidue, rttFoldResidue, rttYardstick, unmeasuredProbeAnswer, RTT_SEED_MAX_MS, RTT_CEILING_MS, RTT_HOLD_MARGIN_MS, PROBE_ANSWER_SPAN_MS, WINDOW_MS, DWELL_MS, NODE_DOWN_START_DWELL_MS, NODE_DOWN_START_WINDOW_MS, type DetectInput, type Symptom, type SymptomState } from '../src/zwave/symptoms';
 import { planEpisodeLifecycle } from '../src/zwave/outcomes';
 import { diffSymptomLog } from '../src/zwave/zwaveData';
+import { wrapWords } from '../src/telnet/chrome';
 import type { RateNormal, ContNormal, BaselineStore } from '../src/zwave/baselines';
 import { NodeStatus, type NodeSnapshot, type ControllerSnapshot } from '../src/types';
 import type { EvidenceSample, ControllerSample, NodeCoverage, CoarseBucket } from '../src/zwave/evidenceStore';
@@ -407,7 +408,8 @@ test('EDGE-CLUSTER: a member\'s brief failover does not end a shown cluster, nor
       const c = cardOf(out);
       assert.deepEqual([c?.members, c?.sinceMs, own(out)], [[6, 7], T, []], `+${t / 1000} s`);
       assert.equal(c!.narrative.includes('that all route through repeater #10 (Hall) are degrading'), !off, `+${t / 1000} s: ${c!.narrative}`);
-      if (off) assert.match(c!.narrative, /^2 nodes that route through repeater #10 \(Hall\), 1 of them last seen on that route less than 5 minutes ago, are degrading together/);
+      if (off) assert.match(c!.narrative, /^2 nodes \(1 not seen on it now\) that route through repeater #10 \(Hall\) are degrading together/);
+      if (off) assert.match(wrapWords(c!.narrative, 60 - 4)[0], /1 not seen on it now/, 'on the one line REMEDY shows, at 60 columns');
     }
     assert.equal(ticks, 511);
   }
@@ -520,7 +522,7 @@ test('EDGE-CLUSTER: a member off the head for a tick counts for its own cluster 
     assert.deepEqual(cards(out), { 10: [16, 17], ...there }, tag);
     assert.equal(own(out).some((n) => n === 16 || n === 17), false, `${tag}: their own cards stay folded`);
     const n = Object.keys(off).length;
-    assert.match(out.find((s) => s.nodeId === 10 && s.kind === 'edge-cluster')!.narrative, new RegExp(`^2 nodes that route through repeater #10 \\(H10\\), ${n} of them last seen on that route less than 5 minutes ago, are`), tag);
+    assert.match(out.find((s) => s.nodeId === 10 && s.kind === 'edge-cluster')!.narrative, new RegExp(`^2 nodes \\(${n} not seen on it now\\) that route through repeater #10 \\(H10\\) are`), tag);
     // Back on it, nothing has moved: the repeater it visited did not keep it.
     const back = tick(state, 2, { ...base, ...others });
     assert.deepEqual(cards(back), { 10: [16, 17], ...there }, `${tag}: and back`);
@@ -533,7 +535,7 @@ test('EDGE-CLUSTER: a member off the head for a tick counts for its own cluster 
     for (const [n, off] of [[1, { 16: [11] }], [2, { 16: [11], 17: [] }], [3, { 16: [11], 17: [], 18: null }]] as [number, Routes][]) {
       const out = tick(state, n, { ...three, ...off });
       assert.deepEqual([cards(out), own(out)], [{ 10: [16, 17, 18] }, []], `${n} off`);
-      assert.match(out.find((s) => s.kind === 'edge-cluster')!.narrative, new RegExp(`, ${n} of them last seen on that route`));
+      assert.match(out.find((s) => s.kind === 'edge-cluster')!.narrative, new RegExp(`^3 nodes \\(${n} not seen on it now\\) that route`));
     }
   }
   // A node that leaves for good while the cluster is still arming never joins it, and the one forming where it went keeps its dwell.

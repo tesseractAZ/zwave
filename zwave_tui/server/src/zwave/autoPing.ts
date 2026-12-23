@@ -2371,7 +2371,7 @@ export function startAutoPing(o: AutoPingRunnerOptions): {
         // `p` reported "sent" and then said nothing. One line per key a person
         // pressed, so it is not the per-probe noise of the sweep below.
         if (lane === 'manual') {
-          const m = `node ${nodeId} acknowledged your ping (lastSeen advanced)`;
+          const m = `node ${nodeId} was heard from after your ping (lastSeen advanced)`;
           o.log('info', nodeId, m);
           o.log2?.(`auto-ping: ${m}`);
           continue;

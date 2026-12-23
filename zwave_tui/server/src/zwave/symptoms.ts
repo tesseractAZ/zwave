@@ -1946,9 +1946,11 @@ export function detectSymptoms(input: DetectInput, state: SymptomState): Symptom
     const headClause = headKinds.length === 0
       ? 'and that repeater itself is not flagged'
       : `and that repeater is not marked degrading (its own card${headKinds.length === 1 ? '' : 's'}: ${headKinds.join(', ')})`;
+    // The count comes before the name: REMEDY shows the narrative's first line
+    // only, and after a long name an 80-column card cut it off (review).
     const via = away === 0
       ? `that all route through repeater #${rep} (${repName})`
-      : `that route through repeater #${rep} (${repName}), ${away} of them last seen on that route less than ${DWELL_MS / 60_000} minutes ago,`;
+      : `(${away} not seen on it now) that route through repeater #${rep} (${repName})`;
     out.push({
       kind: 'edge-cluster', nodeId: rep, members, severity: 'warn', sinceMs: since, basis: 'measured',
       evidence: [

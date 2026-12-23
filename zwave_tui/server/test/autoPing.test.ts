@@ -4483,10 +4483,10 @@ test("an ANSWERED manual ping reaches the event ring, in the operator's words (v
     h.notePending(8, 'sweep', T);        // control: our own probe, answered the same way
     clock = T + 2 * MIN;                 // past the answer grace
     h.tick();
-    const mine = ring.filter((r) => /acknowledged your ping/.test(r.text));
-    assert.deepEqual(mine, [{ sev: 'info', id: 7, text: 'node 7 acknowledged your ping (lastSeen advanced)' }],
+    const mine = ring.filter((r) => /after your ping/.test(r.text));
+    assert.deepEqual(mine, [{ sev: 'info', id: 7, text: 'node 7 was heard from after your ping (lastSeen advanced)' }],
       `exactly the manual one, at info: ${JSON.stringify(ring)}`);
-    assert.ok(server.some((l) => /node 7 acknowledged your ping/.test(l)), 'and the container log');
+    assert.ok(server.some((l) => /node 7 was heard from after your ping/.test(l)), 'and the container log');
     assert.ok(!ring.some((r) => /node 8/.test(r.text)), 'an answered sweep probe stays off the ring');
     assert.ok(debugged.some((l) => /node 8 was reached by its probe/.test(l)), 'at debug, as before');
   } finally { h.stop(); }
