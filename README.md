@@ -56,7 +56,7 @@ health endpoint.
 | --- | --- |
 | Server | about 38,000 lines of TypeScript; 9 screens; SSH, browser and Home Assistant entity interfaces |
 | Detection | 15 per-node detectors, 2 cross-node correlations, controller serial-link health |
-| Verification | 2,425 tests; a mutation-testing harness of 3,161 hand-written mutants (21 labelled equivalent), run in full on each release |
+| Verification | 2,440 tests; a mutation-testing harness of 3,212 hand-written mutants (21 labelled equivalent), run in full on each release |
 | Integration | Home Assistant Core WebSocket (roster, statistics, gated actions) plus a read-only Z-Wave JS driver WebSocket (noise floor, capabilities, log stream) |
 
 ![The Overview screen: a live node table sorted worst-health-first, with per-node health scores, SNR margin, RTT, timeout rate, hop count, data rate and triage flags](docs/screenshots/overview.svg)
@@ -161,7 +161,7 @@ dismisses with `q` / `Esc`.
 | # | Screen | What it shows |
 | --- | --- | --- |
 | 1 | **Overview** | Live node table, worst-health-first, summary bar + per-node flags. |
-| 2 | **Detail** | Scrollable per-node dossier: identity, live link, **live entity state** (is the light on? sensor values, lock state, climate mode…), the device's **Z-Wave configuration parameters**, LWR/NLWR routes, TX/RX reliability, battery, firmware, and **EVIDENCE** — what the engine can see of this node (feeds, samples, probe answers split into routed reads and pings, its learned normal). |
+| 2 | **Detail** | Scrollable per-node dossier: identity, live link, **live entity state** (is the light on? sensor values, lock state, climate mode…), the device's **Z-Wave configuration parameters**, LWR/NLWR routes, TX/RX reliability, battery, firmware, and **EVIDENCE** — what the engine can see of this node (feeds, samples, probes reached, split into routed reads and pings, its learned normal). |
 | 3 | **Controller** | Node-1 radio health, background-RSSI noise floor, controller counters, rebuild progress. |
 | 4 | **Topology** | Hop-grouped route tree, route failures by link, measured route stability, repeater load, Long-Range star. |
 | 5 | **Heatmap** | Nodes by HA area, cells graded by SNR-margin bucket. |

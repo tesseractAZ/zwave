@@ -2082,11 +2082,11 @@ function liveSpanShadow(zd: ZwaveData): { updateEpisodes: (s: unknown[], now: nu
   return shadow;
 }
 
-async function ledgerZd(prefix: string): Promise<{ zd: ZwaveData; dir: string }> {
+async function ledgerZd(prefix: string, evidenceSampleMs = 80): Promise<{ zd: ZwaveData; dir: string }> {
   const ha = fakeHa();
   const dir = mkdtempSync(join(tmpdir(), prefix));
   const zd = await bootedZwaveData(ha, {
-    refreshMs: 80, routePollMs: 120, evidenceSampleMs: 80,
+    refreshMs: 80, routePollMs: 120, evidenceSampleMs,
     evidencePath: join(dir, 'evidence.json'), baselinesPath: join(dir, 'baselines.json'),
     outcomesPath: join(dir, 'outcomes.json'), driverWsUrl: null,
   });
@@ -2130,6 +2130,137 @@ test('a starved episode LIVE past the burst span still closes UNDERSAMPLED — m
   } finally {
     zd.stop();
     rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('an episode whose symptom is breaching again when its close falls due is not closed under it: the raise that follows is the same episode, with no burst of its own — through the real engine pass (v0.82.1)', async () => {
+  const M = 60_000;
+  for (const matures of [true, false]) {
+    const { zd, dir } = await ledgerZd('zwtui-rearm-', M); // samples a minute apart, as in production
+    try {
+      const priv = zd as unknown as {
+        runEngine: (now: number) => void; lastNodes: NodeSnapshot[]; snapshot: () => NodeSnapshot[];
+        evidenceStore: { record: (id: number, stats: unknown, status: NodeStatus, extras: unknown, at: number) => unknown };
+        requestVerification: (n: number) => boolean; closeHeldRearming: Map<string, number>;
+        baselines: { timeoutNormal: (id: number, t: number) => unknown };
+      };
+      const listening = zd.snapshot().map((n) => (n.nodeId === 7 ? { ...n, isListening: true, status: NodeStatus.Alive } : n));
+      priv.snapshot = () => listening;
+      zd.setAutoPingSnapshot(runningAutoPing);
+      priv.baselines.timeoutNormal = () => ({ rate: 0.02, trials: 5_000, ready: true, days: 9 });
+      const bursts: number[] = [];
+      let min = 0;
+      priv.requestVerification = () => { bursts.push(min); return true; };
+      // Two sends in five go unanswered while it is bad; none when it is not.
+      const KEY = '7:return-path-degraded';
+      const t0 = Date.now() + M; // after the counters the rig's own first sample took
+      let tx = 1_000, to = 0;
+      const seen: { min: number; shown: boolean; opened: number | undefined; confirming: boolean | undefined; held: boolean }[] = [];
+      const step = (bad: boolean, sends = 50) => {
+        tx += sends; to += bad ? 20 : 0;
+        const at = t0 + min * M;
+        priv.evidenceStore.record(7, { rtt: 30, rssi: -60, lwr: null, nlwr: null, commandsTX: tx, commandsRX: tx - to, commandsDroppedTX: 0, commandsDroppedRX: 0, timeoutResponse: to, lastSeen: null },
+          NodeStatus.Alive, { fresh: true }, at);
+        priv.lastNodes = listening;
+        priv.runEngine(at);
+        const ep = zd.openEpisodes()!.find((e) => e.nodeId === 7 && e.kind === 'return-path-degraded');
+        seen.push({ min, shown: zd.symptoms().some((s) => s.nodeId === 7 && s.kind === 'return-path-degraded'), opened: ep?.onsetMs, confirming: ep?.confirming, held: priv.closeHeldRearming.has(KEY) });
+        min++;
+      };
+      const last = () => seen[seen.length - 1];
+      const until = (bad: boolean, cond: () => boolean, max: number, what: string) => { for (let i = 0; i < max; i++) { step(bad); if (cond()) return; } assert.fail(`fixture guard: ${what} ${JSON.stringify(seen.slice(-4))}`); };
+      step(false);
+      until(true, () => last().opened != null, 20, 'raised, its episode open');
+      const opened = last().opened;
+      until(false, () => last().confirming === true, 30, 'absent');
+      const absent = last().min;
+      while (min < absent + 8) step(false);
+      assert.equal(last().confirming, true, 'fixture guard: still confirming');
+      const before = bursts.length;
+      assert.equal(before, 2, 'fixture guard: a burst at the open, one for the confirmation');
+      const closed = () => zd.events().filter((e) => /^return-path-degraded closed/.test(e.text)).length;
+      // Bad again: the breach is in its dwell when the ten minutes end.
+      until(true, () => last().min === absent + 10, 5, 'the close falls due');
+      assert.deepEqual([last().shown, last().opened, last().held, closed()], [false, opened, true, 0], 'the close is due over a breach in its dwell, and waits');
+      if (matures) {
+        until(true, () => last().shown, 8, 'shown again');
+        assert.deepEqual([last().opened, last().confirming, last().held, closed()], [opened, false, false, 0], 'the same episode, live again');
+        assert.equal(bursts.length, before, 'and no burst for a second one');
+      } else {
+        step(false, 1_000); // enough answered sends to bring the ten-minute rate back under
+        assert.equal(last().min, absent + 11);
+        assert.equal(seen.some((s) => s.min > absent && s.shown), false, 'fixture guard: it never matured');
+        assert.deepEqual([last().opened, last().held, closed()], [undefined, false, 1], 'closed on the tick the breach ended');
+        assert.equal(bursts.length, before);
+      }
+    } finally {
+      zd.stop();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }
+});
+
+test('a tick that cannot judge a breach already back does not let the close through: a window too thin to rate, or the node off the roster for one tick, at the due tick or later in the hold (v0.82.1 review)', async () => {
+  const M = 60_000;
+  for (const [how, when] of [['thin', 0], ['thin', 1], ['off', 0], ['off', 1], ['late', 4]] as const) {
+    const tag = `${how} at +${when}`;
+    const { zd, dir } = await ledgerZd('zwtui-rearmgap-', M);
+    try {
+      const priv = zd as unknown as {
+        runEngine: (now: number) => void; lastNodes: NodeSnapshot[]; snapshot: () => NodeSnapshot[];
+        evidenceStore: { record: (id: number, stats: unknown, status: NodeStatus, extras: unknown, at: number) => unknown };
+        requestVerification: (n: number) => boolean; symptomState: Map<string, { since: number; lastSeen: number }>;
+        baselines: { timeoutNormal: (id: number, t: number) => unknown };
+      };
+      const listening = zd.snapshot().map((n) => (n.nodeId === 7 ? { ...n, isListening: true, status: NodeStatus.Alive } : n));
+      let roster = listening;
+      priv.snapshot = () => roster;
+      zd.setAutoPingSnapshot(runningAutoPing);
+      priv.baselines.timeoutNormal = () => ({ rate: 0.02, trials: 5_000, ready: true, days: 9 });
+      let bursts = 0;
+      priv.requestVerification = () => { bursts++; return true; };
+      const KEY = '7:return-path-degraded';
+      const t0 = Date.now() + M;
+      let min = 0, tx = 1_000, to = 0;
+      const step = (sends: number, missed: number, off = false) => {
+        tx += sends; to += missed;
+        const at = t0 + min++ * M;
+        priv.evidenceStore.record(7, { rtt: 30, rssi: -60, lwr: null, nlwr: null, commandsTX: tx, commandsRX: tx - to, commandsDroppedTX: 0, commandsDroppedRX: 0, timeoutResponse: to, lastSeen: null },
+          NodeStatus.Alive, { fresh: true }, at);
+        roster = off ? listening.filter((n) => n.nodeId !== 7) : listening;
+        priv.lastNodes = roster;
+        priv.runEngine(at);
+        const ep = zd.openEpisodes()!.find((e) => e.nodeId === 7 && e.kind === 'return-path-degraded');
+        return { opened: ep?.onsetMs, confirming: ep?.confirming, shown: zd.symptoms().some((s) => s.nodeId === 7 && s.kind === 'return-path-degraded'), judged: priv.symptomState.get(KEY)?.lastSeen === at };
+      };
+      // Two sends a minute: just enough in ten minutes to be rated.
+      let r = step(2, 0);
+      for (let i = 0; i < 25 && r.opened == null; i++) r = step(2, 1);
+      assert.ok(r.opened != null, `${tag}: fixture guard, raised`);
+      const opened = r.opened;
+      for (let i = 0; i < 25 && r.confirming !== true; i++) r = step(2, 0);
+      assert.equal(r.confirming, true, `${tag}: fixture guard, absent`);
+      const due = min - 1 + 10;
+      // Bad again: its dwell begins `back` minutes before the close is due.
+      const back = due - (how === 'late' ? 1 : 3);
+      while (min < back - 1) step(2, 0);
+      step(0, 0); // leaves the window at the floor, so one more idle minute is under it
+      while (priv.symptomState.get(KEY) == null) { assert.ok(min <= back + 1, `${tag}: fixture guard, back before the close`); step(2, 2); }
+      const since = priv.symptomState.get(KEY)!.since;
+      while (min < due + when) assert.equal(step(2, 2).opened, opened, `${tag}: +${min - 1 - due}`);
+      const n0 = bursts;
+      // The tick nothing judges it on.
+      r = how === 'off' ? step(2, 2, true) : step(0, 0);
+      assert.equal(r.judged, false, `${tag}: fixture guard, not judged`);
+      assert.equal(priv.symptomState.get(KEY)?.since, since, `${tag}: fixture guard, its dwell goes on`);
+      assert.equal(r.opened, opened, `${tag}: the close waits`);
+      for (let i = 0; i < 8 && !r.shown; i++) { r = step(4, 4); assert.equal(r.opened, opened, `${tag}: still one episode`); }
+      assert.deepEqual([r.shown, r.confirming, bursts - n0], [true, false, 0], `${tag}: shown again, the same episode, no burst of its own`);
+      assert.equal(zd.events().some((e) => /^return-path-degraded closed/.test(e.text)), false, tag);
+    } finally {
+      zd.stop();
+      rmSync(dir, { recursive: true, force: true });
+    }
   }
 });
 

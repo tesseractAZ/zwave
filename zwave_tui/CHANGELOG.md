@@ -1,5 +1,50 @@
 # Changelog
 
+## 0.82.1
+
+Four fixes to what the add-on says about a fault: which devices share a
+repeater, whether a problem has ended, when a warning was up, and whether a
+device answered or was only heard from. The stored files keep their format.
+
+### Fixed — a shared-repeater warning counted a device's previous route
+
+- `edge-cluster` grouped degrading nodes by the route each uses now and by the
+  one before it, so a node that had left a repeater still counted against it.
+  In a 10-day log all three such warnings (17 hours) had reached two members
+  that way, and their own cards were folded under the wrong repeater. Only the
+  route in use counts now; a node on another route shows its own card. A warning
+  already shown keeps a node for 5 minutes off the route, so that one failed
+  send does not end it.
+
+### Fixed — an episode closed as improved while the problem was already back
+
+- An episode closes after its symptom has been gone for 10 minutes. A breach
+  that had returned but not yet lasted its 5-minute dwell was not looked at, so
+  the episode closed over it, and the warning minutes later opened a second one
+  with up to ten more test reads. The close now waits until the breach is shown
+  again (the same episode goes on) or ends (it closes then): 5 minutes at most,
+  or 10 where the device sends too little to be judged.
+
+### Added — symptoms in the add-on log
+
+- A symptom raised, escalated or ended is one line in the add-on log, and so in
+  the log archive: `symptom 3:edge-cluster raised (warn) since=… members=68,69`.
+  They were kept only in memory, on the Log screen. A symptom dropped because
+  its node left, its device changed or the network did says so. The lines carry
+  node ids and no device names.
+
+### Changed — reached, not answered
+
+- A probe counts when the device is heard from, and an acknowledgement is
+  enough. DETAIL's Probes and Frame rows, the sweep and ladder log lines and
+  the manual ping's result now say `reached` or `heard from`; they said
+  `answered` of a device whose every reply was missing. The counts are the same.
+
+### Verification
+
+- 2,440 tests, 15 of them new. 3,212 mutation-harness entries (21 labelled
+  equivalent): 51 new.
+
 ## 0.82.0
 
 A device that hears every request but whose replies keep going missing is now
@@ -481,43 +526,6 @@ stored files keep their format.
 
 - 2,098 tests, 2 new. 2,374 mutation-harness entries (19 labelled equivalent):
   9 new.
-
-## 0.80.4
-
-The add-on reaches Home Assistant over the Supervisor's Unix socket, and reads
-its own options from the file the Supervisor writes at each start. Both used to
-go over TCP with `SUPERVISOR_TOKEN`, a route the Supervisor has deprecated; with
-no token the add-on could neither read its options nor connect. No option
-changes, nothing changes on screen, and the stored files keep their format.
-
-### Changed — Home Assistant is reached over the Supervisor's Unix socket
-
-- Where the Supervisor sets `SUPERVISOR_SOCKET`, the WebSocket and the six
-  published entities both go over that socket. The socket identifies the add-on,
-  and no token is sent on it.
-- Where there is no socket, the token is used as before. An `ha_ws_url` that
-  names a host other than `supervisor` is also dialled as before.
-- A socket that fails is retried as any lost connection is. The add-on never
-  falls back from it to the token.
-- The start line and the `connected to …` line in the add-on log name the
-  address in use: `ws+unix:/run/supervisor/api/supervisor.sock:/core/websocket`
-  on the reference install.
-
-### Changed — options are read from /data/options.json
-
-- The start script read each option with `bashio::config`, which asks the
-  Supervisor's API over TCP. That request, not the WebSocket, is what the
-  Supervisor's log reported as `called the Supervisor API over TCP` at each new
-  version.
-- If the options file is missing or unreadable, the add-on logs why and does not
-  start: with no options to read, the login gate would be off.
-
-### Tests
-
-- 2,096 tests, 21 new: 15 in `supervisorSocket.test.ts`, which run both
-  transports over a real socket file, and 6 in `runScript.test.ts`, which run
-  the start script itself. 2,365 mutation-harness entries (19 labelled
-  equivalent): 32 new.
 
 ## Older releases
 

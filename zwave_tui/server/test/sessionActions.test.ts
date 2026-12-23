@@ -1028,7 +1028,7 @@ test('a manual ping says where its answer will be judged when a runner exists, a
   };
   const ap = { lastTickMs: 0, suppressed: 'paused', listening: 1, deadListening: 0, capabilityUnknown: 0, staleDue: null, stalestMs: null, verifyOwed: null,
     config: { enabled: true, writeActions: true, afterMs: 600_000, maxAttempts: 3, staleMs: 0 }, nodes: [] };
-  assert.equal(await detail({ ...mkData(), autoPingState: () => ap as never }), 'auto-ping judges whether it answered — see LOG (e)',
+  assert.equal(await detail({ ...mkData(), autoPingState: () => ap as never }), 'auto-ping judges whether it was reached — see LOG (e)',
     'a paused runner still judges answers');
   assert.equal(await detail(mkData()), 'HA does not return the answer — watch its Status / Last-seen');
   // The Actions-menu path carries the same split in its CONFIRM-box note.

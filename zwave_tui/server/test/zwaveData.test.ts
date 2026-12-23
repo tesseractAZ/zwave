@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import type { Symptom } from '../src/zwave/symptoms';
 import assert from 'node:assert/strict';
-import { diffSymptomLog, statsNodeId, mapRouteRaw, statsCounters, isFreshSample, pickDisplayAttrs, mapConfigParams, mapControllerStats } from '../src/zwave/zwaveData';
+import { diffSymptomLog, type LoggedSymptom, statsNodeId, mapRouteRaw, statsCounters, isFreshSample, pickDisplayAttrs, mapConfigParams, mapControllerStats } from '../src/zwave/zwaveData';
 
 // ── statsNodeId: the casing bug that froze all live stats ──────────────────
 // Through HA 2026.8.3 the INITIAL on-subscribe event carried `nodeId`
@@ -295,6 +295,44 @@ test('the log line names the RIGHT subsumption, and never cuts a decimal (v0.45.
   })]);
   assert.match(quiet.events[0].text, /in 7\.2 h/, `the decimal must survive: ${quiet.events[0].text}`);
   assert.doesNotMatch(quiet.events[0].text, /in 7,|in 7 /, 'never cut mid-number');
+});
+
+test('every logged symptom event has one line for the add-on log: its key, what happened, its dwell start and members, and no name (v0.82.1)', () => {
+  const since = Date.UTC(2026, 11, 22, 3, 56, 50, 432);
+  const S = 'since=2026-12-22T03:56:50Z';
+  const step = (prev: Map<string, LoggedSymptom>, live: Symptom[], ...rest: unknown[]) => {
+    const r = (diffSymptomLog as (...a: unknown[]) => ReturnType<typeof diffSymptomLog>)(prev, live, ...rest);
+    assert.equal(r.lines.length, r.events.length, 'one line per event');
+    return r;
+  };
+  const cl = (over: Partial<Symptom> = {}) => symFix({ kind: 'edge-cluster', nodeId: 3, sinceMs: since, members: [68, 69], ...over });
+  const a = step(new Map(), [cl(), symFix({ sinceMs: since, severity: 'watch', subsumedBy: '3:edge-cluster' }), symFix({ kind: 'mesh-interference', nodeId: null, sinceMs: since })]);
+  assert.deepEqual(a.lines, [
+    `symptom 3:edge-cluster raised (warn) ${S} members=68,69`,
+    `symptom 7:rtt-degraded raised (watch, under 3:edge-cluster) ${S}`,
+    `symptom mesh:mesh-interference raised (warn) ${S}`,
+  ]);
+  assert.doesNotMatch(a.lines.join(' '), /Node 7/, 'the narrative names the device; this line may be pasted into an issue');
+  // Unchanged but for its members and a later start: nothing said, and the end names every member it had.
+  const b = step(a.next, [cl({ members: [5, 69], sinceMs: since + 60_000 }), symFix({ sinceMs: since, severity: 'crit' })]);
+  assert.deepEqual(b.lines, [`symptom 7:rtt-degraded escalated watch → crit ${S}`, `symptom mesh:mesh-interference cleared ${S}`]);
+  assert.deepEqual(step(b.next, []).lines, [`symptom 3:edge-cluster cleared ${S} members=5,68,69`, `symptom 7:rtt-degraded cleared ${S}`]);
+  // The other ends, and a held one, which has none.
+  const q = step(new Map(), [symFix({ kind: 'quiet-node', sinceMs: since }), symFix({ kind: 's2-desync', sinceMs: since }), symFix({ sinceMs: since })]).next;
+  assert.deepEqual(step(q, [], new Set(['7:rtt-degraded']), new Set(['7:s2-desync']), new Map([['7:quiet-node', 'node-down']])).lines,
+    [`symptom 7:quiet-node handed to node-down ${S}`, `symptom 7:s2-desync withdrawn unjudged ${S}`]);
+  // Through a hold a symptom keeps its start and its members, whichever way it ends.
+  const h0 = step(new Map(), [cl(), symFix({ kind: 's2-desync', sinceMs: since })]).next;
+  const h1 = step(h0, [], new Set(['3:edge-cluster', '7:s2-desync']));
+  assert.deepEqual(h1.lines, [], 'held: nothing said');
+  assert.deepEqual(step(h1.next, [], new Set(), new Set(['7:s2-desync'])).lines,
+    [`symptom 3:edge-cluster cleared ${S} members=68,69`, `symptom 7:s2-desync withdrawn unjudged ${S}`]);
+  // A mesh-wide event is named by the key its own lines carry.
+  for (const [id, key] of [['ctrl', 'mesh:controller-degraded'], ['mesh', 'mesh:mesh-interference']]) {
+    assert.deepEqual(step(new Map(), [symFix({ sinceMs: since, subsumedBy: id })]).lines, [`symptom 7:rtt-degraded raised (warn, under ${key}) ${S}`]);
+  }
+  // A start that is no date costs the line its date, never the tick.
+  for (const bad of [NaN, Infinity, 8.7e15]) assert.deepEqual(step(new Map(), [symFix({ sinceMs: bad })]).lines, ['symptom 7:rtt-degraded raised (warn)']);
 });
 
 test('two symptoms sharing a node are tracked apart, and mesh-scoped ones get their own key (v0.45.0)', () => {

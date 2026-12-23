@@ -432,14 +432,14 @@ test('the probe reply rate reaches the screen — a rate collected and never sho
   const out = evidenceLines(withProbes({ probesAsked: 84, probesAnswered: 81, probesSelfProven: 22, probesEchoOnly: 0, probesAttribUnknown: 0, probesUnheard: 0 }));
   const row = out.find((l) => /^\s*Probes/.test(l));
   assert.ok(row, 'the Probes row must render');
-  assert.match(row!, /81\/84 answered \(96%, lifetime\)/);
+  assert.match(row!, /81\/84 reached \(96%, lifetime\)/);
   assert.match(row!, /22 self-proven/, 'and how many the node had already answered for itself');
 });
 
 test('one unanswered probe is never "100%", and a sliver of fresh samples is never "0%" (v0.74.1)', () => {
   const out = evidenceLines(withProbes({ samples: 638906, freshSamples: 748, probesAsked: 475, probesAnswered: 474, probesSelfProven: 35, probesEchoOnly: 0, probesAttribUnknown: 0, probesUnheard: 0 }));
   const probes = out.find((l) => /^\s*Probes/.test(l)) ?? '';
-  assert.match(probes, /474\/475 answered \(>99%, lifetime\)/, probes);
+  assert.match(probes, /474\/475 reached \(>99%, lifetime\)/, probes);
   const samples = out.find((l) => /^\s*Samples/.test(l)) ?? '';
   assert.match(samples, /fresh 748 \(<1% lifetime\)/, samples);
 });
@@ -506,7 +506,7 @@ test('the four zero-probe states are told APART (v0.47.0)', () => {
 test('self-proven is omitted when there is none, not printed as zero', () => {
   const out = evidenceLines(withProbes({ probesAsked: 10, probesAnswered: 10, probesSelfProven: 0, probesEchoOnly: 0, probesAttribUnknown: 0, probesUnheard: 0 }));
   const row = out.find((l) => /^\s*Probes/.test(l))!;
-  assert.match(row, /10\/10 answered/);
+  assert.match(row, /10\/10 reached/);
   assert.ok(!/self-proven/.test(row));
 });
 
@@ -1046,7 +1046,7 @@ test('the revival-credit caveat is never cut mid-claim (v0.64.4)', () => {
     const lines = renderDetail(ctx(mkView(cols, 60), d.data, d.nodes)).map(strip);
     const row = lines.find((l) => /v0\.64\.4/.test(l));
     assert.ok(row, `${cols} cols: the caveat must render`);
-    assert.ok(/answered\s*$/.test(row!), `${cols} cols: the caveat is cut mid-claim — "${row!.trim()}"`);
+    assert.ok(/reached\s*$/.test(row!), `${cols} cols: the caveat is cut mid-claim — "${row!.trim()}"`);
     assert.ok(visLen(row!) <= cols, `${cols} cols: overflow`);
   }
 });
@@ -1059,8 +1059,8 @@ test('the Frame row tells a routed-read history from a NoOp one, and splits a mi
     const lines = renderDetail(ctx(mkView(120, 60), d.data, d.nodes));
     return (raw ? lines : lines.map(strip)).find((l) => /Frame/.test(strip(l))) ?? '';
   };
-  assert.match(frameRow({ probesReadAsked: 0, probesReadAnswered: 0 }), /all NoOp pings: answered = reached on a stored route/);
-  assert.match(frameRow({ probesAsked: 30, probesAnswered: 30, probesReadAsked: 30, probesReadAnswered: 30 }), /all routed reads: answered = reached by any route/);
+  assert.match(frameRow({ probesReadAsked: 0, probesReadAnswered: 0 }), /all NoOp pings: reached = on a stored route/);
+  assert.match(frameRow({ probesAsked: 30, probesAnswered: 30, probesReadAsked: 30, probesReadAnswered: 30 }), /all routed reads: reached = by any route, reply or not/);
   assert.match(frameRow({ probesReadAsked: 10, probesReadAnswered: 10 }), /read 10\/10 \(100%, any route\) · ping 17\/20 \(85%, stored routes\)/,
     'the lifetime tally split by frame');
   const raw = frameRow({ probesReadAsked: 10, probesReadAnswered: 10 }, true);
@@ -1085,24 +1085,24 @@ test('the Frame and Rerouted rows are never cut mid-claim, 60 to 200 columns (v0
   assert.ok(!none.some((l) => /Rerouted/.test(l)), 'no failovers, no row');
 });
 
-test('the all-NoOp and all-read Frame forms fit whole, 60 to 200 columns (v0.71.0)', () => {
+test('the all-NoOp and all-read Frame forms fit whole, 50 to 200 columns (v0.71.0)', () => {
   // Every node loads ra=0 on upgrade day, so the all-NoOp form is what every
   // DETAIL screen shows first.
   const cases: Array<[Record<string, number>, RegExp]> = [
     [{ probesAsked: 30, probesAnswered: 29, probesReadAsked: 0, probesReadAnswered: 0 },
-      /(all NoOp pings: answered = reached on a stored route|all NoOp pings \(stored routes only\))\s*$/],
+      /(all NoOp pings: reached = on a stored route|all NoOp pings \(stored routes only\))\s*$/],
     [{ probesAsked: 30, probesAnswered: 30, probesReadAsked: 30, probesReadAnswered: 30 },
-      /(all routed reads: answered = reached by any route|all routed reads \(any route\))\s*$/],
+      /(all routed reads: reached = by any route, reply or not|all routed reads \(any route\))\s*$/],
   ];
   for (const [p, want] of cases) {
     const d = withProbes(p as never);
     const seen = new Set<string>();
-    for (const cols of [60, 66, 73, 80, 87, 100, 120, 160, 200]) {
+    for (const cols of [50, 60, 66, 73, 80, 87, 100, 120, 160, 200]) {
       const row = renderDetail(ctx(mkView(cols, 60), d.data, d.nodes)).map(strip).find((l) => /^\s*Frame/.test(l));
       assert.ok(row, `${cols} cols: the Frame row renders`);
       assert.match(row!, want, `${cols} cols: "${row!.trim()}"`);
       assert.ok(visLen(row!) <= cols, `${cols} cols: overflow`);
-      seen.add(/answered = /.test(row!) ? 'long' : 'short');
+      seen.add(/: reached /.test(row!) ? 'long' : 'short');
     }
     assert.deepEqual([...seen].sort(), ['long', 'short'], 'fixture guard: both forms are exercised');
   }
@@ -1113,17 +1113,17 @@ test('the all-NoOp and all-read Frame forms fit whole, 60 to 200 columns (v0.71.
 test('the Probes ratio carries its window on the value, so a post-epoch node still reads it as lifetime (v0.80.0)', () => {
   // The only word saying the ratio is cumulative was the pre-v0.40.2 caveat
   // three rows down, and that caveat retires for a node first seen after the
-  // epoch — leaving `84/98 answered (86%)`, which reads as a recent rate.
+  // epoch — leaving `84/98 reached (86%)`, which reads as a recent rate.
   const post = withProbes({ probesAsked: 98, probesAnswered: 84, probesSelfProven: 31, firstSeenAt: 5_000, laneEpoch: 1_000, creditEpoch: 1_000 } as never);
   const out = evidenceLines(post);
   const row = out.find((l) => /^\s*Probes/.test(l)) ?? '';
-  assert.match(row, /84\/98 answered \(86%, lifetime\) · 31 self-proven/, row);
+  assert.match(row, /84\/98 reached \(86%, lifetime\) · 31 self-proven/, row);
   assert.ok(!out.some((l) => /lifetime tally/.test(l)), 'fixture: the caveat has retired for this node');
   // Whole at every width: a shorter form of the ratio, the self-proven count shed with +1.
   const at = (W: number): string => renderDetail(ctx(mkView(W, 80), post.data, post.nodes)).map(strip).find((l) => /^\s*Probes/.test(l)) ?? '';
   assert.equal(at(40), '  Probes   84/98 (86%, lifetime) +1');
-  assert.equal(at(60), '  Probes   84/98 answered (86%, lifetime) · 31 self-proven');
-  assert.equal(at(80), '  Probes   84/98 answered (86%, lifetime) · 31 self-proven');
+  assert.equal(at(60), '  Probes   84/98 reached (86%, lifetime) · 31 self-proven');
+  assert.equal(at(80), '  Probes   84/98 reached (86%, lifetime) · 31 self-proven');
 });
 
 test("Detail's command bar shows the page and end keys at 80x24 (v0.80.0)", () => {

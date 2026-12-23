@@ -504,7 +504,7 @@ export function renderDetail(ctx: ScreenCtx): string[] {
           const k = cov.probesAsked;
           const p = honestPct(a, k);
           const room = inner - KV_GUTTER;
-          const forms = [`${a}/${k} answered (${p}, lifetime)`, `${a}/${k} (${p}, lifetime)`, `${a}/${k} lifetime`];
+          const forms = [`${a}/${k} reached (${p}, lifetime)`, `${a}/${k} (${p}, lifetime)`, `${a}/${k} lifetime`];
           const ratio = forms.find((f) => f.length <= room) ?? forms[forms.length - 1];
           const tail = self === '' ? '' : visLen(ratio) + visLen(self) <= room ? self : c.grey(' +1');
           body.push(kv('Probes', tone(ratio) + (visLen(ratio) + visLen(tail) <= room ? tail : ''), inner));
@@ -525,10 +525,10 @@ export function renderDetail(ctx: ScreenCtx): string[] {
           const toneOf = (p: number): ((s: string) => string) => (p >= 95 ? c.green : p >= 75 ? c.yellow : c.red);
           let frameText: string;
           if (ra === 0) {
-            const long = 'all NoOp pings: answered = reached on a stored route';
+            const long = 'all NoOp pings: reached = on a stored route';
             frameText = c.grey(room >= long.length ? long : 'all NoOp pings (stored routes only)');
           } else if (na === 0) {
-            const long = 'all routed reads: answered = reached by any route';
+            const long = 'all routed reads: reached = by any route, reply or not';
             frameText = c.grey(room >= long.length ? long : 'all routed reads (any route)');
           } else {
             const p = pctOf(rk, ra);
@@ -571,10 +571,11 @@ export function renderDetail(ctx: ScreenCtx): string[] {
         // the reference mesh's worst outlet read 25/25 where it had answered
         // about 22 — green where it should have read yellow.
         const preCredit = cov.creditEpoch == null || cov.firstSeenAt < cov.creditEpoch;
-        const creditLong = ' — before v0.64.4 a sweep that knocked the node Dead could count as answered';
-        // 47 wide, the lane caveat's short form: at the 60-column console floor kv()
-        // leaves exactly 47 (v0.64.4 review — the first cut was 54 and clipped).
-        const creditShort = ' — pre-v0.64.4 a killing probe may read answered';
+        const creditLong = ' — before v0.64.4 a sweep that knocked the node Dead could count as reached';
+        // 46 wide, one under the lane caveat's short form: at the 60-column
+        // console floor kv() leaves exactly 47 (v0.64.4 review — the first cut
+        // was 54 and clipped).
+        const creditShort = ' — pre-v0.64.4 a killing probe may read reached';
         if (preCredit) {
           body.push(kv('', c.grey((inner - KV_GUTTER >= creditLong.trim().length ? creditLong : creditShort).trim()), inner));
         }
