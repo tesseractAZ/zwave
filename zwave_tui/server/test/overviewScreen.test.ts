@@ -282,7 +282,8 @@ test('OVERVIEW shows the PAUSED chip too — it builds its masthead with the sha
   assert.match(top, /⚠ AUTO-PING PAUSED 2h/);
 });
 
-test('a critical symptom is counted on the strip at 80x24 even when its row is below the fold (v0.80.0)', () => {
+test('a critical symptom is counted on the strip at 80x24 even when its row is below the fold (v0.80.0)', (t) => {
+  t.mock.method(Date, 'now', () => now); // two frames are compared, and the header carries a clock with seconds
   // The roster's `!` is per row. With 39 nodes and the default health sort a
   // crit on an A-scored node sits below the fold at 80x24, and nothing else on
   // the frame said a crit existed. The count sits right after DEAD: fieldStrip

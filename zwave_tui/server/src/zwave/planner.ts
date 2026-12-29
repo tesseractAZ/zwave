@@ -337,7 +337,7 @@ export function planFor(symptom: Symptom, node: NodeSnapshot | undefined, ctx: P
       candidates.push({
         action: null,
         title: `Inspect the shared upstream node (${shared})`,
-        rationale: 'Several nodes that route through one common repeater are failing together while the rest of the mesh is healthy — and that repeater itself is not marked degrading. The likely cause is the shared dependency: the repeater’s power, placement, or the RF link between it and its dependents. Check that one node before touching the downstream devices individually.',
+        rationale: 'Several nodes that route through one common repeater are failing together — and that repeater itself is not marked degrading. The likely cause is the shared dependency: the repeater’s power, placement, or the RF link between it and its dependents. Check that one node before touching the downstream devices individually.',
         basis: 'inference', cost: 'physical', blocked: null,
       });
       candidates.push({

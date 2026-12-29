@@ -134,15 +134,55 @@ export interface RateRun {
   sawHundred: boolean;
   /** Separate below-100k readings since that route's newest 100k reading. */
   belowTx: number;
+  /** When the slow stretch began (v0.82.2): its first below-100k reading. One
+   *  100k reading ends the count above but not the stretch (RATE_STEADY_MS).
+   *  Null with none, and for a run loaded from a file written before it was
+   *  saved, whose start is unknown. */
+  firstBelowTxAt: number | null;
   /** When the newest counted below-100k reading landed. */
   lastBelowTxAt: number | null;
   /** The newest reading's rate. */
   rateKbps: number | null;
+  /** Since when every reading was at 100k (v0.82.2); absent while the newest is
+   *  below it. In memory only: after a load, longer ago than RATE_STEADY_MS. */
+  steadySince?: number;
+  /** The run of the route used just before this one, and when the first reading
+   *  off it came (v0.82.2, RATE_RETURN_MS). In memory only; never nested. */
+  left?: { run: RateRun; at: number };
 }
 
 /** One exchange can produce several transmit reports seconds apart; readings
  *  closer than this to the previous counted one are the same exchange (v0.64.6). */
 export const RATE_FALLBACK_MIN_GAP_MS = 30_000;
+
+/**
+ * How long a route has to have read 100k, with nothing slower between, before a
+ * slow stretch on it is over (v0.82.2 review).
+ *
+ * A failing link still carries a frame at 100k now and then. Dated anew by each
+ * one, a device no longer counted as having gone slow with its neighbours, and
+ * a shared repeater's card went for good while its fault went on: of two
+ * devices read every two hours and slow for 84, one read at 100k in the
+ * thirteenth ended it. Two readings at least, then, and as far apart as a
+ * problem has to last to be shown: a busy link that is slow nineteen times in
+ * twenty reads 100k twice in a row every few hours, never for five minutes.
+ */
+export const RATE_STEADY_MS = 5 * 60_000;
+
+/**
+ * How long the run of a route the node left waits for its return (v0.82.2).
+ *
+ * The driver rewrites `lwr` from every transmit report, so one send that fails
+ * over puts a node on another route and the next may put it back. Through
+ * v0.82.1 that erased what the route was known to carry: on the reference mesh
+ * a node left, for one minute, a route that had just carried 100k; back on it,
+ * it read 40k, still did ten hours later, and raised nothing. The liveness
+ * sweep's default cadence (120 min) plus the 30 min a late read is allowed: a
+ * node only the sweep reads is back on its route one read later. One route is
+ * kept, the last one left; a route never used before still starts with no
+ * capability.
+ */
+export const RATE_RETURN_MS = 150 * 60_000;
 
 /**
  * The first fresh RTT reading this store saw in the driver's current lifetime
@@ -239,24 +279,45 @@ export function rawRttFrames(samples: readonly EvidenceSample[]): RttFrame[] {
 }
 
 /** Fold one sample into a node's rate run (pure, v0.64.6). Only reading ticks
- *  move it: a reading at >= 100 proves the route and clears the run; a reading
- *  below counts once when separate from the previous counted one; a reading on
- *  a different route starts a new run with no capability. A tick with no route
- *  visibility, or no reading, leaves the run as it was. */
+ *  move it: a reading at >= 100 proves the route and clears the count, and the
+ *  stretch's start once the route has been steady (RATE_STEADY_MS, v0.82.2); a
+ *  reading below counts once when separate from the previous counted one; a
+ *  reading on a different route starts a new run with no capability, unless it
+ *  is the one left last, no longer than RATE_RETURN_MS ago: its run goes on
+ *  (v0.82.2). A tick with no route visibility, or no reading, leaves the run as
+ *  it was. */
 export function foldRateRun(prev: RateRun | null, s: EvidenceSample): RateRun | null {
   if (s.routeKey == null) return prev; // a route we cannot see has not moved
   const transmitted = s.fresh && s.dTx != null && s.dTx > 0;
   if (!transmitted || s.rateKbps == null) return prev; // a copied or aborted-transmission rate is not a reading
-  const onRoute = prev != null && prev.routeKey === s.routeKey ? prev : null;
-  if (s.rateKbps >= 100) return { routeKey: s.routeKey, sawHundred: true, belowTx: 0, lastBelowTxAt: null, rateKbps: s.rateKbps };
+  const back = prev?.left != null && prev.left.run.routeKey === s.routeKey && Math.abs(s.t - prev.left.at) <= RATE_RETURN_MS ? prev.left.run : null;
+  const onRoute = prev != null && prev.routeKey === s.routeKey ? prev : back;
+  const left = leftRun(prev, s);
+  const began = onRoute?.firstBelowTxAt ?? null;
+  if (s.rateKbps >= 100) {
+    const steadySince = onRoute?.belowTx === 0 ? onRoute.steadySince ?? 0 : s.t;
+    const over = Math.abs(s.t - steadySince) >= RATE_STEADY_MS;
+    return { routeKey: s.routeKey, sawHundred: true, belowTx: 0, firstBelowTxAt: over ? null : began, lastBelowTxAt: null, rateKbps: s.rateKbps, steadySince, ...left };
+  }
   const separate = onRoute?.lastBelowTxAt == null || s.t - onRoute.lastBelowTxAt >= RATE_FALLBACK_MIN_GAP_MS;
   return {
     routeKey: s.routeKey,
     sawHundred: onRoute?.sawHundred === true,
     belowTx: (onRoute?.belowTx ?? 0) + (separate ? 1 : 0),
+    firstBelowTxAt: onRoute != null && onRoute.belowTx > 0 ? began : began ?? s.t,
     lastBelowTxAt: separate ? s.t : (onRoute?.lastBelowTxAt ?? s.t),
     rateKbps: s.rateKbps,
+    ...left,
   };
+}
+
+/** The `left` of the run a reading makes (v0.82.2): unchanged on the same
+ *  route, else the run just left, without its own `left`. */
+function leftRun(prev: RateRun | null, s: EvidenceSample): Pick<RateRun, 'left'> {
+  if (prev == null) return {};
+  const { left, ...run } = prev;
+  if (prev.routeKey === s.routeKey) return left ? { left } : {};
+  return { left: { run, at: s.t } };
 }
 
 /** One controller-level sample (serial-link health), same delta discipline. */
@@ -460,8 +521,10 @@ export interface EvidenceStoreOptions {
  * The symptom engine's state carried across a restart of this add-on
  * (v0.79.3): the node-down dwells the engine hands it — while it runs the
  * raised ones and the start deaths, at its shutdown save those still waiting
- * too (v0.79.5) — and the newest driver start known over the driver link. On
+ * too (v0.79.5) — the nodes that counted in a repeater's shown cluster
+ * (v0.82.2), and the newest driver start known over the driver link. On
  * the boot that saved them every dwell written loads, and the driver start.
+ * The nodes of a cluster load on any boot: a reboot ends no repeater's fault.
  * On another boot only the raised dwells load — an outage raised before
  * a host restart is the same outage after it until a reading says otherwise,
  * while one still waiting began before that boot's own driver start, and the
@@ -478,6 +541,9 @@ export interface EvidenceCarry {
    *  before the engine has wiped its state). Null or absent: not checked. */
   homeId?: number | null;
   nodeDown: { nodeId: number; since: number; latched: boolean; start: boolean }[];
+  /** Which nodes had a part in which repeater's fault, since when and until
+   *  when (v0.82.2; symptoms.ts SharedFault). Absent: none. */
+  shared?: { nodeId: number; rep: number; began: number; at: number }[];
   driverStart: { from: number; to: number } | null;
   /** When the server ended a driver link that no handshake has followed
    *  (v0.79.5); absent or null when there is none. The next run's first
@@ -661,7 +727,9 @@ interface Persisted {
    *  same-route fallback's 100k proof is older than the fine ring, so a restart
    *  that kept only the ring forgot the regression and could never re-arm while
    *  it lasted. Absent in older files ⇒ re-folded from the restored ring. */
-  rateRuns?: Record<string, { rk: string; sh: number; bt: number; lb: number | null; r: number | null }>;
+  rateRuns?: Record<string, { rk: string; sh: number; bt: number; lb: number | null; r: number | null;
+    /** `firstBelowTxAt` (v0.82.2). Absent in older files ⇒ null, unknown. */
+    fb?: number | null }>;
   /** Per node, the counters of its newest sample and its RTT seed, if any
    *  (v0.77.3). OPTIONAL, no schema bump: absent in older files ⇒ no seed is
    *  carried, and each is re-taken from the next fresh reading. */
@@ -673,6 +741,9 @@ interface Persisted {
    *  raised, st=1 once judged a start death. OPTIONAL, no schema bump: absent
    *  ⇒ nothing is carried. */
   nodeDown?: Record<string, { s: number; l?: 1; st?: 1 }>;
+  /** Nodes' parts in the faults of repeaters (v0.82.2): node, repeater, began,
+   *  last counted. OPTIONAL, no schema bump: absent ⇒ none. */
+  shared?: [number, number, number, number][];
   /** The newest driver start known over the driver link (v0.79.3): it
    *  started between f and t. Optional; read only on the same boot. */
   driverStart?: { f: number; t: number };
@@ -779,6 +850,12 @@ export function routeKeyOfLwr(lwr: RouteStat | null | undefined): string | null 
   return reps.length === 0 ? 'direct' : 'r' + reps.join('-');
 }
 
+/** Whether the route `routeKey` names runs through repeater `id` (v0.82.2);
+ *  `direct` runs through none. */
+export function routeKeyVia(routeKey: string, id: number): boolean {
+  return routeKey.slice(1).split('-').includes(String(id));
+}
+
 /**
  * Did the mesh actually re-route this node between two statistics events?
  *
@@ -802,7 +879,10 @@ function routeKeyOf(stats: NodeStats): string | null {
 }
 
 /** What a carry says, independent of its entries' order or its home stamp
- *  (v0.79.3): the file returns them by node id, the engine in its own order. */
+ *  (v0.79.3): the file returns them by node id, the engine in its own order.
+ *  The parts in repeaters' faults are left out (v0.82.2): stamped anew on every
+ *  tick a cluster is shown, they would rewrite the file with no new sample, and
+ *  a node's problem comes with one. */
 function carryKeyOf(c: EvidenceCarry): string {
   const n = [...c.nodeDown].sort((a, b) => a.nodeId - b.nodeId).map((d) => [d.nodeId, d.since, d.latched ? 1 : 0, d.start ? 1 : 0]);
   return JSON.stringify([n, c.driverStart ? [c.driverStart.from, c.driverStart.to] : null]);
@@ -1520,7 +1600,7 @@ export function createEvidenceStore(opts: EvidenceStoreOptions): EvidenceStore {
             const id = Number(k);
             if (!Number.isInteger(id) || id <= 0 || !v || typeof v.rk !== 'string') continue;
             const bt = typeof v.bt === 'number' && Number.isFinite(v.bt) && v.bt >= 0 ? v.bt : 0;
-            rateRuns.set(id, { routeKey: v.rk, sawHundred: v.sh === 1, belowTx: bt, lastBelowTxAt: numOrNull(v.lb), rateKbps: numOrNull(v.r) });
+            rateRuns.set(id, { routeKey: v.rk, sawHundred: v.sh === 1, belowTx: bt, firstBelowTxAt: numOrNull(v.fb), lastBelowTxAt: numOrNull(v.lb), rateKbps: numOrNull(v.r) });
           }
         }
         // Driver lifetimes (v0.77.3) — only while the driver can still be the
@@ -1557,6 +1637,13 @@ export function createEvidenceStore(opts: EvidenceStoreOptions): EvidenceStore {
             nodeDown.push({ nodeId: id, since: s, latched: v.l === 1, start: v.st === 1 });
           }
         }
+        // The parts in repeaters' faults (v0.82.2), on any boot: the engine
+        // drops the ones that have run out.
+        const shared: NonNullable<EvidenceCarry['shared']> = [];
+        for (const e of Array.isArray(obj.shared) ? obj.shared : []) {
+          if (!Array.isArray(e) || e.length !== 4 || !e.every((v) => Number.isFinite(v) && v > 0)) continue;
+          shared.push({ nodeId: e[0], rep: e[1], began: e[2], at: e[3] });
+        }
         const df = numOrNull(obj.driverStart?.f), dt = numOrNull(obj.driverStart?.t);
         const driverStart = sameBoot && df != null && dt != null && df <= dt ? { from: df, to: dt } : null;
         // A driver link the server ended that the previous run saw no
@@ -1565,7 +1652,7 @@ export function createEvidenceStore(opts: EvidenceStoreOptions): EvidenceStore {
         // that wrote it.
         const dd = numOrNull(obj.driverDrop);
         carriedDrop = sameBoot && dd != null && dd > 0 && ageMs <= DRIVER_DROP_CARRY_MS ? dd : null;
-        pendingCarry = { homeId: loadedHomeId, nodeDown, driverStart };
+        pendingCarry = { homeId: loadedHomeId, nodeDown, ...(shared.length > 0 ? { shared } : {}), driverStart };
         savedCarryKey = carryKeyOf(pendingCarry);
         log(`evidence: restored ${coarse.size} node(s) coarse${grace || fineTooOld ? '' : ` + ${fine.size} fine`} from ${path}`);
       } catch (e) {
@@ -1702,7 +1789,7 @@ export function createEvidenceStore(opts: EvidenceStoreOptions): EvidenceStore {
         }
         const runsOut: NonNullable<Persisted['rateRuns']> = {};
         for (const [id, run] of rateRuns) {
-          runsOut[String(id)] = { rk: run.routeKey, sh: run.sawHundred ? 1 : 0, bt: run.belowTx, lb: run.lastBelowTxAt, r: run.rateKbps };
+          runsOut[String(id)] = { rk: run.routeKey, sh: run.sawHundred ? 1 : 0, bt: run.belowTx, lb: run.lastBelowTxAt, r: run.rateKbps, fb: run.firstBelowTxAt };
         }
         // A node that has not sampled since the load keeps what was carried for
         // it, so a second restart before its first sample does not lose it; one
@@ -1743,6 +1830,7 @@ export function createEvidenceStore(opts: EvidenceStoreOptions): EvidenceStore {
           bootAt: now() - uptimeMs(),
           ...(carry ? {
             nodeDown: Object.fromEntries(carry.nodeDown.map((d) => [String(d.nodeId), { s: d.since, ...(d.latched ? { l: 1 as const } : {}), ...(d.start ? { st: 1 as const } : {}) }])),
+            ...(carry.shared?.length ? { shared: carry.shared.map((f): [number, number, number, number] => [f.nodeId, f.rep, f.began, f.at]) } : {}),
             ...(carry.driverStart ? { driverStart: { f: carry.driverStart.from, t: carry.driverStart.to } } : {}),
             ...(carry.driverDrop != null ? { driverDrop: carry.driverDrop } : {}),
           } : {}),

@@ -284,6 +284,46 @@ test('evidence carry (v0.79.3): node-down dwells and the newest driver restart r
   }
 });
 
+test('evidence carry (v0.82.2): which devices counted in which repeater\'s shown cluster round-trips, on another boot too; without any the file has no such field, and what is not one is skipped', () => {
+  const { dir, path } = freshPath();
+  try {
+    const shared = [{ nodeId: 7, rep: 10, began: T - DAY, at: T }, { nodeId: 8, rep: 10, began: T - DAY + 0.5, at: T - 2 * MIN }];
+    let carry: EvidenceCarry = { ...CARRY, shared };
+    const a = createEvidenceStore({ path, cadenceMs: 10_000, now: () => T, uptimeMs: () => UP, carry: () => carry });
+    a.load(); a.bindHomeId(42); a.record(6, stats(), NodeStatus.Alive); a.save();
+    const read = () => JSON.parse(readFileSync(path, 'utf8')) as Record<string, unknown>;
+    assert.deepEqual(read().shared, [[7, 10, T - DAY, T], [8, 10, T - DAY + 0.5, T - 2 * MIN]]);
+    const load = (upMs = UP) => { const b = createEvidenceStore({ path, cadenceMs: 10_000, now: () => T + MIN, uptimeMs: () => upMs }); b.load(); return b.takeCarry(); };
+    assert.deepEqual(load()?.shared, shared);
+    assert.deepEqual(load(40_000)?.shared, shared, 'on another boot');
+    const good = [9, 10, 5, 6];
+    const mark = (v: unknown): void => writeFileSync(path, JSON.stringify({ ...read(), shared: v }));
+    mark([null, 7, 'x', {}, [], [7, 10, 1], [7, 10, 1, 2, 3], [0, 10, 1, 2], [7, -1, 1, 2], [7, 10, 0, 2], [7, 10, 1, null], [7, 10, '1', 2], good]);
+    assert.deepEqual(load()?.shared, [{ nodeId: 9, rep: 10, began: 5, at: 6 }]);
+    for (const none of [{ 7: 1 }, 'x', 7, null, []]) { mark(none); assert.equal('shared' in load()!, false, JSON.stringify(none)); }
+    // Written back until the engine takes it; then the engine's own.
+    mark([good]);
+    carry = CARRY;
+    const b = createEvidenceStore({ path, cadenceMs: 10_000, now: () => T + MIN, uptimeMs: () => UP + MIN, carry: () => carry });
+    b.load(); b.bindHomeId(42);
+    const saved = () => { b.record(6, stats(), NodeStatus.Alive); b.save(); return read().shared; };
+    assert.deepEqual(saved(), [good]);
+    b.takeCarry();
+    assert.equal(saved(), undefined);
+    carry = { ...CARRY, shared };
+    assert.equal((saved() as unknown[]).length, 2);
+    // Stamped anew on every tick, it does not alone rewrite the file.
+    carry = { ...CARRY, shared: shared.map((f) => ({ ...f, at: T + MIN })) };
+    b.save();
+    assert.deepEqual((read().shared as number[][]).map((f) => f[3]), [T, T - 2 * MIN]);
+    carry = { ...CARRY, shared: [] };
+    saved();
+    assert.equal('shared' in read(), false);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test('evidence carry (v0.79.3): on another boot only the raised node-down dwells load, and no driver restart — under boot grace and from an old file too', () => {
   const { dir, path } = freshPath();
   try {
@@ -1230,6 +1270,66 @@ test('restart (v0.79.5, production-wired): a run that never binds a home id and 
     assert.ok(logsC.some((l) => l.includes('evidence: controller home id changed — discarding evidence for the previous network')), logsC.join('\n'));
     assert.equal(c.tick(), false, 'network HOME\'s node-down is not raised on network HOME+1');
     c.stop();
+  } finally {
+    stopAll();
+    restore();
+    await srv.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('restart (v0.82.2 review, production-wired): a deploy while a repeater\'s card is up over a device slow for hours and one that went slow anew since — the next run shows the card with both again after its five minutes; without what the file says of them it does not', async () => {
+  const restore = useClock();
+  const srv = await mockServer({ nodes: DUMP });
+  const dir = mkdtempSync(join(tmpdir(), 'zwtui-carry-wired-'));
+  const bootAt = Date.now() - 5 * DAY;
+  const mains = { status: 4, ready: true, is_routing: true, is_secure: false };
+  const roster = [...ROSTER, { node_id: 8, ...mains }, { node_id: 10, ...mains }];
+  const path = join(dir, 'evidence.json');
+  try {
+    let tx = 100;
+    /** One acknowledged send to node `id` through #10, or to #10 itself: 40 or 100 kbit/s. */
+    const send = (r: Run, id: number, kbps: 40 | 100): void => {
+      tx += 1;
+      (r.zd as unknown as { statsByNode: Map<number, NodeStats> }).statsByNode.set(id, { ...stats(), commandsTX: tx, commandsRX: tx, lastSeen: Date.now(),
+        lwr: { protocolDataRate: kbps === 40 ? 2 : 3, repeaters: id === 10 ? [] : [10], rssi: -60, repeaterRSSI: [], routeFailedBetween: null } } as unknown as NodeStats);
+    };
+    /** The roster poll that reads their routes. */
+    const routed = (r: Run) => waitFor(() => [7, 8].every((id) => r.zd.snapshot().find((n) => n.nodeId === id)?.stats.lwr?.repeaters[0] === 10));
+    const card = (r: Run) => r.zd.symptoms().find((s) => s.kind === 'edge-cluster')?.members;
+    const a = await startRun(dir, srv.url, bootAt, [], { roster });
+    for (let i = 0; i < 4; i++) { for (const id of [7, 8, 10]) send(a, id, 100); a.tick(); }
+    await routed(a);
+    for (let i = 0; i < 2; i++) { for (const id of [7, 8]) send(a, id, 40); a.tick(); }
+    // Four hours of a read every ten minutes. #8 reads 100k twice near the end of the third, which ends its slow stretch, then slow twice and is not heard again.
+    const eight: Record<number, 40 | 100> = { 17: 100, 18: 100, 19: 40, 20: 40 };
+    for (let i = 0; i < 24; i++) {
+      skip += 10 * MIN;
+      send(a, 7, 40);
+      if (eight[i]) send(a, 8, eight[i]);
+      a.tick();
+      if (i === 16 || i === 18) assert.deepEqual(card(a), i === 16 ? [7, 8] : undefined, 'precondition: shown, and gone while #8 reads 100k');
+    }
+    assert.deepEqual(card(a), [7, 8], 'precondition: shown again, #8 slow since 3 h 20 min after #7');
+    a.stop();
+    const saved = JSON.parse(readFileSync(path, 'utf8')) as { shared: number[][] };
+    assert.deepEqual(saved.shared.map((f) => f.slice(0, 2)), [[7, 10], [8, 10]]);
+    /** The next run over `file`: the members of its card, five and a half minutes in, and who has a part in whose fault. */
+    const next = async (file: object): Promise<[number[] | undefined, string[]]> => {
+      writeFileSync(path, JSON.stringify(file));
+      skip += MIN;
+      const r = await startRun(dir, srv.url, bootAt, [], { roster });
+      for (const id of [7, 8, 10]) send(r, id, id === 10 ? 100 : 40); // the counters as this run first reads them: no send of its own
+      await routed(r);
+      for (let i = 0; i <= 11; i++) r.tick();
+      const c = card(r);
+      const parts = [...(r.zd as unknown as { symptomState: SymptomState }).symptomState.shared!.keys()];
+      r.stop();
+      return [c, parts];
+    };
+    const { began, at } = { began: saved.shared[0][2], at: saved.shared[0][3] };
+    assert.deepEqual(await next({ ...saved, shared: [...saved.shared, [99, 10, began, at], [7, 98, began, at]] }), [[7, 8], ['7:10', '8:10']], 'what is off the roster now is left out');
+    assert.deepEqual(await next({ ...saved, shared: undefined }), [undefined, []]);
   } finally {
     stopAll();
     restore();

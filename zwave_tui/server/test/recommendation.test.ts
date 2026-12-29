@@ -196,6 +196,17 @@ test('severity, then age, then node id pick the one named; subsumed symptoms are
   assert.equal(r.attrs.others, 2, 'the subsumed one is not counted');
 });
 
+test('severity is that of the problem named, crit for a device given up on and null with nothing to name: what the notification example of DOCS 12.11 compares (v0.82.2)', () => {
+  const old = 2 * 3_600_000;
+  const told = (over: Partial<RecommendationInput>) => { const { attrs } = buildRecommendation(inp(over)); return [attrs.severity, attrs.symptom, attrs.node_id]; };
+  assert.deepEqual([
+    told({}),
+    told({ symptoms: [sym('rate-fallback', 5, old, { severity: 'watch' })] }),
+    told({ symptoms: [sym('rate-fallback', 5, old, { severity: 'watch' }), sym('route-churn', 6, old)] }),
+    told({ symptoms: [sym('route-churn', 6, old)], ap: AP([apNode(7, { gaveUp: true, attempts: 3, deadSinceMs: NOW - 3_600_000 })]) }),
+  ], [[null, null, null], ['watch', 'rate-fallback', 5], ['warn', 'route-churn', 6], ['crit', 'node-down', 7]]);
+});
+
 test('automatic is false in every state, and the attribute set is exactly the allowlist (v0.72.0)', () => {
   const cases = [
     inp(),

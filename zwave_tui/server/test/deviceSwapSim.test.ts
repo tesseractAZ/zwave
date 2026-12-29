@@ -23,6 +23,7 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createZwaveData, homeIdOfDevice } from '../src/zwave/zwaveData';
+import type { SymptomState } from '../src/zwave/symptoms';
 import type { HaWsClient, HaEventHandler, HaSubscription } from '../src/ha/haWsClient';
 
 const MIN = 60_000;
@@ -545,9 +546,13 @@ test('the add-on log carries each symptom raised, and why one the data layer for
       logged(r).set('mesh:mesh-interference', { severity: 'warn', nodeId: null, kind: 'mesh-interference' });
       // One whose id only begins like this node's, and a cluster this node heads.
       logged(r).set('600:rtt-degraded', { severity: 'watch', nodeId: 600, kind: 'rtt-degraded' });
-      const dwells = (r.zd as unknown as { symptomState: Map<string, { since: number; lastSeen: number; hits: number; onHead?: Map<number, number> }> }).symptomState;
+      const { symptomState } = r.zd as unknown as { symptomState: SymptomState };
       const onHead = new Map([[60, Date.now()], [600, Date.now()]]); // a cluster it was a member of
-      if (how === 'swap') dwells.set('9:edge-cluster', { since: Date.now(), lastSeen: Date.now(), hits: 1, onHead });
+      if (how !== 'home') symptomState.set('9:edge-cluster', { since: Date.now(), lastSeen: Date.now(), hits: 1, onHead });
+      const shared = symptomState.shared!; // its part in the fault of another repeater, and another node's in its own
+      for (const k of ['60:9', '600:9', '7:60', '7:600']) shared.set(k, { began: Date.now(), at: Date.now() });
+      const problems = symptomState.problems!; // since when each has had one
+      for (const n of [60, 600]) problems.set(`${n}:route-churn`, { first: 1, last: 1 });
       logged(r).set('60:edge-cluster', { severity: 'warn', nodeId: 60, kind: 'edge-cluster', since: Date.UTC(2026, 0, 2), members: [6, 7] });
       if (how === 'home') {
         s.zw.home = HOME_K;
@@ -567,7 +572,9 @@ test('the add-on log carries each symptom raised, and why one the data layer for
         ? [raised, gone, `symptom 7:rtt-degraded dropped (${why})`, `symptom mesh:mesh-interference dropped (${why})`, `symptom 600:rtt-degraded dropped (${why})`, cluster]
         : [raised, gone, cluster], how);
       assert.equal(r.cleared(60), false, `${how}: and the Log says nothing cleared`);
-      if (how === 'swap') assert.deepEqual([...onHead.keys()], [600], 'the new device was never on that cluster\'s head');
+      if (how !== 'home') assert.deepEqual([...onHead.keys()], [600], `${how}: whatever is on the id now was never in that cluster`);
+      assert.deepEqual([...shared.keys()], how === 'home' ? [] : ['600:9', '7:600'], `${how}: nor had it, or has another node through it, a part in that fault`);
+      assert.deepEqual([...problems.keys()], how === 'home' ? [] : ['600:route-churn'], `${how}: nor had it the old device's problem`);
       assert.deepEqual([...logged(r).keys()], how === 'home' ? [] : ['7:rtt-degraded', 'mesh:mesh-interference', '600:rtt-degraded'], how);
     }, 5 * MIN);
   }

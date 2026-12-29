@@ -1,5 +1,53 @@
 # Changelog
 
+## 0.82.2
+
+Four fixes to what is warned about, and when: a shared-repeater warning that
+paired unrelated faults and vouched for the rest of the mesh, a slow route that
+a short detour hid, and a notification example that stayed silent. The saved
+evidence gains two optional fields; older files load as before.
+
+### Fixed — a shared-repeater warning over devices that did not fail together
+
+- `edge-cluster` says that a few devices on one repeater are degrading together.
+  It counted every device marked degrading, and a slow route stays marked until
+  the device's next reading, which for a sleeping door sensor can be a day away.
+  One such sensor was paired with a device that turned slow 16 hours after it,
+  and then with another, 22 hours after it. To join, a device now needs a
+  problem that began within the sweep interval plus 30 minutes (2.5 hours at the
+  defaults) of another's on the repeater. Once it has been on the card, any
+  problem it has there counts until a day after it last did, so a reading or two
+  at full speed does not end the warning for good. The card says how far apart
+  the problems were first seen, and how many other devices on the repeater are
+  not degrading. A device left out keeps its own card, where its problem has
+  one.
+
+### Fixed — a card said the rest of the mesh is healthy
+
+- The same card and its plan said so without looking at the rest of the mesh.
+  Both now say only what is checked: the repeater itself is not degrading.
+
+### Fixed — a short detour hid a slow route
+
+- `rate-fallback` needs a route that has carried 100k and then two slow readings
+  on it. One reading on any other route erased that history, so a device that
+  left its route for a minute and came back slow was not flagged: one read 40k
+  for ten hours. The route left last is now remembered for 2.5 hours.
+
+### Fixed — the guide's notification example missed problems
+
+- The example waited for `sensor.zwave_tui_recommendation` to leave `none`. The
+  sensor names one problem at a time and passes from one to the next without
+  reading `none`, so while anything was wrong the example sent nothing more: on
+  the reference mesh it would have missed both warnings of five days. The new
+  one sends each problem the sensor names at `warn` or `crit`. An automation
+  copied from the old example needs the same change.
+
+### Verification
+
+- 2,479 tests, 39 of them new. 3,333 mutation-harness entries (21 labelled
+  equivalent): 121 new.
+
 ## 0.82.1
 
 Four fixes to what the add-on says about a fault: which devices share a
@@ -472,60 +520,6 @@ instead.
 ### Tests
 
 - 2,425 tests. 3,161 mutation-harness entries (21 labelled equivalent).
-
-## 0.81.0
-
-The Supervisor's Unix socket is now the only way the add-on reaches Home
-Assistant. 0.80.4 moved to the socket, 0.80.5 stopped asking for the token of the
-TCP route, and this release removes that route's code and its option. Nothing
-changes on screen, and the stored files keep their format.
-
-### Removed — the TCP route to Home Assistant
-
-- The `ha_ws_url` option is gone. Where the Supervisor gives a socket, 0.80.5
-  connected only to an address on the host `supervisor`, and did so over the
-  socket.
-- The server no longer reads `SUPERVISOR_TOKEN`, and posts states nowhere but on
-  the socket.
-- A value saved for `ha_ws_url` is ignored, and the Supervisor notes in its own
-  log that the option does not exist.
-
-### Changed — Supervisor 2026.11.1 or later is needed
-
-- 2026.11.1 is the first Supervisor release to give an add-on the socket. On an
-  older one the add-on logs `the Supervisor gives this add-on no Unix socket` at
-  warning level and does not connect to Home Assistant.
-
-### Tests
-
-- 2,095 tests. 2,375 mutation-harness entries (19 labelled equivalent).
-
-## 0.80.5
-
-The add-on no longer asks the Supervisor for a token, which closes the TCP route
-that 0.80.4 stopped using. No option changes, nothing changes on screen, and the
-stored files keep their format.
-
-### Changed — no Supervisor token
-
-- `config.yaml` sets `supervisor_api_tcp: false`. The Supervisor then gives the
-  add-on no `SUPERVISOR_TOKEN` and drops the one it had issued; its Unix socket
-  is the only way in.
-- A Supervisor that does not know the setting ignores it and issues the token,
-  which is used as in 0.80.4: only where there is no socket, or for an
-  `ha_ws_url` on another host.
-
-### Changed — an ha_ws_url on another host is warned of
-
-- With no token, an `ha_ws_url` that names any host but `supervisor` has no
-  login. The add-on logs `ha_ws_url must name the host supervisor` at warning
-  level and does not connect. The default, `ws://supervisor/core/websocket`, is
-  not affected, and the option's help text says so.
-
-### Tests
-
-- 2,098 tests, 2 new. 2,374 mutation-harness entries (19 labelled equivalent):
-  9 new.
 
 ## Older releases
 

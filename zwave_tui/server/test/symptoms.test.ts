@@ -1,7 +1,7 @@
 import type { SleeperWatch } from '../src/zwave/missedReport';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { detectSymptoms, heldSymptoms, windowTimeoutRate, rttRestartResidue, rttFoldResidue, rttYardstick, unmeasuredProbeAnswer, RTT_SEED_MAX_MS, RTT_CEILING_MS, RTT_HOLD_MARGIN_MS, PROBE_ANSWER_SPAN_MS, WINDOW_MS, DWELL_MS, NODE_DOWN_START_DWELL_MS, NODE_DOWN_START_WINDOW_MS, type DetectInput, type Symptom, type SymptomState } from '../src/zwave/symptoms';
+import { detectSymptoms, heldSymptoms, windowTimeoutRate, rttRestartResidue, rttFoldResidue, rttYardstick, unmeasuredProbeAnswer, RTT_SEED_MAX_MS, RTT_CEILING_MS, RTT_HOLD_MARGIN_MS, PROBE_ANSWER_SPAN_MS, WINDOW_MS, DWELL_MS, NODE_DOWN_START_DWELL_MS, NODE_DOWN_START_WINDOW_MS, SHARED_FAULT_MS, forgetNode, sharedFaultCarry, seedSharedFaults, type DetectInput, type Symptom, type SymptomState } from '../src/zwave/symptoms';
 import { planEpisodeLifecycle } from '../src/zwave/outcomes';
 import { diffSymptomLog } from '../src/zwave/zwaveData';
 import { wrapWords } from '../src/telnet/chrome';
@@ -324,21 +324,20 @@ test('EDGE-CLUSTER: ≥2 degrading nodes sharing a HEALTHY repeater ⇒ one clus
   assert.ok(cluster, 'edge-cluster fired');
   assert.equal(cluster!.nodeId, 10, 'the cluster is keyed to the shared repeater (the actionable node)');
   assert.deepEqual(cluster!.members, [6, 7, 8], 'the degrading downstream members');
-  assert.match(cluster!.narrative, /healthy, and that repeater itself is not flagged — /, 'a head with no card of its own');
+  assert.match(cluster!.narrative, /degrading together, and that repeater itself is not flagged — /, 'a head with no card of its own');
   assert.equal(fired.filter((s) => s.kind === 'mesh-interference').length, 0, 'not mesh-wide');
   // Members collapse under the cluster (not N independent faults on the screen).
   const members = fired.filter((s) => s.kind === 'return-path-degraded' && [6, 7, 8].includes(s.nodeId as number));
   assert.ok(members.length >= 1 && members.every((s) => s.subsumedBy === '10:edge-cluster'), 'members subsumed under the cluster');
 
   // The ids live on `members` ONLY (v0.45.0). They were also interpolated into
-  // this evidence string, which rides a truncate()d row — so `#6, #7, #8`
-  // clipped to `#6, #7, #` or worse, `#6, #7, #1`, naming a node that is not
-  // in the cluster. A count survives truncation intact; the identities get
-  // their own shed row on REMEDY.
-  const ev = cluster!.evidence.find((e) => e.label === 'degraded downstream');
-  assert.ok(ev, 'the downstream evidence row exists');
-  assert.equal(ev.value, '3 node(s)', `count only, no id list: "${ev.value}"`);
-  assert.doesNotMatch(ev.value, /#\d/, 'an id in a truncated string is an id that can clip');
+  // an evidence string, which rode a truncate()d row — so `#6, #7, #8` clipped
+  // to `#6, #7, #` or worse, `#6, #7, #1`, naming a node that is not in the
+  // cluster. The identities get their own shed row on REMEDY, and the count
+  // leads the narrative (v0.82.1), which was all the evidence repeated of them.
+  assert.match(cluster!.narrative, /^3 nodes that all route through repeater #10 /);
+  assert.ok(cluster!.evidence.length > 0, 'the evidence row exists');
+  for (const e of cluster!.evidence) assert.doesNotMatch(`${e.label} ${e.value}`, /#[678]\b/, 'an id in a truncated string is an id that can clip');
 });
 
 test('EDGE-CLUSTER: members are grouped by the route in use, never by a previous one (v0.82.1)', () => {
@@ -568,6 +567,667 @@ test('EDGE-CLUSTER: a member off the head for a tick counts for its own cluster 
   }
 });
 
+/* ── v0.82.2: what makes a cluster's problems shared ──────────────────────── */
+
+/** A slow run as the store keeps it: a route that carried 100k and has read 40k since `first`, last at `last`. */
+const slowRun = (routeKey: string, first: number | null, last: number, over: Partial<RateRun> = {}): RateRun =>
+  ({ routeKey, sawHundred: true, belowTx: 2, firstBelowTxAt: first, lastBelowTxAt: last, rateKbps: 40, ...over });
+interface SlowNode { via: number[] | null; was?: number[]; run?: RateRun | null; seen?: number | null; status?: NodeStatus }
+/** One tick over nodes given by their route in use and their rate run; `heads` look healthy. Nothing else is wrong with any of them. */
+const slowTick = (now: number, slow: Record<number, SlowNode>, state: SymptomState, over: Partial<Fixture> = {}, heads = [10, 11]): Symptom[] => {
+  const ids = Object.keys(slow).map(Number);
+  const keyOf = (via: number[] | null) => (via == null ? null : via.length === 0 ? 'direct' : `r${via.join('-')}`);
+  const base = input({ now, recent: new Map(), nodes: [node(1), ...heads.map((h) => node(h, { name: `H${h}`, stats: { ...st([]), lastSeen: now } })),
+    ...ids.map((i) => node(i, { status: slow[i].status ?? NodeStatus.Alive, stats: { ...st(slow[i].via ?? []), ...(slow[i].via == null ? { lwr: null } : {}), nlwr: slow[i].was ? st(slow[i].was!).lwr : null, lastSeen: slow[i].seen === undefined ? now : slow[i].seen } }))], ...over });
+  return detectSymptoms({ ...base, rateRun: (id) => slow[id]?.run ?? null,
+    latest: (id) => (slow[id] ? ev({ t: now, fresh: false, dTx: 0, routeKey: keyOf(slow[id].via) }) : undefined) }, state);
+};
+const clustersOf = (out: Symptom[]) => Object.fromEntries(out.filter((s) => s.kind === 'edge-cluster').map((s) => [s.nodeId, s.members]));
+const ownSlow = (out: Symptom[]) => out.filter((s) => s.kind === 'rate-fallback' && s.subsumedBy == null).map((s) => s.nodeId);
+const evidenceOf = (out: Symptom[], label: string) => out.find((s) => s.kind === 'edge-cluster')?.evidence.find((e) => e.label === label)?.value;
+/** Ticks a minute apart from `from`, `mins` long; the last tick's symptoms. */
+const slowSettle = (from: number, mins: number, slow: (now: number) => Record<number, SlowNode>, state: SymptomState, over: Partial<Fixture> = {}, heads?: number[]): Symptom[] => {
+  let out: Symptom[] = [];
+  for (let m = 0; m <= mins; m++) out = slowTick(from + m * MIN, slow(from + m * MIN), state, over, heads);
+  return out;
+};
+const SPAN = 150 * MIN; // the default sweep (120 min) and the 30 min a late read is allowed
+const H = 60 * MIN;
+/** The run a device's readings on r10 make, as the store folds them: [minutes after T, rate], those until `now`. */
+const runOf = (marks: readonly (readonly [number, number])[], now: number): RateRun | null => marks.filter(([m]) => T + m * MIN <= now)
+  .reduce<RateRun | null>((r, [m, rateKbps]) => foldRateRun(r, ev({ t: T + m * MIN, dTx: 1, rateKbps, routeKey: 'r10' })), null);
+/** #7 and #8 slow through #10 since T; #8 has not been heard since T+5 min. */
+const quiet = (now: number): Record<number, SlowNode> => ({ 7: { via: [10], run: slowRun('r10', T, now) }, 8: { via: [10], run: slowRun('r10', T + MIN, T + 5 * MIN), seen: T + 5 * MIN } });
+/** The state with their cluster shown, at T+10 min. */
+const shownQuiet = (): SymptomState => {
+  const state: SymptomState = new Map();
+  assert.deepEqual(clustersOf(slowSettle(T + 5 * MIN, 5, quiet, state)), { 10: [7, 8] }, 'fixture guard: shown');
+  return state;
+};
+/** Ticks an hour apart from `from`, the last at `to`: its symptoms. */
+const hourly = (from: number, to: number, slow: (now: number) => Record<number, SlowNode>, state: SymptomState): Symptom[] => {
+  for (let t = from; t < to; t += H) slowTick(t, slow(t), state);
+  return slowTick(to, slow(to), state);
+};
+/** The clusters of every tick a minute apart from minute `from` to `to` after T: [minute, clusters, the card's since] where they change. */
+const changes = (from: number, to: number, slow: (now: number) => Record<number, SlowNode>, state: SymptomState, over: Partial<Fixture> = {}): [number, Record<string, number[]>, number?][] => {
+  const seen: [number, Record<string, number[]>, number?][] = [];
+  for (let m = from; m <= to; m++) {
+    const out = slowTick(T + m * MIN, slow(T + m * MIN), state, over);
+    const c = clustersOf(out) as Record<string, number[]>;
+    const since = out.find((x) => x.kind === 'edge-cluster')?.sinceMs;
+    if (JSON.stringify(seen.at(-1)?.[1]) !== JSON.stringify(c)) seen.push(since == null ? [m, c] : [m, c, (since - T) / MIN]);
+  }
+  return seen;
+};
+
+test('EDGE-CLUSTER: two devices that went slow at unrelated hours are no cluster, the older one silent since: the reference mesh of 12-28, replayed (v0.82.2)', () => {
+  // Minutes from #73's last slow frame (14:44Z). It wakes every twelve hours
+  // and was slow at the wake before as well; dated from this one it is closer
+  // to the others than it was. #69 went slow 4 h 39 min after it and left #6
+  // after 6 h 56 min; #65 went slow after 10 h 47 min. #10 and #12 worked at
+  // 100k through #6. v0.82.1 raised "2 nodes that all route through repeater #6
+  // are degrading together" twice, over 69,73 and then over 65,73.
+  const on6 = (marks: RateMark[]) => rateTimeline(T - 60 * MIN, T + 700 * MIN, [{ at: T - 60 * MIN, rate: 100, routeKey: 'r6' }, ...marks]);
+  const slowAt = (m: number): RateMark[] => [{ at: T + m * MIN - 40_000, rate: 40 }, { at: T + m * MIN, rate: 40 }];
+  const series = new Map<number, EvidenceSample[]>([
+    [73, on6(slowAt(0))],
+    [69, on6([...slowAt(279), { at: T + 415 * MIN, rate: 40, routeKey: 'r3' }, { at: T + 416 * MIN, rate: 40 }])],
+    [65, on6(slowAt(647))],
+    [10, on6([{ at: T + 270 * MIN, rate: 100 }, { at: T + 640 * MIN, rate: 100 }])],
+    [12, on6([{ at: T + 280 * MIN, rate: 100 }, { at: T + 645 * MIN, rate: 100 }])],
+  ]);
+  const state: SymptomState = new Map();
+  const seen: Record<string, number> = {};
+  for (const [from, to] of [[0, 8], [276, 300], [412, 424], [644, 700]]) {
+    for (let m = from; m <= to; m++) {
+      const now = T + m * MIN;
+      const out = detectSymptoms(input({ now, sweepMs: 120 * MIN,
+        nodes: [node(1), node(6, { stats: st([]) }), node(3, { stats: st([]) }), ...[...series.keys()].map((i) => node(i, { stats: { ...st(i === 69 && m >= 415 ? [3] : [6]), lastSeen: now } }))],
+        recent: new Map([...series].map(([i, s]) => [i, s.filter((x) => x.t <= now)])) }), state);
+      assert.deepEqual(clustersOf(out), {}, `+${m} min`);
+      for (const s of out) if (s.kind === 'rate-fallback') { assert.equal(s.subsumedBy, undefined); seen[s.nodeId!] ??= m; }
+    }
+  }
+  assert.deepEqual(seen, { 65: 652, 69: 284, 73: 5 }, 'fixture guard: each device shows its own card, five minutes after it went slow');
+});
+
+test('EDGE-CLUSTER: two devices only the sweep reads, slow since one event, are a cluster: seen a sweep apart, and kept from read to read (v0.82.2)', () => {
+  // Hit together at T: the sweep reads #7 at once and #8 almost two hours later.
+  const S2H = 120 * MIN;
+  const reads = (first: number, now: number): RateRun | null => {
+    const n = now < first ? 0 : Math.floor((now - first) / S2H) + 1;
+    return n === 0 ? slowRun('r10', null, 0, { belowTx: 0, lastBelowTxAt: null, rateKbps: 100 }) : slowRun('r10', first, first + (n - 1) * S2H, { belowTx: n });
+  };
+  const at = (now: number) => ({ 7: { via: [10], run: reads(T, now) }, 8: { via: [10], run: reads(T + 118 * MIN, now) } });
+  const state: SymptomState = new Map();
+  let shownFrom: number | null = null;
+  for (let m = 0; m <= 12 * 60; m++) {
+    const out = slowTick(T + m * MIN, at(T + m * MIN), state, { sweepMs: S2H });
+    if (clustersOf(out)[10]) shownFrom ??= m;
+    if (shownFrom != null) assert.deepEqual(clustersOf(out), { 10: [7, 8] }, `+${m} min: shown from one read to the next`);
+    if (m === 12 * 60) assert.equal(evidenceOf(out, 'first seen'), '≤118 min apart');
+  }
+  assert.equal(shownFrom, 243, 'a dwell after the second slow read of the later one (238 min)');
+});
+
+test('EDGE-CLUSTER: a device joins by a problem first seen within the span of another\'s, whenever either was last heard; the edge counts (v0.82.2)', () => {
+  // First seen: exactly the span apart, then a millisecond more.
+  for (const [apart, want] of [[SPAN, { 10: [7, 8] }], [SPAN + 1, {}]] as const) {
+    const out = slowSettle(T, 5, (now) => ({ 7: { via: [10], run: slowRun('r10', T - SPAN, now) }, 8: { via: [10], run: slowRun('r10', T - SPAN + apart, now) } }), new Map());
+    assert.deepEqual(clustersOf(out), want, `first seen ${apart} ms apart`);
+    assert.deepEqual(ownSlow(out), Object.keys(want).length ? [] : [7, 8]);
+  }
+  // #8, a door sensor, is slow at T and not used again that day. #7, which only
+  // the sweep reads, is marked at its second slow reading, two hours after its
+  // first: by then #8's newest one can be more than four hours old (review).
+  const swept = (first: number): [number, number][] => [[first - 120, 100], ...Array.from({ length: 12 }, (_, i) => [first + i * 120, 40] as [number, number])];
+  for (const [first, want] of [[20, true], [40, true], [150, true], [151, false]] as const) {
+    const at = (now: number): Record<number, SlowNode> => ({ 7: { via: [10], run: runOf(swept(first), now) }, 8: { via: [10], run: runOf([[-60, 100], [0, 40], [1, 40]], now), seen: Math.min(now, T + MIN) } });
+    assert.deepEqual(changes(0, 20 * 60, at, new Map()), want ? [[0, {}], [first + 125, { 10: [7, 8] }, first + 120]] : [[0, {}]], `first slow ${first} min after it`);
+  }
+});
+
+test('EDGE-CLUSTER: a slow device stays in a shown cluster however long it is silent, until it reads 100k (v0.82.2)', () => {
+  // A sleeping sensor speaks when it is used. Dropped once its last word was a
+  // span old, the cluster would be logged cleared, its members' own cards
+  // shown, and the whole raised again at the next word: one problem, announced
+  // every time a door is used.
+  const full: RateRun = slowRun('r10', null, 0, { belowTx: 0, lastBelowTxAt: null, rateKbps: 100 });
+  const card = (out: Symptom[]) => { const s = out.find((x) => x.kind === 'edge-cluster'); return [s?.members, s?.sinceMs]; };
+  // Silent for two days, it is still in it. Its next word, at full speed, ends it.
+  {
+    const state = shownQuiet();
+    for (const [from, to] of [[1, 3], [4, 12], [13, 48]]) {
+      const out = hourly(T + from * H, T + to * H, quiet, state);
+      assert.deepEqual([card(out), ownSlow(out)], [[[7, 8], T + 5 * MIN], []], `+${to} h`);
+    }
+    assert.deepEqual(clustersOf(slowTick(T + 49 * H, { ...quiet(T + 49 * H), 8: { via: [10], run: full } }, state)), {});
+  }
+  // So does one that joined later, by a problem of an hour later.
+  {
+    const state = shownQuiet();
+    const three = (now: number): Record<number, SlowNode> => ({ ...quiet(now), 9: { via: [10], run: slowRun('r10', T + H, T + H) } });
+    assert.deepEqual(clustersOf(slowTick(T + H, three(T + H), state)), { 10: [7, 8, 9] });
+    assert.deepEqual(clustersOf(hourly(T + 2 * H, T + 12 * H, three, state)), { 10: [7, 8, 9] });
+  }
+  // Silent for half a day, then heard on another route once: the five minutes off the head are its too, all of them.
+  {
+    const state = shownQuiet();
+    const t = T + 12 * H;
+    hourly(T + H, t, quiet, state);
+    const away: SlowNode = { via: [11], run: { ...full, routeKey: 'r11', left: { run: quiet(t)[8].run!, at: t + 10_000 } } };
+    for (let d = 10_000; d < DWELL_MS; d += 10_000) assert.deepEqual(clustersOf(slowTick(t + d, { ...quiet(t + d), 8: away }, state)), { 10: [7, 8] }, `+${d / 1000} s`);
+    assert.deepEqual(clustersOf(slowTick(t + DWELL_MS, { ...quiet(t + DWELL_MS), 8: away }, state)), {});
+  }
+  // Off the roster for one tick, it is in it again.
+  {
+    const state = shownQuiet();
+    const three = (now: number): Record<number, SlowNode> => ({ ...quiet(now), 6: { via: [10], run: slowRun('r10', T, now) } });
+    const t = T + 12 * H;
+    assert.deepEqual(clustersOf(hourly(T + 11 * MIN, t, three, state)), { 10: [6, 7, 8] });
+    const { 8: _gone, ...without } = three(t);
+    assert.deepEqual([clustersOf(slowTick(t + 10_000, without, state)), clustersOf(slowTick(t + 20_000, three(t + 20_000), state))], [{ 10: [6, 7] }, { 10: [6, 7, 8] }]);
+  }
+  // The cluster gone for a day meanwhile, its head slow itself: back in it a dwell after the head is well.
+  {
+    const state = shownQuiet();
+    const t = T + 12 * H;
+    hourly(T + H, t, quiet, state);
+    const sick = (now: number): Record<number, SlowNode> => ({ ...quiet(now), 10: { via: [], run: slowRun('direct', T, now) } });
+    for (const d of [MIN, H, 12 * H, 24 * H]) assert.deepEqual(clustersOf(slowTick(t + d, sick(t + d), state, {}, [11])), {}, 'fixture guard: a slow head heads no cluster');
+    const out = slowSettle(t + 24 * H + MIN, 5, quiet, state);
+    assert.deepEqual([clustersOf(out), ownSlow(out)], [{ 10: [7, 8] }, []]);
+  }
+});
+
+test('EDGE-CLUSTER: a member whose first problem ends stays by any other it has there, and the card goes on saying when its part began (v0.82.2 review)', () => {
+  // #8 joins by its missing replies, from T on, and they come again four hours
+  // later. Counted by the one problem it joined by, it left then; "first seen"
+  // jumped by hours each time one of two problems ended.
+  const recovered = T + 241 * MIN;
+  const at = (run8: (now: number) => RateRun | null) => (now: number): DetectInput => ({
+    ...input({ now, nodes: [node(1), node(10, { stats: st([]) }), ...[7, 8].map((i) => node(i, { stats: st([10]) }))],
+      recent: new Map([[10, window(now, 12, OK)], ...[7, 8].map((i) => [i, window(now, 12, { ...(i === 8 && now < recovered ? BAD : OK), routeKey: 'r10' })] as [number, EvidenceSample[]])]) }),
+    rateRun: (id) => (id === 7 ? slowRun('r10', T, now) : id === 8 ? run8(now) : null) });
+  for (const [tag, run8, stays] of [
+    ['slow from ten minutes in', (now: number) => (now < T + 10 * MIN ? null : slowRun('r10', T + 10 * MIN, now)), true],
+    ['last read slow twenty minutes in', (now: number) => (now < T + 10 * MIN ? null : slowRun('r10', T + 10 * MIN, Math.min(now, T + 20 * MIN))), true],
+    ['slow for twenty hours before', (now: number) => slowRun('r10', T - 20 * H, now), true],
+    ['no other problem', () => null, false],
+  ] as const) {
+    const state: SymptomState = new Map();
+    const inp = at(run8);
+    const before = settle(inp, state, T, 240);
+    assert.deepEqual([clustersOf(before), evidenceOf(before, 'first seen')], [{ 10: [7, 8] }, '≤1 min apart'], `${tag}: fixture guard`);
+    const out = settle(inp, state, recovered, 60);
+    assert.deepEqual([clustersOf(out), evidenceOf(out, 'first seen')], stays ? [{ 10: [7, 8] }, '≤1 min apart'] : [{}, undefined], tag);
+  }
+});
+
+test('EDGE-CLUSTER: a member that read 100k for a while and is slow again counts at once, whenever that began, for a day after it last counted; not after (v0.82.2 review)', () => {
+  // Hit together at T and read every two hours, #7 at T, #8 an hour later. A
+  // failing repeater still lets frames through at 100k. One of #8 thirteen
+  // hours in, or two ten minutes apart, which end its slow stretch, and the
+  // card was gone for as long as both stayed slow: #8 had gone slow hours
+  // after #7.
+  const every2h = (first: number, rates: Record<number, number> = {}): [number, number][] => [[-60, 100], ...Array.from({ length: 20 }, (_, i) => [first + i * 120, rates[i] ?? 40] as [number, number])];
+  const watch = (eight: [number, number][], hours = 24, seven = every2h(0)) => {
+    const state: SymptomState = new Map();
+    const at = (now: number): Record<number, SlowNode> => ({ 7: { via: [10], run: runOf(seven, now) }, 8: { via: [10], run: runOf(eight, now) } });
+    const seen = changes(0, hours * 60, at, state);
+    return [seen, evidenceOf(slowTick(T + hours * H, at(T + hours * H), state), 'first seen')];
+  };
+  const until = [[0, {}], [185, { 10: [7, 8] }, 180], [780, {}]];
+  const again = [1025, { 10: [7, 8] }, 1020];
+  assert.deepEqual(watch(every2h(60, { 6: 100 })), [[...until, again], '≤60 min apart'], 'shown again a dwell after its second slow reading since');
+  const twice = [...every2h(60, { 6: 100 }), [790, 100] as [number, number]].sort((a, b) => a[0] - b[0]);
+  assert.deepEqual(watch(twice), [[...until, again], '≤60 min apart'], 'its slow stretch begun anew at 15 h');
+  // The same with #7 a door sensor, used at T and not since: its silence takes nothing from that.
+  const door: [number, number][] = [[-60, 100], [0, 40], [1, 40]];
+  for (const eight of [every2h(60, { 6: 100 }), twice]) assert.deepEqual(watch(eight, 24, door), [[...until, again], '≤60 min apart'], '#7 silent since');
+  assert.equal(SHARED_FAULT_MS, 24 * H, 'a day');
+  // It last counted at 779 min. Slow twice more at the last minute that leaves the card its five to arm, and a minute later.
+  const day = 779 + SHARED_FAULT_MS / MIN;
+  const late = (m: number): [number, number][] => [...every2h(60).filter(([x]) => x < 780), [780, 100], [790, 100], [m - 1, 40], [m, 40]];
+  assert.deepEqual(watch(late(day - 5), 38), [[...until, [day, { 10: [7, 8] }, day - 5]], '≤60 min apart']);
+  assert.deepEqual(watch(late(day - 4), 38), [until, undefined]);
+});
+
+test('EDGE-CLUSTER: a part in one repeater\'s fault is none in another\'s (v0.82.2 review)', () => {
+  // #7 and #8 were in #10's cluster. Both are on #11 later and slow there, #7 from T+6 h on and #8 from T+9 h on: nothing links those two.
+  const moved = (hour: number) => (now: number): SlowNode => (now < T + hour * H ? { via: [10], run: slowRun('r10', T, now) } : { via: [11], run: slowRun('r11', T + hour * H, now) });
+  const state: SymptomState = new Map();
+  assert.deepEqual(changes(0, 12 * 60, (now) => ({ 7: moved(6)(now), 8: moved(9)(now) }), state), [[0, {}], [5, { 10: [7, 8] }, 0], [360, {}]]);
+  assert.deepEqual([...state.shared!.keys()], ['7:10', '8:10']);
+});
+
+test('EDGE-CLUSTER: "first seen" is the closer of two: how far apart the problems of now began, and the ones the devices were first linked by (v0.82.2 review)', () => {
+  // #7 and #8 slow through #10 from T to T+4 h. The repeater fails again at
+  // 20 h, and it is #8 and #9 this time. Dated by the first fault, #8 read as
+  // slow twenty hours before #9. It has lost replies since 10 h as well, a
+  // problem of its own: not the one that links it.
+  const during = (spans: [number, number][]) => (now: number): RateRun | null => { const x = spans.find(([a, b]) => now >= T + a * MIN && now < T + b * MIN); return x ? slowRun('r10', T + x[0] * MIN, now) : null; };
+  const play = (runs: Record<number, (now: number) => RateRun | null>, to: number, losing = Infinity): unknown[] => {
+    const state: SymptomState = new Map();
+    const seen: unknown[] = [];
+    for (let m = 0; m <= to; m++) {
+      const now = T + m * MIN;
+      const out = slowTick(now, Object.fromEntries(Object.entries(runs).map(([i, run]) => [i, { via: [10], run: run(now) }])), state, { recent: m < losing ? new Map() : new Map([[8, window(now, 12, { ...BAD, routeKey: 'r10' })]]) });
+      const told = [clustersOf(out), evidenceOf(out, 'first seen')];
+      if (JSON.stringify((seen.at(-1) as unknown[] | undefined)?.slice(1)) !== JSON.stringify(told)) seen.push([m, ...told]);
+    }
+    return seen;
+  };
+  const first = [[0, {}, undefined], [7, { 10: [7, 8] }, '≤2 min apart'], [240, {}, undefined]];
+  assert.deepEqual(play({ 7: during([[0, 240]]), 8: during([[2, 240], [1200, 1e6]]), 9: during([[1204, 1e6]]) }, 1220, 600), [...first, [1209, { 10: [8, 9] }, '≤4 min apart']]);
+  // #7 and #8 each slow again, twelve hours apart: only the first fault links them, and the figure is of that one.
+  assert.deepEqual(play({ 7: during([[0, 240], [480, 1e6]]), 8: during([[2, 240], [1200, 1e6]]) }, 1220), [...first, [1205, { 10: [7, 8] }, '≤2 min apart']]);
+  // Linked through #9, theirs were 280 min apart. #8 is slow 200 min after #7 the next time, no link, and loses replies too 30 min later: it is dated by the first of the two.
+  assert.deepEqual(play({ 7: during([[0, 400], [1000, 1e6]]), 8: during([[280, 400], [1200, 1e6]]), 9: during([[140, 400]]) }, 1260, 1230),
+    [[0, {}, undefined], [145, { 10: [7, 9] }, '≤140 min apart'], [280, { 10: [7, 8, 9] }, '≤280 min apart'], [400, {}, undefined], [1205, { 10: [7, 8] }, '≤200 min apart']]);
+});
+
+test('EDGE-CLUSTER: a problem back within the span has not ended: a device whose losses hover about the limit is dated from their beginning (v0.82.2 review)', () => {
+  // #7 is slow from T on. #8 loses replies for three minutes from T on, too
+  // short for a card, and again after a lull; a loss rate about its limit
+  // crosses it many times an hour. Dated by the tick it crossed it last, it
+  // began with nothing.
+  const at = (now: number, bad: boolean) => ({ ...input({ now, nodes: [node(1), node(10, { stats: st([]) }), node(7, { stats: st([10]) }), node(8, { stats: st([10]) })],
+    recent: new Map([[10, window(now, 12, OK)], [7, window(now, 12, { ...OK, routeKey: 'r10' })], [8, window(now, 12, bad ? BAD : OK)]]) }), rateRun: (id: number) => (id === 7 ? slowRun('r10', T, now) : null) });
+  for (const [lull, want] of [[SPAN, { 10: [7, 8] }], [SPAN + 1, {}]] as const) {
+    const state: SymptomState = new Map();
+    assert.deepEqual(clustersOf(settle((now) => at(now, true), state, T, 3)), {}, 'fixture guard: not shown before');
+    const back = T + 3 * MIN + lull;
+    for (const t of [T + 4 * MIN, back - 1]) assert.deepEqual([clustersOf(detectSymptoms(at(t, false), state)), state.has('10:edge-cluster')], [{}, false], 'fixture guard: ended in the lull');
+    assert.deepEqual(clustersOf(settle((now) => at(now, true), state, back, 5)), want, `a lull of ${lull} ms`);
+  }
+  // chronic-return-path keeps its dwell through windows with too little traffic
+  // to judge, as it counts days: the device is not dated by that.
+  const none = baselineStub({ timeout: { rate: 0, trials: 0, ready: false, days: 0 } });
+  const burst = (now: number, slow7: number, per: Partial<EvidenceSample>) => ({ ...input({ now, baselines: none, nodes: [node(1), node(10, { stats: st([]) }), node(7, { stats: st([10]) }), node(8, { stats: st([10]) })],
+    recent: new Map([[10, window(now, 12, OK)], [7, window(now, 12, { ...OK, routeKey: 'r10' })], [8, window(now, 12, per)]]) }), rateRun: (id: number) => (id === 7 && now >= slow7 ? slowRun('r10', slow7, now) : null) });
+  const state: SymptomState = new Map();
+  settle((now) => burst(now, T + 6 * H, BAD), state, T, 10);
+  settle((now) => burst(now, T + 6 * H, { dTx: 0, dTimeout: 0 }), state, T + 11 * MIN, 348);
+  assert.equal(state.get('8:chronic-return-path')?.since, T, 'fixture guard: its dwell goes on');
+  assert.deepEqual(clustersOf(settle((now) => burst(now, T + 6 * H, BAD), state, T + 6 * H, 6)), { 10: [7, 8] });
+});
+
+test('EDGE-CLUSTER: the span is the configured sweep and the margin, and the default sweep with the sweep off (v0.82.2)', () => {
+  const pair = (apart: number) => (now: number) => ({ 7: { via: [10], run: slowRun('r10', T, now) }, 8: { via: [10], run: slowRun('r10', T + apart, now) } });
+  for (const [sweepMs, span] of [[undefined, SPAN], [0, SPAN], [30 * MIN, 60 * MIN], [360 * MIN, 390 * MIN]] as const) {
+    const over = sweepMs == null ? {} : { sweepMs };
+    assert.deepEqual(clustersOf(slowSettle(T + 400 * MIN, 5, pair(span), new Map(), over)), { 10: [7, 8] }, `sweep ${sweepMs}: ${span / MIN} min apart`);
+    assert.deepEqual(clustersOf(slowSettle(T + 400 * MIN, 5, pair(span + 1), new Map(), over)), {}, `sweep ${sweepMs}: a millisecond more`);
+  }
+});
+
+test('EDGE-CLUSTER: a slow run whose start is not known (loaded from an older file) counts toward no cluster (v0.82.2)', () => {
+  const out = slowSettle(T, 6, (now) => ({ 7: { via: [10], run: slowRun('r10', null, now) }, 8: { via: [10], run: slowRun('r10', now - MIN, now) } }), new Map());
+  assert.deepEqual([clustersOf(out), ownSlow(out)], [{}, [7, 8]]);
+  const both = slowSettle(T, 6, (now) => ({ 7: { via: [10], run: slowRun('r10', null, now) }, 8: { via: [10], run: slowRun('r10', null, now) } }), new Map());
+  assert.deepEqual([clustersOf(both), ownSlow(both)], [{}, [7, 8]], 'two of them are no pair');
+});
+
+test('EDGE-CLUSTER: a device is in it when its problem began within the span of any other\'s on the repeater, and none takes another\'s place; one alone keeps its own card (v0.82.2)', () => {
+  const run = (hours: Record<number, number>) => {
+    const out = slowSettle(T + 30 * H, 6, (now) => Object.fromEntries(Object.entries(hours).map(([i, h]) => [i, { via: [10], run: slowRun('r10', T + h * H, now) }])), new Map());
+    return [clustersOf(out)[10], ownSlow(out), evidenceOf(out, 'first seen')];
+  };
+  assert.deepEqual(run({ 21: 0, 22: 2, 23: 4 }), [[21, 22, 23], [], '≤240 min apart'], 'each within 2.5 h of another');
+  assert.deepEqual(run({ 21: 0, 22: 3, 23: 6 }), [undefined, [21, 22, 23], undefined], 'none is');
+  assert.deepEqual(run({ 21: 4, 22: 0, 23: 2, 24: 9 }), [[21, 22, 23], [24], '≤240 min apart'], 'whatever the ids');
+  assert.deepEqual(run({ 21: 0, 22: 2, 23: 5, 24: 7 }), [[21, 22, 23, 24], [], '≤420 min apart'], 'two pairs three hours apart: the one card of the repeater');
+  // The figure: from the first start to the last, rounded up, a minute at the least, in hours from ten on.
+  const figure = (min: number) => run(Object.fromEntries([...Array.from({ length: 1 + Math.floor(min / 150) }, (_, i) => [21 + i, i * 2.5]), [40, min / 60]]))[2];
+  assert.deepEqual([0, 12, 12 + 1 / 60_000, 599, 600, 600 + 1 / 60_000].map(figure), ['≤1 min apart', '≤12 min apart', '≤13 min apart', '≤599 min apart', '≤10 h apart', '≤11 h apart']);
+});
+
+test('EDGE-CLUSTER: a member is listed by id and counted by its first problem that began with another device\'s, before a later one and one of long before (v0.82.2)', () => {
+  // The roster lists #9 before #7.
+  const at = (runs: Record<number, (now: number) => RateRun | null>, bad: (now: number) => number[]) => (now: number): DetectInput => ({
+    ...input({ now, nodes: [node(1), node(10, { stats: st([]) }), node(9, { stats: st([10]) }), node(7, { stats: st([10]) })],
+      recent: new Map([[10, window(now, 12, OK)], ...[9, 7].map((i) => [i, window(now, 12, { ...(bad(now).includes(i) ? BAD : OK), routeKey: 'r10' })] as [number, EvidenceSample[]])]) }),
+    rateRun: (id) => runs[id]?.(now) ?? null });
+  const from = (t0: number) => (now: number) => (now < t0 ? null : slowRun('r10', t0, now));
+  const told = (out: Symptom[]) => [clustersOf(out), evidenceOf(out, 'first seen')];
+  // #7 slow from T and losing replies as well from T+5 min, #9 slow from T+10 min.
+  assert.deepEqual(told(settle(at({ 7: from(T), 9: from(T + 10 * MIN) }, (now) => (now < T + 5 * MIN ? [] : [7])), new Map(), T, 20)), [{ 10: [7, 9] }, '≤10 min apart']);
+  // #7 has lost replies for a day when it goes slow, an hour before #9.
+  assert.deepEqual(told(settle(at({ 7: from(T + 24 * H), 9: from(T + 25 * H) }, () => [7]), new Map(), T, 25 * 60 + 10)), [{ 10: [7, 9] }, '≤60 min apart']);
+});
+
+test('EDGE-CLUSTER: a device that has long lost replies about as often as is normal for it is counted by when it got much worse (v0.82.2)', () => {
+  // 16 % of #7's replies are lost from T on, over the limit for any device and
+  // under three times its own 10 %. At 6 h it is 40 %, and #8 goes slow at 7 h.
+  const own = baselineStub({ timeout: { rate: 0.1, trials: 5000, ready: true, days: 14 } });
+  const at = (worse: number) => (now: number): DetectInput => ({
+    ...input({ now, baselines: own, nodes: [node(1), node(10, { stats: st([]) }), node(7, { stats: st([10]) }), node(8, { stats: st([10]) })],
+      recent: new Map([[10, window(now, 12, OK)], [7, window(now, 12, { ...OK, dTx: 100, dTimeout: now < worse ? 16 : 40 })], [8, window(now, 12, { ...OK, routeKey: 'r10' })]]) }),
+    rateRun: (id) => (id === 8 && now >= T + 7 * H ? slowRun('r10', T + 7 * H, now) : null) });
+  const out = settle(at(T + 6 * H), new Map(), T, 7 * 60 + 10);
+  assert.deepEqual([clustersOf(out), evidenceOf(out, 'first seen')], [{ 10: [7, 8] }, '≤60 min apart']);
+  assert.deepEqual(clustersOf(settle(at(Infinity), new Map(), T, 7 * 60 + 10)), {}, 'no worse: it began seven hours before');
+});
+
+test('EDGE-CLUSTER: a later and larger failure on the repeater joins the card and leaves it; the pair it was raised for stays, its silent member too (v0.82.2 review)', () => {
+  const late = (now: number): Record<number, SlowNode> => Object.fromEntries([21, 22, 23].map((i) => [i, { via: [10], run: now >= T + 6 * H && now < T + 8 * H ? slowRun('r10', T + 6 * H, now) : null }]));
+  assert.deepEqual(changes(11, 9 * 60, (now) => ({ ...quiet(now), ...late(now) }), shownQuiet()), [[11, { 10: [7, 8] }, 5], [360, { 10: [7, 8, 21, 22, 23] }, 5], [480, { 10: [7, 8] }, 5]]);
+});
+
+test('EDGE-CLUSTER: the device that links two others recovers: they stay, each still with the problem it was in the cluster by (v0.82.2)', () => {
+  // Slow from 0, 2 and 4 h: #22 is within the span of both, they are not of each other.
+  const at = (now: number): Record<number, SlowNode> => Object.fromEntries([[21, 0, 99], [22, 2, 6], [23, 4, 99]].map(([i, from, to]) => [i, { via: [10], run: now >= T + from * H && now < T + to * H ? slowRun('r10', T + from * H, now) : null }]));
+  const state: SymptomState = new Map();
+  assert.deepEqual(changes(0, 8 * 60, at, state), [[0, {}], [125, { 10: [21, 22] }, 120], [240, { 10: [21, 22, 23] }, 120], [360, { 10: [21, 23] }, 120]]);
+  assert.equal(evidenceOf(slowTick(T + 8 * H, at(T + 8 * H), state), 'first seen'), '≤240 min apart');
+});
+
+test('EDGE-CLUSTER: a cluster claims its members and nobody else; the rest are judged on their own starts, and one of them is no cluster (v0.82.2)', () => {
+  const run = (nodes: Record<number, [via: number[], hour: number]>) => {
+    const out = slowSettle(T + 6 * H, 6, (now) => Object.fromEntries(Object.entries(nodes).map(([i, [via, h]]) => [i, { via, run: slowRun(`r${via.join('-')}`, T + h * H, now) }])), new Map());
+    return [clustersOf(out), ownSlow(out)];
+  };
+  // #22 links #21 to #23 through #10. Four more went slow with it through #11, which claims it.
+  const five = { 22: [[10, 11], 2], 30: [[11], 2], 31: [[11], 2], 32: [[11], 2], 33: [[11], 2] } as Record<number, [number[], number]>;
+  assert.deepEqual(run({ 21: [[10], 0], 23: [[10], 4], 24: [[10], 5], ...five }), [{ 10: [23, 24], 11: [22, 30, 31, 32, 33] }, [21]]);
+  assert.deepEqual(run({ 21: [[10], 0], 23: [[10], 4], ...five }), [{ 11: [22, 30, 31, 32, 33] }, [21, 23]]);
+  // #23 routes through #10 as well, whose pair went slow five hours before it: it is #11's.
+  assert.deepEqual(run({ 21: [[10], 0], 22: [[10], 0], 23: [[10, 11], 5], 24: [[11], 5] }), [{ 10: [21, 22], 11: [23, 24] }, []]);
+  assert.deepEqual(run({ 6: [[10], 0], 7: [[10, 11], 0], 8: [[10, 11], 0], 9: [[11], 0] }), [{ 10: [6, 7, 8] }, [9]], 'one left after the claim');
+});
+
+test('EDGE-CLUSTER: of two the same size a shown one keeps its members, then the lower repeater has them; a member a larger one had claimed is back when that is over (v0.82.2 review)', () => {
+  // #7 routes through #10 and #11. #11's card is up for it and #8, silent since, when #6 goes slow through #10.
+  const tie = (now: number): Record<number, SlowNode> => ({ 6: { via: [10], run: now < T + H ? null : slowRun('r10', T + H, now) }, 7: { via: [10, 11], run: slowRun('r10-11', T, now) }, 8: { via: [11], run: slowRun('r11', T, T + 5 * MIN) } });
+  assert.deepEqual(changes(0, 5 * 60, tie, new Map()), [[0, {}], [5, { 11: [7, 8] }, 0]]);
+  assert.deepEqual(clustersOf(slowSettle(T + 2 * H, 6, tie, new Map())), { 10: [6, 7] }, 'neither shown');
+  // #8, silent, routes through both; from 2 h to 4 h three more are slow through #11.
+  const big = (now: number): Record<number, SlowNode> => ({ 7: { via: [10], run: slowRun('r10', T, now) }, 9: { via: [10], run: slowRun('r10', T, now) }, 8: { via: [10, 11], run: slowRun('r10-11', T + MIN, T + 5 * MIN) },
+    ...Object.fromEntries([30, 31, 32].map((i) => [i, { via: [11], run: now >= T + 2 * H && now < T + 4 * H ? slowRun('r11', T + 2 * H, now) : null }])) });
+  assert.deepEqual(changes(5, 6 * 60, big, new Map()), [[5, {}], [10, { 10: [7, 8, 9] }, 5], [120, { 10: [7, 9] }, 5], [125, { 10: [7, 9], 11: [8, 30, 31, 32] }, 5], [240, { 10: [7, 8, 9] }, 5]]);
+});
+
+test('EDGE-CLUSTER: every kind that marks a device degrading is dated by its own start: an hour apart is together, three hours is not (v0.82.2)', () => {
+  // A device can carry two problems: the one that began with the others' counts.
+  // Over 15 % with no baseline to compare it with, a timeout rate marks the
+  // device degrading and shows no card of its own for two days.
+  const kinds: Record<string, Partial<EvidenceSample>> = {
+    'dead-flap': { dFlaps: 1 }, 'route-churn': { dRouteChanges: 1 }, 's2-desync': { dS2Resync: 2 }, 'return-path-degraded': { dTimeout: 12 },
+    'chronic-return-path': { dTimeout: 20 },
+  };
+  for (const [kind, per] of Object.entries(kinds)) for (const [apart, together] of [[60, true], [180, false]] as const) {
+    const state: SymptomState = new Map();
+    const bad = (now: number, from: number) => window(now, 35, OK).map((s) => (s.t >= from ? { ...s, ...per } : s));
+    let out: Symptom[] = [];
+    for (let m = 0; m <= apart + 40; m++) {
+      const now = T + m * MIN;
+      out = detectSymptoms(input({ now, nodes: [node(1), node(10, { stats: st([]) }), node(6, { stats: st([10]) }), node(7, { stats: st([10]) })],
+        ...(kind === 'chronic-return-path' ? { baselines: baselineStub({ timeout: { rate: 0, trials: 0, ready: false, days: 0 } }) } : {}),
+        recent: new Map([[10, window(now, 12, OK)], [6, bad(now, T)], [7, bad(now, T + apart * MIN)]]) }), state);
+    }
+    if (kind === 'chronic-return-path') assert.deepEqual(out.filter((s) => s.nodeId === 6 || s.nodeId === 7), [], `${kind}: fixture guard, no card of their own`);
+    else assert.deepEqual(out.filter((s) => s.kind === kind).map((s) => s.nodeId).sort(), [6, 7], `${kind}: fixture guard, both show it`);
+    assert.deepEqual(clustersOf(out), together ? { 10: [6, 7] } : {}, `${kind}: ${apart} min apart`);
+  }
+  // weak-signal is judged on a direct route alone: it never marks a device
+  // behind a repeater, only the repeater, which then heads no cluster.
+  const weak = settle((now) => input({ now, nodes: [node(1), node(10, { stats: st([]) }), node(6, { stats: st([10]) }), node(7, { stats: st([10]) })],
+    recent: new Map([[10, window(now, 35, { ...OK, rssi: -94, dTx: 1, dTimeout: 1 })], [6, window(now, 35, BAD)], [7, window(now, 35, BAD)]]) }), new Map(), T, 8);
+  assert.deepEqual([clustersOf(weak), weak.filter((s) => s.nodeId === 10).map((s) => s.kind)], [{}, ['weak-signal']]);
+});
+
+test('EDGE-CLUSTER: the card says how far apart the problems were first seen and how the other devices on the repeater do, and claims nothing about the rest of the mesh (v0.82.2)', () => {
+  const run = (rest: Record<number, SlowNode>) => slowSettle(T, 6, (now) => ({ 7: { via: [10], run: slowRun('r10', T - 12 * MIN, now) }, 8: { via: [10], run: slowRun('r10', T - 50_000, now) }, ...rest }), new Map());
+  const alone = run({ 20: { via: [11] }, 21: { via: [] }, 22: { via: null } });
+  const card = alone.find((s) => s.kind === 'edge-cluster')!;
+  assert.deepEqual(card.evidence, [
+    { label: 'first seen', value: '≤12 min apart' },
+  ], 'nobody else on it: nothing about others');
+  assert.equal(card.narrative, '2 nodes that all route through repeater #10 (H10) are degrading together, and that repeater itself is not flagged — the shared dependency (its link, power, or placement) is the likely common cause, not each node individually. Check that repeater before touching the downstream devices.');
+  // #20 and #21 do well on it, #22 went slow a day ago, #23 is Dead; #24 has not been heard within the span, #25 is on another route.
+  const old = slowRun('r10', T - 24 * 60 * MIN, T);
+  const end = T + 6 * MIN;
+  const others = run({ 20: { via: [10] }, 21: { via: [10, 11], seen: end - SPAN }, 22: { via: [10], run: old }, 23: { via: [10], status: NodeStatus.Dead }, 24: { via: [10], seen: end - SPAN - 1 }, 25: { via: [11] } });
+  assert.deepEqual(clustersOf(others), { 10: [7, 8] });
+  assert.equal(evidenceOf(others, 'others on it'), '2 of 4 not degrading');
+  // One by one: a sleeping device, the second hop, one heard within the configured span; not one never heard, nor one that was on it before.
+  const one = (n: SlowNode, over: Partial<Fixture> = {}) => evidenceOf(slowSettle(T, 6, (now) => ({ 7: { via: [10], run: slowRun('r10', T, now) }, 8: { via: [10], run: slowRun('r10', T, now) }, 20: n }), new Map(), over), 'others on it');
+  const does = '1 of 1 not degrading';
+  assert.deepEqual([one({ via: [10], status: NodeStatus.Asleep }), one({ via: [12, 10] }), one({ via: [10], seen: T - 200 * MIN }, { sweepMs: 360 * MIN }), one({ via: [10], seen: null }), one({ via: [11], was: [10] })], [does, does, does, undefined, undefined]);
+});
+
+test('EDGE-CLUSTER: a neighbour with a card of its own is not counted as doing well, though its kind marks no device degrading; a flooding one and the head of another cluster are (v0.82.2 review)', () => {
+  // The row read "2 of 2 not degrading" above the missed-replies card of one of the two.
+  const HB = 1_800_000;
+  const b0 = Math.floor(T / HB) * HB;
+  const missing: CoarseBucket[] = Array.from({ length: 18 }, (_, k) => 17 - k).map((i) => ({ t0: b0 - (1 + 2 * i) * HB, n: 180, freshN: 180, invalidW: 0, dTx: 4, dTimeout: i < 12 ? 3 : 2, dDropTx: 0, dRx: 1,
+    flaps: 0, routeChanges: 0, s2: 0, s2N: 0, rssiN: 0, rssiSum: 0, rssiMin: null, rssiMax: null, rttN: 0, rttSum: 0, rateMin: null }));
+  const pair = (now: number): Record<number, SlowNode> => ({ 7: { via: [10], run: slowRun('r10', T, now) }, 8: { via: [10], run: slowRun('r10', T, now) } });
+  const run = (rest: (now: number) => Record<number, SlowNode>, over: (now: number) => Partial<Fixture>, own: [number, string][]) => {
+    const state: SymptomState = new Map();
+    let out: Symptom[] = [];
+    for (let m = 0; m <= 12; m++) out = slowTick(T + m * MIN, { ...pair(T + m * MIN), ...rest(T + m * MIN) }, state, over(T + m * MIN));
+    assert.deepEqual(out.find((s) => s.nodeId === 10 && s.kind === 'edge-cluster')?.members, [7, 8], 'fixture guard');
+    assert.deepEqual(out.filter((s) => s.nodeId != null && ![7, 8, 10].includes(s.nodeId) && s.subsumedBy == null).map((s) => [s.nodeId, s.kind]), own, 'fixture guard: the cards beside it');
+    return out.find((s) => s.nodeId === 10 && s.kind === 'edge-cluster')!.evidence.find((e) => e.label === 'others on it')?.value;
+  };
+  const fine: SlowNode = { via: [10] };
+  assert.equal(run(() => ({ 20: fine, 21: fine }), (now) => ({ recent: new Map([[20, window(now, 12, OK)]]), coarse: { 20: missing } }), [[20, 'missed-replies']]), '1 of 2 not degrading');
+  // Raised Dead, and since then nothing known of it: its card is kept.
+  assert.equal(run((now) => ({ 20: { via: [10], status: now < T + 6 * MIN ? NodeStatus.Dead : NodeStatus.Unknown }, 21: fine }), () => ({}), [[20, 'node-down']]), '1 of 2 not degrading');
+  assert.equal(run(() => ({ 20: fine, 21: fine }), (now) => ({ recent: new Map([[20, window(now, 12, { ...OK, dRx: 600 })], ...[7, 8, 21].map((i) => [i, window(now, 12, OK)] as [number, EvidenceSample[]])]) }), [[20, 'chatty-device']]), '2 of 2 not degrading');
+  // The larger cluster's card is written first: #20's after this one, then before it.
+  for (const behind of [[30, 31], [30, 31, 32]]) {
+    assert.equal(run((now) => ({ 20: fine, 21: fine, ...Object.fromEntries(behind.map((i) => [i, { via: [20], run: slowRun('r20', T, now) }])) }), () => ({}), [[20, 'edge-cluster']]), '2 of 2 not degrading');
+  }
+  // Dead for a minute, or slow since the day before and read so for a minute: no card yet, and not doing well either.
+  assert.equal(run((now) => ({ 20: { via: [10], status: now < T + 11 * MIN ? NodeStatus.Alive : NodeStatus.Dead }, 21: fine }), () => ({}), []), '1 of 2 not degrading');
+  assert.equal(run((now) => ({ 20: { via: [10], run: now < T + 11 * MIN ? null : slowRun('r10', T - 24 * H, now) }, 21: fine }), () => ({}), []), '1 of 2 not degrading');
+});
+
+test('EDGE-CLUSTER: a device that was on the card within the span is not among the others that do well (v0.82.2 review)', () => {
+  // With some frames getting through, a device comes and goes, and read as one that does well each time it was off. #9 recovers an hour in; #20 has been well throughout.
+  // #21 was on #11's card, and is on #10 and well from 70 min on. #10's card ends at 80 min, its head slow for five, and is raised again.
+  const at = (now: number): Record<number, SlowNode> => ({
+    7: { via: [10], run: slowRun('r10', T, now) }, 8: { via: [10], run: slowRun('r10', T, now) }, 9: { via: [10], run: now < T + H ? slowRun('r10', T, now) : null }, 20: { via: [10] },
+    10: { via: [], run: now >= T + 80 * MIN && now < T + 85 * MIN ? slowRun('direct', T + 80 * MIN, now) : null },
+    21: now < T + 70 * MIN ? { via: [11], run: slowRun('r11', T, now) } : { via: [10] }, 22: { via: [11], run: slowRun('r11', T, now) },
+  });
+  const state: SymptomState = new Map();
+  const seen: unknown[] = [];
+  for (let m = 0; m <= 240; m++) {
+    const out = slowTick(T + m * MIN, at(T + m * MIN), state, {}, [11]);
+    if (m === 60) assert.deepEqual(clustersOf(out)[11], [21, 22], 'fixture guard: #21 was on a card');
+    const told = [clustersOf(out)[10], out.find((s) => s.kind === 'edge-cluster' && s.nodeId === 10)?.evidence.find((e) => e.label === 'others on it')?.value];
+    if (JSON.stringify((seen.at(-1) as unknown[] | undefined)?.slice(1)) !== JSON.stringify(told)) seen.push([m, ...told]);
+  }
+  // It last counted at 59 min: left out up to the span after that.
+  assert.deepEqual(seen, [[0, undefined, undefined], [5, [7, 8, 9], '1 of 1 not degrading'], [60, [7, 8], '1 of 1 not degrading'], [70, [7, 8], '2 of 2 not degrading'],
+    [80, undefined, undefined], [90, [7, 8], '2 of 2 not degrading'], [59 + SPAN / MIN + 1, [7, 8], '3 of 3 not degrading']]);
+});
+
+test('EDGE-CLUSTER: both facts of the evidence row fit an 80-column card, at a six-hour sweep and two-digit counts (v0.82.2)', () => {
+  // Behind `shared repeater …` and `degraded downstream …`, which repeat the
+  // header and the narrative, an 80-column card shed them both.
+  const at = (now: number): Record<number, SlowNode> => ({
+    7: { via: [66], run: slowRun('r66', T, now) }, 8: { via: [66], run: slowRun('r66', T + 390 * MIN, now) }, 9: { via: [66], run: slowRun('r66', T - 24 * 60 * MIN, now) },
+    ...Object.fromEntries(Array.from({ length: 14 }, (_, i) => [20 + i, { via: [66] }])),
+  });
+  const card = slowSettle(T + 400 * MIN, 6, at, new Map(), { sweepMs: 360 * MIN }, [66]).find((s) => s.kind === 'edge-cluster')!;
+  const row = `    measured  ${card.evidence.map((e) => `${e.label} ${e.value}`).join('  ·  ')}`;
+  assert.equal(row, '    measured  first seen ≤390 min apart  ·  others on it 14 of 15 not degrading');
+  assert.ok(row.length <= 80, `${row.length} columns`);
+});
+
+test('EDGE-CLUSTER: which devices counted in a shown cluster is carried over a restart of the add-on, so one that went slow long after the others counts at once; not one that left the network, nor through a repeater that did (v0.82.2 review)', () => {
+  // #7 slow since T, #8 slow and silent since, #9 slow since six hours later: with no memory it is none of theirs.
+  const three = (now: number): Record<number, SlowNode> => ({ ...quiet(now), 9: { via: [10], run: slowRun('r10', T + 6 * H, now) } });
+  const restart = (carried: ReturnType<typeof sharedFaultCarry>, keep: (id: number) => boolean = () => true): [unknown, unknown] => {
+    const state: SymptomState = new Map();
+    seedSharedFaults(state, carried, keep);
+    const out = slowSettle(T + 12 * H + MIN, 6, three, state);
+    return [clustersOf(out), evidenceOf(out, 'first seen')];
+  };
+  const pair = [{ 10: [7, 8] }, '≤1 min apart'];
+  assert.deepEqual(restart([]), pair, 'fixture guard: nothing carried');
+  const state = shownQuiet();
+  // #9 joins by its losses, an hour in, and has only its slow run later.
+  const losing = (now: number) => slowTick(now, { ...quiet(now), 9: { via: [10] } }, state, { recent: new Map([[9, window(now, 12, { ...BAD, routeKey: 'r10' })]]) });
+  assert.deepEqual(clustersOf(losing(T + H)), { 10: [7, 8, 9] }, 'fixture guard: joined');
+  hourly(T + 2 * H, T + 12 * H, three, state);
+  const saved = JSON.parse(JSON.stringify(sharedFaultCarry(state))) as ReturnType<typeof sharedFaultCarry>;
+  assert.deepEqual(saved, [{ nodeId: 7, rep: 10, began: T, at: T + 12 * H }, { nodeId: 8, rep: 10, began: T + MIN, at: T + 12 * H }, { nodeId: 9, rep: 10, began: T + H, at: T + 12 * H }]);
+  assert.deepEqual(restart(saved), [{ 10: [7, 8, 9] }, '≤60 min apart']);
+  assert.deepEqual(restart(saved, (id) => id !== 9), pair, '#9 is not on the network now');
+  assert.deepEqual(restart(saved, (id) => id !== 10), pair, 'nor is what was #10 then');
+});
+
+test('EDGE-CLUSTER: a device\'s part in a repeater\'s fault is over a day after it last counted, on a clock set back too, and when the device or the repeater is forgotten (v0.82.2 review)', () => {
+  const pairs = (state: SymptomState) => [...state.shared!.keys()];
+  const at = (t: number): SymptomState => {
+    const state: SymptomState = new Map();
+    seedSharedFaults(state, [{ nodeId: 7, rep: 10, began: T, at: t }], () => true);
+    slowTick(T, {}, state);
+    return state;
+  };
+  assert.deepEqual([-SHARED_FAULT_MS - 1, -SHARED_FAULT_MS, SHARED_FAULT_MS, SHARED_FAULT_MS + 1].map((d) => pairs(at(T + d))), [[], ['7:10'], ['7:10'], []]);
+  const state: SymptomState = new Map();
+  seedSharedFaults(state, [[7, 10], [10, 11], [70, 10], [7, 110], [70, 110], [8, 7]].map(([nodeId, rep]) => ({ nodeId, rep, began: T, at: T })), () => true);
+  forgetNode(state, 10);
+  assert.deepEqual(pairs(state), ['7:110', '70:110', '8:7']);
+  forgetNode(state, 7);
+  assert.deepEqual(pairs(state), ['70:110']);
+  forgetNode(new Map(), 7); // before the first tick there is none
+});
+
+test('EDGE-CLUSTER: a silent member is kept while the cluster is held, under a controller event and with its head off the roster, and so is one that joined and fell silent meanwhile (v0.82.2 review)', () => {
+  const since = (state: SymptomState) => state.get('10:edge-cluster')?.since;
+  const card = (out: Symptom[]) => { const s = out.find((x) => x.kind === 'edge-cluster'); return [s?.members, s?.sinceMs]; };
+  const nak = (now: number) => nakCtrl(now, 20);
+  {
+    const state = shownQuiet();
+    const t = T + 12 * H;
+    let out = hourly(T + H, t, quiet, state);
+    for (let m = 1; m <= 20; m++) out = slowTick(t + m * MIN, quiet(t + m * MIN), state, nak(t + m * MIN));
+    assert.deepEqual([out.filter((s) => s.nodeId == null).map((s) => s.kind), clustersOf(out), since(state), state.get('10:edge-cluster')?.held], [['controller-degraded'], {}, T + 5 * MIN, true], 'fixture guard: held');
+    assert.deepEqual(card(slowTick(t + 21 * MIN, quiet(t + 21 * MIN), state)), [[7, 8], T + 5 * MIN]);
+    for (let m = 22; m <= 25; m++) out = slowTick(t + m * MIN, quiet(t + m * MIN), state, {}, [11]);
+    assert.deepEqual([clustersOf(out), since(state), state.get('10:edge-cluster')?.held], [{}, T + 5 * MIN, true], 'fixture guard: held without its head');
+    assert.deepEqual(card(slowTick(t + 26 * MIN, quiet(t + 26 * MIN), state)), [[7, 8], T + 5 * MIN]);
+  }
+  // #9 goes slow an hour in, under the event, and is not heard again for the five hours it lasts.
+  const state = shownQuiet();
+  const three = (now: number): Record<number, SlowNode> => ({ ...quiet(now), 9: { via: [10], run: now < T + H ? null : slowRun('r10', T + H, T + H) } });
+  for (let m = 11; m <= 360; m++) slowTick(T + m * MIN, three(T + m * MIN), state, nak(T + m * MIN));
+  assert.equal(state.get('10:edge-cluster')?.held, true, 'fixture guard: held');
+  assert.deepEqual(card(slowTick(T + 361 * MIN, three(T + 361 * MIN), state)), [[7, 8, 9], T + 5 * MIN]);
+});
+
+test('EDGE-CLUSTER: a slow member\'s failed-over send does not end a shown cluster: its run stays with the route it left, for five minutes off it and on its return (v0.82.2)', () => {
+  // Through v0.82.1 the route change erased the run, so the device was no
+  // longer degrading and the grace never applied to it: the only kind of
+  // member the reference mesh has had.
+  const S = 10_000;
+  const mk = (seven: (now: number) => SlowNode) => (now: number): Record<number, SlowNode> => ({ 7: seven(now), 8: { via: [10], run: slowRun('r10', T, now) } });
+  const on = (now: number): SlowNode => ({ via: [10], run: slowRun('r10', T, now) });
+  const off = (via: number[] | null, at: number, over: Partial<RateRun> = {}): SlowNode =>
+    ({ via, run: { routeKey: via == null || via.length === 0 ? 'direct' : `r${via.join('-')}`, sawHundred: true, belowTx: 0, firstBelowTxAt: null, lastBelowTxAt: null, rateKbps: 100, left: { run: slowRun('r10', T, at, over), at } } });
+  const shown = (): SymptomState => {
+    const state: SymptomState = new Map();
+    assert.deepEqual(clustersOf(slowSettle(T, 5, mk(on), state)), { 10: [7, 8] }, 'fixture guard: shown');
+    return state;
+  };
+  const T1 = T + 5 * MIN;
+  const slowThere = { sawHundred: false, belowTx: 1, firstBelowTxAt: T1, lastBelowTxAt: T1, rateKbps: 40 };
+  // The route it took may run through the head too (review), and the roster may
+  // be a poll behind the reading that says so.
+  const visits: [tag: string, away: SlowNode, onHead: boolean][] = [
+    ['over #11', off([11], T1), false], ['direct', off([], T1), false],
+    // The run moves at the first reading off the route: with no route to read, it has not.
+    ['no route', { via: null, run: slowRun('r10', T, T1) }, false],
+    ['over #10 and #11', off([10, 11], T1), true], ['over #11 and #10, slow', { via: [11, 10], run: { ...off([11, 10], T1).run!, ...slowThere } }, true],
+    ['over #11, the roster behind', { ...off([11], T1), via: [10] }, true],
+  ];
+  for (const [tag, away, onHead] of visits) {
+    const state = shown();
+    for (let t = S; t < DWELL_MS; t += S) {
+      const out = slowTick(T1 + t, mk(() => away)(T1 + t), state);
+      assert.deepEqual([clustersOf(out), ownSlow(out)], [{ 10: [7, 8] }, []], `${tag} +${t / 1000} s`);
+      assert.match(out.find((s) => s.kind === 'edge-cluster')!.narrative, onHead ? /^2 nodes that all route through repeater #10 \(H10\) are degrading together,/
+        : /^2 nodes \(1 not seen on it now\) that route through repeater #10 \(H10\) are degrading together,/);
+    }
+    const gone = slowTick(T1 + DWELL_MS, mk(() => away)(T1 + DWELL_MS), state);
+    assert.deepEqual([clustersOf(gone), ownSlow(gone)], [{}, [8]], `${tag}: five minutes off, it is gone`);
+  }
+  // A send its nonce report cut short is no reading: the route is another one through the head, the run is still that of the route before, and so is the device's.
+  {
+    const state = shown();
+    const cut = mk(() => ({ via: [10, 11], run: slowRun('r10', T, T1) }));
+    for (let t = S; t < 12 * H; t += 4 * MIN) assert.deepEqual(clustersOf(slowTick(T1 + t, cut(T1 + t), state)), { 10: [7, 8] }, `+${t / MIN} min`);
+  }
+  // Nobody joins by the route it left: that is for a member of a shown cluster.
+  assert.deepEqual(clustersOf(slowSettle(T1, 8, (now) => mk(() => off([10, 11], now - S))(now), new Map())), {});
+  // Back within the five minutes, and slow there still: nothing has moved.
+  {
+    const state = shown();
+    slowTick(T1 + S, mk(() => off([11], T1))(T1 + S), state);
+    const back = slowTick(T1 + 2 * S, mk(on)(T1 + 2 * S), state).find((s) => s.kind === 'edge-cluster');
+    assert.deepEqual([back?.members, back?.sinceMs], [[7, 8], T]);
+    assert.match(back!.narrative, /^2 nodes that all route through/);
+  }
+  // A full-speed reading on the head's own route is a recovery, at once: on it, or just before it left.
+  {
+    const state = shown();
+    assert.deepEqual(clustersOf(slowTick(T1 + S, mk(() => ({ via: [10], run: slowRun('r10', null, 0, { belowTx: 0, lastBelowTxAt: null, rateKbps: 100 }) }))(T1 + S), state)), {});
+    const left = shown();
+    assert.deepEqual(clustersOf(slowTick(T1 + S, mk(() => off([11], T1, { belowTx: 0, firstBelowTxAt: null, lastBelowTxAt: null, rateKbps: 100 }))(T1 + S), left)), {});
+  }
+  // It had recovered and read slow once more before it left: one slow reading is no slow run.
+  {
+    const state = shown();
+    assert.deepEqual(clustersOf(slowTick(T1 + S, mk(() => off([11], T1, { belowTx: 1, firstBelowTxAt: T1 - S, lastBelowTxAt: T1 - S }))(T1 + S), state)), {});
+  }
+  // The run it left was on another route than the head's: nothing says it is slow through the head.
+  {
+    const state = shown();
+    const twice = { ...off([11], T1), run: { ...off([11], T1).run!, left: { run: slowRun('r110', T, T1), at: T1 } } };
+    assert.deepEqual(clustersOf(slowTick(T1 + S, mk(() => twice)(T1 + S), state)), {});
+  }
+  // Slow on the route it visits, at full speed on the one it left: not the head's trouble.
+  {
+    const state = shown();
+    const good = { ...slowRun('r10', null, 0), belowTx: 0, lastBelowTxAt: null, rateKbps: 100 };
+    const out = slowTick(T1 + S, mk((now) => ({ via: [11], run: slowRun('r11', T, now, { left: { run: good, at: T1 } }) }))(T1 + S), state);
+    assert.deepEqual([clustersOf(out), out.some((s) => s.kind === 'rate-fallback' && s.nodeId === 7)], [{}, true]);
+  }
+  // On the head, the slow run of a route it left earlier does not date it: #7 went slow through #10 three hours after #8.
+  {
+    const late = (now: number): SlowNode => ({ via: [10], run: slowRun('r10', T + 180 * MIN, now, { left: { run: slowRun('r11', T, T + 179 * MIN), at: T + 180 * MIN } }) });
+    assert.deepEqual(clustersOf(slowSettle(T + 190 * MIN, 6, mk(late), new Map())), {});
+  }
+  // It went slow hours after the other member: in the cluster already, it is held to no start, off the head either.
+  {
+    const state: SymptomState = new Map();
+    const pair = (now: number, away: boolean): Record<number, SlowNode> => ({ 7: away ? off([11], T1, { firstBelowTxAt: T + 1 }) : on(now), 8: { via: [10], run: slowRun('r10', T - SPAN, now) } });
+    assert.deepEqual(clustersOf(slowSettle(T, 5, (now) => pair(now, false), state)), { 10: [7, 8] }, 'fixture guard: exactly the span apart');
+    assert.deepEqual(clustersOf(slowTick(T1 + S, pair(T1 + S, true), state)), { 10: [7, 8] });
+  }
+});
+
+test('rate-fallback: a route left for a minute keeps what it was known to carry, so a device slow when back on it is flagged; one off it for longer than RATE_RETURN_MS is not (v0.82.2)', () => {
+  // The reference mesh, 12-25: direct at 100k, one send through #8, direct
+  // again at 40k for ten hours, and no card.
+  const detour = (backAt: number) => rateTimeline(T - 20 * MIN, T + backAt * MIN + 20 * MIN, [
+    { at: T - 20 * MIN, rate: 100, routeKey: 'direct' }, { at: T, rate: 40, routeKey: 'r8' },
+    { at: T + backAt * MIN, rate: 40, routeKey: 'direct' }, { at: T + backAt * MIN + 2 * MIN, rate: 40 },
+  ]);
+  assert.deepEqual(rateFallbackMinutes(detour(1), 0, 20).map((h) => h.minute), [8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20], 'a dwell after the second slow reading back on it');
+  assert.deepEqual(rateFallbackMinutes(detour(150), 150, 170).map((h) => h.minute).slice(0, 1), [157], 'two and a half hours is one read late');
+  assert.deepEqual(rateFallbackMinutes(detour(151), 151, 171), [], 'longer than that: the route starts over');
+});
+
 test('armingKeys: a breach not yet seen to last DWELL_MS, judged on this tick or within a dwell of it; not a matured or held one (v0.82.1)', () => {
   const state: SymptomState = new Map([
     ['5:rtt-degraded', { since: T - 60_000, lastSeen: T, hits: 2 }],
@@ -613,7 +1273,7 @@ test('EDGE-CLUSTER: a head showing a card of its own that does not mark it degra
   assert.ok(one.some((s) => s.kind === 'missed-replies' && s.nodeId === 10), 'fixture guard: the head shows its own card');
   const c1 = one.find((s) => s.kind === 'edge-cluster');
   assert.ok(c1, 'the head still passes the gate');
-  assert.match(c1.narrative, /healthy, and that repeater is not marked degrading \(its own card: missed-replies\) — the shared dependency/);
+  assert.match(c1.narrative, /degrading together, and that repeater is not marked degrading \(its own card: missed-replies\) — the shared dependency/);
   assert.doesNotMatch(c1.narrative, /not flagged/);
   // Two such cards, named in a stable order.
   const two = run((now) => risingRtt(now, 10, 400), baselineStub({ rtt: { median: 30, scale: 8, ready: true, days: 5 } }));
