@@ -30,7 +30,7 @@ function ent(over: Partial<EntityLiveState> = {}): EntityLiveState {
   return { entityId: 'light.kitchen', domain: 'light', name: 'Kitchen Lamp', state: 'on', attrs: {}, ...over };
 }
 
-const ctrl = { homeId: 3586281591 } as ControllerSnapshot;
+const ctrl = { homeId: 3237998081 } as ControllerSnapshot;
 const okScore: HealthResult = { score: 90, grade: 'A', state: 'ok', flags: [] };
 
 interface DataOver {

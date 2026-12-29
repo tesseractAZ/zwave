@@ -19,7 +19,7 @@ const nodes = Array.from({ length: 39 }, (_, i) => node(i + 1, i === 5 ? { stats
 const scores: Record<number, HealthResult> = {};
 // Node 6 carries ALL NINE flags — the widest FLAGS cell + the selected row.
 scores[6] = { score: 34, grade: 'F', state: 'flaky', flags: ['D', 'S', 'W', 'F', 'R', 'L', 'I', 'B', 'U'] };
-const ctrl = { homeId: 3586281591 } as ControllerSnapshot;
+const ctrl = { homeId: 3237998081 } as ControllerSnapshot;
 const data: DataProvider = {
   pendingIdentity: () => null,
   resolveIdentityDecision: () => false,

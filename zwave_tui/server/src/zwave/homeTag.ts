@@ -91,8 +91,8 @@ export function tagToWrite(bound: number | null, loaded: number | null): number 
 /**
  * A free archive path for `path`, or null if `MAX_ARCHIVES` are taken.
  *
- * `/data/outcomes.json` → `/data/outcomes.home-3586281591.json`, then
- * `…home-3586281591.2.json`, `.3.json`, … Never returns an existing path, so a
+ * `/data/outcomes.json` → `/data/outcomes.home-3237998081.json`, then
+ * `…home-3237998081.2.json`, `.3.json`, … Never returns an existing path, so a
  * rename onto it cannot clobber.
  */
 export function archivePathFor(

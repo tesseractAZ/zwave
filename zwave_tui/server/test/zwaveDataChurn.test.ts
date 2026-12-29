@@ -55,7 +55,7 @@ async function waitFor(cond: () => boolean, ms = 5000): Promise<void> {
 }
 
 const ENTRY = 'entry-1';
-const HOME = 3586281591;
+const HOME = 3237998081;
 /** Lets one test simulate a stick swap / NVM restore — the ONLY thing that
  *  legitimately changes home_id. Reset to null in that test's finally. */
 let homeOverride: number | null = null;
@@ -4198,14 +4198,14 @@ test('a quick action between two ticks still re-arms the after-window burst (thi
 test('a SmartStart provisioning entry is not a node; only <homeId>-<nodeId> names one (v0.73.2)', async () => {
   const { nodeIdOfDevice } = await import('../src/zwave/zwaveData');
   const dev = (...ids: string[]) => ({ id: 'd', identifiers: ids.map((i) => ['zwave_js', i]) }) as never;
-  assert.equal(nodeIdOfDevice(dev('3586281591-24')), 24);
-  assert.equal(nodeIdOfDevice(dev('3586281591-24-634:20548:12593')), 24, 'the product-info form names the same node');
-  // A provisioned-but-not-included device: its DSK split on '-' read "40489".
-  assert.equal(nodeIdOfDevice(dev('provision_54395-40489-23484-30355-06849-02156-46894-51931')), null);
-  assert.equal(nodeIdOfDevice(dev('3586281591-0')), null);
-  assert.equal(nodeIdOfDevice(dev('3586281591-4001')), null, 'past the Long Range ceiling');
-  assert.equal(nodeIdOfDevice(dev('3586281591-4000')), 4000);
-  assert.equal(nodeIdOfDevice(dev('provision_1-2', '3586281591-7')), 7, 'a later identifier still counts');
+  assert.equal(nodeIdOfDevice(dev('3237998081-24')), 24);
+  assert.equal(nodeIdOfDevice(dev('3237998081-24-634:20548:12593')), 24, 'the product-info form names the same node');
+  // A provisioned-but-not-included device: its DSK split on '-' read "23456".
+  assert.equal(nodeIdOfDevice(dev('provision_12345-23456-34567-45678-56789-01234-12345-23456')), null);
+  assert.equal(nodeIdOfDevice(dev('3237998081-0')), null);
+  assert.equal(nodeIdOfDevice(dev('3237998081-4001')), null, 'past the Long Range ceiling');
+  assert.equal(nodeIdOfDevice(dev('3237998081-4000')), 4000);
+  assert.equal(nodeIdOfDevice(dev('provision_1-2', '3237998081-7')), 7, 'a later identifier still counts');
 });
 
 test('the detector reads the drop record: repeated-frames fires from zwaveData, and opens no episode (v0.74.0 review)', async () => {

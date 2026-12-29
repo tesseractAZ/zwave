@@ -32,7 +32,7 @@ import { createZwaveData } from '../src/zwave/zwaveData';
 import type { HaWsClient, HaEventHandler, HaSubscription } from '../src/ha/haWsClient';
 
 const DAY = 86_400_000;
-const HOME = 3586281591;
+const HOME = 3237998081;
 const P1 = '634:20548:13';
 const P3 = '29:12:34';
 const P7 = '881:3:20';

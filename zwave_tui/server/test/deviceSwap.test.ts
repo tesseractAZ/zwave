@@ -21,7 +21,7 @@ const MIN = 60_000;
 const DAY = 86_400_000;
 const TICK = 30_000;
 const ENTRY = 'entry-1';
-const HOME = 3586281591;
+const HOME = 3237998081;
 /** Another network's home id. */
 const HOME_B = 4012345678;
 /** Hardware ids of three products on node 60, as HA's get_device_id_ext builds them. */

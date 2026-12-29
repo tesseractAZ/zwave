@@ -5,7 +5,7 @@ import { visLen } from '../src/telnet/ansi';
 import type { DataProvider, ControllerSnapshot, ScreenCtx, ViewState, InterferenceView } from '../src/types';
 
 const now = Date.now();
-const ctrl = { homeId: 3586281591 } as ControllerSnapshot;
+const ctrl = { homeId: 3237998081 } as ControllerSnapshot;
 
 const cleanView = (over: Partial<InterferenceView> = {}): InterferenceView => ({
   noise: { channels: [-101, -103, -103, -95], floor: -102, real: true, trend: [-101, -102, -103, -102, -101], trendCoarse: [-100, -101, -102, -101, -103, -102], trendCoarseMax: [-98, -99, -100, -99, -82, -100], trendCoarseMin: [], trendCoarseDays: 3, band: 'clean' },

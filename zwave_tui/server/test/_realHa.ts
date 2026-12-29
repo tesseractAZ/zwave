@@ -25,7 +25,7 @@
  */
 import { WebSocketServer, type WebSocket as WsSocket } from 'ws';
 
-export const HOME = 3586281591;
+export const HOME = 3237998081;
 export const P1 = '634:20548:13';
 export const P3 = '29:12:34';
 export const P7 = '881:3:20';

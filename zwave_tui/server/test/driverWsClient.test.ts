@@ -162,7 +162,7 @@ test('handshake: negotiates min(serverMax, OUR_MAX), starts listening, delivers 
   try {
     assert.equal(c.state(), 'live');
     assert.equal(c.schema(), DRIVER_SCHEMA_MAX, 'server max 42 clamps to OUR tested max');
-    assert.equal(got.homeId, 3586281591);
+    assert.equal(got.homeId, 3237998081);
     // state dump: bgRssi seeded (averages preferred), flags + lastSeen delivered.
     assert.deepEqual(got.bg[0]?.channels, [-101, -97, null, null]);
     assert.deepEqual(got.flags.map((f) => [f.nodeId, f.isListening]), [[6, true], [44, false]]);

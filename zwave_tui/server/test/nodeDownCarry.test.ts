@@ -474,7 +474,7 @@ test('evidence carry (v0.79.5): an open driver drop is written at every save and
 test('evidence carry (v0.79.5): a save the open driver drop forces before the home id is bound keeps the tag the file was loaded with — the next run on another network still discards the old network\'s evidence and node-down', () => {
   const { dir, path } = freshPath();
   try {
-    const A = 3586281591;
+    const A = 3237998081;
     const B = A + 1;
     let t = T; let up = UP;
     const drop = T - 30_000;
@@ -521,7 +521,7 @@ test('evidence carry (v0.79.5): a save the open driver drop forces before the ho
 /* ── Production-wired: createZwaveData restarted over one evidence file ───── */
 
 const ENTRY = 'entry-1';
-const HOME = 3586281591;
+const HOME = 3237998081;
 /** `down`: HA's zwave_js reports no network (the entry not loaded), so no home id is bound. */
 function fakeHa(roster: Array<Record<string, unknown>>, home: () => number = () => HOME, down: () => boolean = () => false): HaWsClient & { fireReady(): void } {
   const readyCbs: Array<() => void> = [];
