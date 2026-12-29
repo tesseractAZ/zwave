@@ -3,6 +3,60 @@
 Releases older than the ones in zwave_tui/CHANGELOG.md, newest first. The
 shipped changelog keeps only the newest releases so Home Assistant can render it.
 
+## 0.81.0
+
+The Supervisor's Unix socket is now the only way the add-on reaches Home
+Assistant. 0.80.4 moved to the socket, 0.80.5 stopped asking for the token of the
+TCP route, and this release removes that route's code and its option. Nothing
+changes on screen, and the stored files keep their format.
+
+### Removed — the TCP route to Home Assistant
+
+- The `ha_ws_url` option is gone. Where the Supervisor gives a socket, 0.80.5
+  connected only to an address on the host `supervisor`, and did so over the
+  socket.
+- The server no longer reads `SUPERVISOR_TOKEN`, and posts states nowhere but on
+  the socket.
+- A value saved for `ha_ws_url` is ignored, and the Supervisor notes in its own
+  log that the option does not exist.
+
+### Changed — Supervisor 2026.11.1 or later is needed
+
+- 2026.11.1 is the first Supervisor release to give an add-on the socket. On an
+  older one the add-on logs `the Supervisor gives this add-on no Unix socket` at
+  warning level and does not connect to Home Assistant.
+
+### Tests
+
+- 2,095 tests. 2,375 mutation-harness entries (19 labelled equivalent).
+
+## 0.80.5
+
+The add-on no longer asks the Supervisor for a token, which closes the TCP route
+that 0.80.4 stopped using. No option changes, nothing changes on screen, and the
+stored files keep their format.
+
+### Changed — no Supervisor token
+
+- `config.yaml` sets `supervisor_api_tcp: false`. The Supervisor then gives the
+  add-on no `SUPERVISOR_TOKEN` and drops the one it had issued; its Unix socket
+  is the only way in.
+- A Supervisor that does not know the setting ignores it and issues the token,
+  which is used as in 0.80.4: only where there is no socket, or for an
+  `ha_ws_url` on another host.
+
+### Changed — an ha_ws_url on another host is warned of
+
+- With no token, an `ha_ws_url` that names any host but `supervisor` has no
+  login. The add-on logs `ha_ws_url must name the host supervisor` at warning
+  level and does not connect. The default, `ws://supervisor/core/websocket`, is
+  not affected, and the option's help text says so.
+
+### Tests
+
+- 2,098 tests, 2 new. 2,374 mutation-harness entries (19 labelled equivalent):
+  9 new.
+
 ## 0.80.4
 
 The add-on reaches Home Assistant over the Supervisor's Unix socket, and reads

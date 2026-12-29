@@ -21,7 +21,7 @@ import type { SleeperWatch } from './missedReport';
 import { repeatsFrames, type Burst } from './repeatedFrames';
 import type { NodeSnapshot, ControllerSnapshot, NodeStatus } from '../types';
 import { NodeStatus as NS } from '../types';
-import { rawRttFrames, COARSE_BUCKET_MS, type CoarseBucket, type EvidenceSample, type ControllerSample, type NodeCoverage, type RateRun, type RttSeed } from './evidenceStore';
+import { rawRttFrames, routeKeyVia, COARSE_BUCKET_MS, type CoarseBucket, type EvidenceSample, type ControllerSample, type NodeCoverage, type RateRun, type RttSeed } from './evidenceStore';
 import type { BaselineStore, ContNormal } from './baselines';
 import { medianNoiseFloor, DEFAULT_NOISE_FLOOR } from './health';
 
@@ -198,7 +198,17 @@ export interface DwellEntry {
    *  only, so a dwell without it is not judged against the boot again. */
   start?: true;
 }
-export type SymptomState = Map<string, DwellEntry>;
+/** Since when a node has had a problem of one kind (v0.82.2), and when it was
+ *  last seen; keyed as the dwells are. It outlives the dwell, which ends on the
+ *  first tick without the breach: a loss rate about its limit crosses it many
+ *  times an hour, and dated anew each time it began with nothing. */
+export interface ProblemSpan { first: number; last: number }
+/** A node's part in the fault of a repeater (v0.82.2): when the problem that
+ *  linked it to another node's began, and when it last counted in the
+ *  repeater's edge-cluster, shown or held. Keyed `node:repeater`, apart from
+ *  the cluster's dwell, which goes when the cluster is cleared. */
+export interface SharedFault { began: number; at: number }
+export type SymptomState = Map<string, DwellEntry> & { problems?: Map<string, ProblemSpan>; shared?: Map<string, SharedFault> };
 
 /** A span the Z-Wave JS driver started within (v0.79.3): `from` ≤ the start ≤
  *  `to`. A host boot is a point (from = to); a restart seen over the driver
@@ -210,6 +220,9 @@ export interface DriverStart { from: number; to: number; boot?: true }
 /** One node's node-down dwell, carried across a restart of this add-on
  *  (v0.79.3). */
 export interface NodeDownCarry { nodeId: number; since: number; latched: boolean; start: boolean }
+
+/** One node's part in a repeater's fault, carried the same way (v0.82.2). */
+export interface SharedFaultCarry { nodeId: number; rep: number; began: number; at: number }
 
 export interface DetectInput {
   now: number;
@@ -598,9 +611,32 @@ const MESH_MIN_DEGRADED = 3; // and never on a coincidental pair
 const CHRONIC_MIN_HITS = 400; // evaluable-bad observations before "chronic" (≫ wall-clock alone)
 const EDGE_MIN_MEMBERS = 2; // a shared-repeater cluster needs ≥2 degrading dependents (a single is a per-node symptom)
 const EDGE_SUFFIX = ':edge-cluster'; // dwell-key suffix for edge-cluster (for stale-key cleanup)
+const SWEEP_DEFAULT_MS = 120 * 60_000; // the liveness sweep's default cadence, the edge-cluster span's with the sweep off
+/**
+ * How long a node that counted in a repeater's shown cluster is part of that
+ * fault (v0.82.2 review): it counts there with any problem it has, without a
+ * start near another node's.
+ *
+ * A failing repeater still lets frames through at 100k. Two sweeps of those end
+ * a slow stretch (RATE_STEADY_MS), and the next one is dated hours after its
+ * neighbours': of three devices slow behind one repeater for three days, two
+ * read 100k twice, half a day apart, and the card was logged cleared for good
+ * with all three slow again. At the default cadence a sweep-read device needs
+ * six hours at least to be read slow twice after that, more when another frame
+ * gets through; a day covers it. A cluster its members make again, by whatever
+ * problems, starts the day anew: two devices whose own troubles overlap daily
+ * stay paired until a day has passed without.
+ */
+export const SHARED_FAULT_MS = 24 * 60 * 60_000;
 
 function key(nodeId: number | null, kind: SymptomKind): string {
   return `${nodeId ?? 'mesh'}:${kind}`;
+}
+
+/** A time apart, rounded up (v0.82.2): minutes below ten hours, then hours. */
+function apartText(ms: number): string {
+  const min = Math.max(1, Math.ceil(ms / 60_000));
+  return min < 600 ? `${min} min` : `${Math.ceil(min / 60)} h`;
 }
 
 /** Update dwell for a (node,kind) breach; return the dwell-start once it has
@@ -951,6 +987,9 @@ function windowRxRate(samples: EvidenceSample[], now: number, windowMs = WINDOW_
 
 const RATE_LABEL: Record<number, string> = { 1: '9.6k', 2: '40k', 3: '100k', 4: 'LR-100k' };
 
+/** A route that carried 100k and has since read below it often enough. */
+const rateRegressed = (run: RateRun): boolean => run.sawHundred && run.belowTx >= RATE_FALLBACK_MIN_TX;
+
 /** Poisson upper-tail-ish anomaly: is observing ≥ `obs` events surprising under
  *  expected `exp`? Cheap proxy: obs beyond exp by ≥ mult× and ≥ a floor margin. */
 function rateAnomalous(windowRate: number, baseRate: number, mult: number): boolean {
@@ -970,8 +1009,18 @@ export function detectSymptoms(input: DetectInput, state: SymptomState): Symptom
   // mesh gate has its OWN dwell decoupled from per-node dwell (design review:
   // detection ≠ advice; the gate must not wait two stacked dwells to fire).
   const degradingNow = new Map<number, boolean>();
-  const markDegrading = (id: number, cond: boolean): void => {
-    if (cond) degradingNow.set(id, true);
+  // By which kinds, and since when: an edge cluster asks when each problem
+  // began, not only whether there is one (v0.82.2). One that is back within the
+  // cluster's span has not ended.
+  const degradingBy = new Map<number, SymptomKind[]>();
+  const problems = (state.problems ??= new Map<string, ProblemSpan>());
+  const spanMs = (input.sweepMs || SWEEP_DEFAULT_MS) + RTT_HOLD_MARGIN_MS;
+  const markDegrading = (id: number, cond: boolean, kind: SymptomKind): void => {
+    if (!cond) return;
+    degradingNow.set(id, true);
+    degradingBy.set(id, [...(degradingBy.get(id) ?? []), kind]);
+    const p = problems.get(key(id, kind));
+    problems.set(key(id, kind), { first: p != null && now - p.last <= spanMs ? p.first : now, last: now });
   };
 
   // ── controller-degraded (deterministic serial-link evidence) ──────────────
@@ -1015,7 +1064,7 @@ export function detectSymptoms(input: DetectInput, state: SymptomState): Symptom
       const flaps = windowFlaps(samples, now);
       // Recency conjunct: still flapping within the dwell horizon (see hadRecent).
       const b = flaps >= FLAPS_WINDOW && hadRecent(samples, now, DWELL_MS, (s) => s.dFlaps);
-      markDegrading(id, b);
+      markDegrading(id, b, 'dead-flap');
       const since = dwell(state, key(id, 'dead-flap'), b, now);
       if (since != null) {
         breaching = true;
@@ -1217,7 +1266,7 @@ export function detectSymptoms(input: DetectInput, state: SymptomState): Symptom
     if (!node.isLongRange) {
       const churn = windowRouteChanges(samples, now);
       const b = churn >= ROUTE_CHURN_WINDOW && hadRecent(samples, now, DWELL_MS, (x) => x.dRouteChanges);
-      markDegrading(id, b);
+      markDegrading(id, b, 'route-churn');
       const since = dwell(state, key(id, 'route-churn'), b, now);
       if (since != null) {
         breaching = true;
@@ -1252,7 +1301,7 @@ export function detectSymptoms(input: DetectInput, state: SymptomState): Symptom
       // deadlines. An ARMED one is dropped: maturing on resume from its pre-dark
       // start would be a dwell nobody watched.
       if (s2 == null || (!recentPos && recentDark)) {
-        markDegrading(id, false);
+        markDegrading(id, false, 's2-desync');
         if (e) {
           if (e.lastSeen - e.since < DWELL_MS) state.delete(k2);
           // A matured one whose window ran out dark is withdrawn, not cleared (v0.82.0 review).
@@ -1268,7 +1317,7 @@ export function detectSymptoms(input: DetectInput, state: SymptomState): Symptom
         const carried = e?.held === true && unseen;
         if (e && !unseen) delete e.held;
         const b = recentPos && (carried || s2 >= S2_ABS);
-        markDegrading(id, b);
+        markDegrading(id, b, 's2-desync');
         const since = dwell(state, k2, b, now);
         if (since != null) {
           breaching = true;
@@ -1291,7 +1340,8 @@ export function detectSymptoms(input: DetectInput, state: SymptomState): Symptom
         // horizon (zero timeouts in the last 5 min) is history, not a breach.
         const stillTimingOut = hadRecent(samples, now, DWELL_MS, (s) => s.dTimeout ?? 0);
         const relBreach = (norm?.ready ? rateAnomalous(w.rate, norm.rate, TIMEOUT_RATE_MULT) : false) && stillTimingOut;
-        markDegrading(id, relBreach || w.rate >= TIMEOUT_RATE_ABS);
+        markDegrading(id, relBreach, 'return-path-degraded');
+        markDegrading(id, w.rate >= TIMEOUT_RATE_ABS, 'chronic-return-path');
         const since = dwell(state, key(id, 'return-path-degraded'), relBreach, now);
         if (since != null) {
           breaching = true;
@@ -1434,7 +1484,8 @@ export function detectSymptoms(input: DetectInput, state: SymptomState): Symptom
     // that route's newest 100k reading must have gone below it (DESIGN §3.3:
     // "persistently below 100k"; a single-exchange retry is a confound). A route
     // never seen at 100k is capability, not a fault, and cannot fire (fail-closed;
-    // RESEARCH §2.2); a route change starts over with no capability, and a route
+    // RESEARCH §2.2); a route change starts over with no capability, unless the
+    // node is back on the route it left last (RATE_RETURN_MS, v0.82.2), and a route
     // the driver no longer reports is not asserted as regressed. Through v0.64.5
     // this scanned 30 min of samples for any sub-100k value — but the store copies
     // the cached rate onto every sample, so ONE retried frame matured the symptom
@@ -1442,8 +1493,8 @@ export function detectSymptoms(input: DetectInput, state: SymptomState): Symptom
     {
       const run = input.rateRun(id);
       const b = !node.isLongRange && run != null && last?.routeKey === run.routeKey &&
-        run.sawHundred && run.belowTx >= RATE_FALLBACK_MIN_TX;
-      markDegrading(id, b);
+        rateRegressed(run);
+      markDegrading(id, b, 'rate-fallback');
       const since = dwell(state, key(id, 'rate-fallback'), b, now);
       if (since != null) {
         breaching = true;
@@ -1666,7 +1717,7 @@ export function detectSymptoms(input: DetectInput, state: SymptomState): Symptom
       const b = !routed && !node.isLongRange && margin != null && margin < WEAK_MARGIN_DB && timeoutCorrob;
       const since = dwell(state, key(id, 'weak-signal'), b, now);
       if (since != null) {
-        markDegrading(id, true);
+        markDegrading(id, true, 'weak-signal');
         out.push({
           kind: 'weak-signal', nodeId: id, severity: 'watch', sinceMs: since,
           basis: realFloor ? 'measured' : 'inferred',
@@ -1805,6 +1856,24 @@ export function detectSymptoms(input: DetectInput, state: SymptomState): Symptom
   // single likely cause, not each node individually. Requiring the repeater to be
   // NON-degrading is the sharp signal: a repeater that is itself failing already
   // shows its own card, and the interesting case is the SILENT shared dependency.
+  // TOGETHER is judged, not assumed (v0.82.2). Through v0.82.1 "degrading" was
+  // enough. A slow run has no window, so one door sensor silent for five hours,
+  // then for eleven, made a quorum twice in a day, each time with another one
+  // that had just gone slow, and the card said the two were degrading together.
+  // Now a node counts by a problem it has on this tick that began within one
+  // sweep (`spanMs`: the sweep's cadence plus the margin of a late read) of
+  // another node's on that repeater: a node only the sweep reads is first seen
+  // to share a fault up to a sweep after its neighbour. When a slow route was
+  // last read plays no part. A sleeping sensor speaks when it is used, its
+  // silence ends no problem, and a neighbour that only the sweep reads is
+  // marked at its SECOND slow reading, two sweeps on (review: a limit on that
+  // age kept the card away for hours, or for good). Any other node will do, so
+  // no device takes another's place: two pairs that failed five hours apart are
+  // the four members of the repeater's one card. A node that counted in the
+  // cluster SHOWN is part of the fault (`shared`) for SHARED_FAULT_MS after it
+  // last did, and counts by any problem it has there: a marginal repeater ends
+  // its slow stretch and begins it anew, hours after the others'. Dropped for
+  // that, the cluster was logged cleared with its fault going on.
   // Not shown while a mesh/controller event owns the story. A cluster already
   // SHOWN is still judged then, and HELD while it keeps its quorum (v0.82.0
   // review): live for the Log and its episode, its since kept, shown again at
@@ -1819,8 +1888,8 @@ export function detectSymptoms(input: DetectInput, state: SymptomState): Symptom
   // blink, the gap of a replace_failed_node), but its members are on the
   // roster and judged. A cluster SHOWN before the head left is HELD the same
   // way: ranked among the candidates on its members alone, claiming them in
-  // the same size/id order (so a repeater that loses to it with the head
-  // present cannot form over them meanwhile, and a larger one still wins),
+  // the same order (so a repeater that loses to it with the head present
+  // cannot form over them meanwhile, and a larger one still wins),
   // never shown, and kept only while it claims a quorum. Its members' own
   // cards are shown, as no card for the cluster can be, each marked
   // `heldUnder` it, so none opens an episode while the cluster's is held
@@ -1852,16 +1921,46 @@ export function detectSymptoms(input: DetectInput, state: SymptomState): Symptom
       if (Math.abs(now - at) < DWELL_MS) (lately.get(id) ?? lately.set(id, []).get(id)!).push(rep);
     }
   }
+  const shared = (state.shared ??= new Map<string, SharedFault>());
+  for (const [k, f] of shared) if (Math.abs(now - f.at) > SHARED_FAULT_MS) shared.delete(k);
+  /** When each problem `id` has on this tick that counts toward repeater `rep`
+   *  began, earliest first: a slow run on a route through it, and every other
+   *  kind. */
+  const problemStarts = (id: number, rep: number): number[] => {
+    const kinds = degradingBy.get(id) ?? [];
+    // A slow run belongs to its route: it counts where that runs through the
+    // head. A member seen on the head less than a dwell ago is judged on the
+    // run it left there as well, for a dwell: one send that failed over puts
+    // another run in its place, be the route it took through the head too, or
+    // the roster a poll behind it.
+    const run = input.rateRun(id);
+    const member = lately.get(id)?.includes(rep) === true;
+    const left = member && run?.left != null && Math.abs(now - run.left.at) < DWELL_MS ? run.left.run : null;
+    const slow = [member || kinds.includes('rate-fallback') ? run : null, left].flatMap((r) =>
+      r?.firstBelowTxAt != null && rateRegressed(r) && routeKeyVia(r.routeKey, rep) ? [r.firstBelowTxAt] : []);
+    return [...kinds.filter((k) => k !== 'rate-fallback').map((k) => problems.get(key(id, k))!.first), ...slow].sort((a, b) => a - b);
+  };
+  /** The members of `rep`'s cluster among `starts`, ids ascending. `present` is
+   *  the start of the first problem a member has now that began within the span
+   *  of another node's, else of its first; `began` that of the one its part in
+   *  the fault began with, as remembered, else the same. */
+  const together = (rep: number, starts: ReadonlyMap<number, readonly number[]>): { id: number; began: number; present: number }[] => {
+    const linked = (id: number, t: number): boolean => [...starts].some(([o, ts]) => o !== id && ts.some((u) => Math.abs(u - t) <= spanMs));
+    return [...starts].flatMap(([id, ts]) => {
+      const link = ts.find((t) => linked(id, t));
+      const began = ts.length === 0 ? undefined : shared.get(`${id}:${rep}`)?.began ?? link;
+      return began == null ? [] : [{ id, began, present: link ?? ts[0] }];
+    }).sort((x, y) => x.id - y.id);
+  };
   const edgeReps = new Set<number>(); // repeater ids that head a cluster judged at quorum this tick
-  const edgeClusters: { rep: number; repName: string; key: string; members: number[]; away: number; since: number }[] = [];
+  const edgeClusters: { rep: number; repName: string; key: string; members: number[]; away: number; apartMs: number; since: number }[] = [];
   const heldOffRoster: { key: string; members: number[] }[] = []; // held this tick with its head off the roster
   {
     const nodeById = new Map(nodes.map((n) => [n.nodeId, n] as const));
-    // repeater id → degrading downstream member node ids that route through it.
-    const byRepeater = new Map<number, Set<number>>();
+    // repeater id → its degrading downstream nodes, each with when its problems were first seen.
+    const byRepeater = new Map<number, Map<number, number[]>>();
     for (const node of nodes) {
       if (node.isController) continue;
-      if (!degradingNow.get(node.nodeId)) continue; // only genuinely-degrading dependents
       // The route in use only (v0.82.1), or for a dwell after leaving it the
       // one it was in a shown cluster by. The previous one (`nlwr`) counted too, for as long as
       // the driver kept it, and the card says its members route through the
@@ -1870,25 +1969,35 @@ export function detectSymptoms(input: DetectInput, state: SymptomState): Symptom
       // shows its own card.
       const inUse = node.stats.lwr?.repeaters ?? [];
       const kept = lately.get(node.nodeId) ?? [];
-      for (const r of new Set(kept.length === 0 || kept.some((h) => inUse.includes(h)) ? inUse : kept)) {
+      const onRoute = kept.length === 0 || kept.some((h) => inUse.includes(h));
+      for (const r of new Set(onRoute ? inUse : kept)) {
         if (r === node.nodeId) continue; // never cluster a node under itself
         const head = nodeById.get(r);
         if (head == null && !edgeShown(r)) continue; // off the roster: only a shown cluster's head, judged on its members alone
         if (head?.isController) continue; // head must be a non-controller node
         if (degradingNow.get(r) && !(meshEventId && edgeShown(r))) continue; // ← the head repeater must itself look healthy (a held cluster's head: the event's)
-        (byRepeater.get(r) ?? byRepeater.set(r, new Set()).get(r)!).add(node.nodeId);
+        (byRepeater.get(r) ?? byRepeater.set(r, new Map()).get(r)!).set(node.nodeId, problemStarts(node.nodeId, r));
       }
     }
-    // Greedy DISJOINT assignment: largest cluster first (tie: repeater id asc), so
-    // a node routed through two shared repeaters is credited to exactly ONE
-    // cluster — never double-counted, double-subsumed, or double-carded.
+    // Greedy DISJOINT assignment: largest cluster first, so a node routed
+    // through two shared repeaters is credited to exactly ONE cluster — never
+    // double-counted, double-subsumed, or double-carded. Of two the same size a
+    // shown one keeps its members (v0.82.2: it ended for one not yet shown),
+    // then the lower repeater id.
     const candidates = [...byRepeater.entries()]
-      .filter(([rep, m]) => m.size >= EDGE_MIN_MEMBERS && (!meshEventId || edgeShown(rep)))
-      .sort((a, b) => b[1].size - a[1].size || a[0] - b[0]);
+      .map(([rep, starts]) => ({ rep, starts, size: together(rep, starts).length }))
+      .filter(({ rep, size }) => size >= EDGE_MIN_MEMBERS && (!meshEventId || edgeShown(rep)))
+      .sort((a, b) => b.size - a.size || Number(edgeShown(b.rep)) - Number(edgeShown(a.rep)) || a.rep - b.rep);
     const claimed = new Set<number>();
-    for (const [rep, memberSet] of candidates) {
-      const members = [...memberSet].filter((m) => !claimed.has(m)).sort((a, b) => a - b);
+    for (const { rep, starts } of candidates) {
+      const parts = together(rep, new Map([...starts].filter(([m]) => !claimed.has(m))));
+      const members = parts.map((x) => x.id);
       if (members.length < EDGE_MIN_MEMBERS) continue; // dropped below quorum after earlier claims
+      // The closer of the two: the present problems, or the ones the parts began
+      // with. A repeater that lets frames through has the first hours apart, and
+      // a fault that comes back, with another node in it, the second (review).
+      const spread = (at: readonly number[]): number => Math.max(...at) - Math.min(...at);
+      const apartMs = Math.min(spread(parts.map((x) => x.began)), spread(parts.map((x) => x.present)));
       members.forEach((m) => claimed.add(m));
       const k = key(rep, 'edge-cluster');
       const since = dwell(state, k, true, now);
@@ -1898,6 +2007,7 @@ export function detectSymptoms(input: DetectInput, state: SymptomState): Symptom
       if (since != null) {
         const onHead = (e.onHead ??= new Map<number, number>());
         for (const m of here) onHead.set(m, now);
+        for (const { id, began } of parts) shared.set(`${id}:${rep}`, { began, at: now });
       }
       if (!nodeById.has(rep)) {
         e.held = true;
@@ -1905,7 +2015,7 @@ export function detectSymptoms(input: DetectInput, state: SymptomState): Symptom
       } else if (meshEventId) e.held = true;
       else {
         delete e.held;
-        if (since != null) edgeClusters.push({ rep, repName: nodeById.get(rep)?.name ?? `#${rep}`, key: k, members, away: members.length - here.length, since });
+        if (since != null) edgeClusters.push({ rep, repName: nodeById.get(rep)?.name ?? `#${rep}`, key: k, members, away: members.length - here.length, apartMs, since });
       }
     }
   }
@@ -1937,7 +2047,7 @@ export function detectSymptoms(input: DetectInput, state: SymptomState): Symptom
   // cluster (mirrors the mesh subsumption) so the operator sees one shared cause,
   // not N scattered cards. chatty-device is exempt (a flooding member is its own
   // story), as is the head repeater (nodeId), which is never a member.
-  for (const { rep, repName, key: clusterKey, members, away, since } of edgeClusters) {
+  for (const { rep, repName, key: clusterKey, members, away, apartMs, since } of edgeClusters) {
     // The head passed the gate, so nothing marked it degrading, but it can still
     // show a card of a kind that does not mark (missed-replies, quiet-node,
     // node-down …). Every per-node card is in `out` by now: name it, rather
@@ -1946,6 +2056,19 @@ export function detectSymptoms(input: DetectInput, state: SymptomState): Symptom
     const headClause = headKinds.length === 0
       ? 'and that repeater itself is not flagged'
       : `and that repeater is not marked degrading (its own card${headKinds.length === 1 ? '' : 's'}: ${headKinds.join(', ')})`;
+    // What speaks for the head (v0.82.2): the other nodes on it, heard
+    // within the span, that do well. Counted for the reader; it decides nothing.
+    // One that was on this card within the span is left out, as its members are,
+    // whose parts were stamped above: with some frames getting through it comes
+    // and goes, and spoke for the head each time it was off (review).
+    // One with a card of its own does not do well, though its kind marks no
+    // node degrading (missed-replies, a node-down kept through Unknown): the row
+    // read "2 of 2" above the missed-replies card of one of the two (review). A
+    // flooding node's link is fine, and another cluster's card says its head is.
+    const carded = new Set(out.filter((s) => s.kind !== 'chatty-device' && s.kind !== 'edge-cluster').map((s) => s.nodeId));
+    const others = nodes.filter((n) => n.stats.lwr?.repeaters.includes(rep) &&
+      n.stats.lastSeen != null && now - n.stats.lastSeen <= spanMs && now - (shared.get(`${n.nodeId}:${rep}`)?.at ?? -Infinity) > spanMs);
+    const well = others.filter((n) => n.status !== NS.Dead && !degradingNow.get(n.nodeId) && !carded.has(n.nodeId)).length;
     // The count comes before the name: REMEDY shows the narrative's first line
     // only, and after a long name an 80-column card cut it off (review).
     const via = away === 0
@@ -1953,16 +2076,15 @@ export function detectSymptoms(input: DetectInput, state: SymptomState): Symptom
       : `(${away} not seen on it now) that route through repeater #${rep} (${repName})`;
     out.push({
       kind: 'edge-cluster', nodeId: rep, members, severity: 'warn', sinceMs: since, basis: 'measured',
+      // What the claim rests on (v0.82.2). The repeater, the count and the
+      // members are on the lines around this row on REMEDY, and it holds both
+      // of these at 80 columns. A member's id is never in one: the list was,
+      // and a clipped `#23` read `#2`, an innocent node (v0.45.0).
       evidence: [
-        { label: 'shared repeater', value: `#${rep} ${repName}` },
-        // COUNT ONLY (v0.45.0). The id list lived here too and was the copy
-        // that lied: this string rides the evidence line, which `truncate`
-        // cuts mid-list, so a clipped `#23` rendered as `#2` — an innocent
-        // node named as degraded. The identities now have their own row on
-        // REMEDY, shed as whole tokens; a count survives truncation intact.
-        { label: 'degraded downstream', value: `${members.length} node(s)` },
+        { label: 'first seen', value: `≤${apartText(apartMs)} apart` },
+        ...(others.length > 0 ? [{ label: 'others on it', value: `${well} of ${others.length} not degrading` }] : []),
       ],
-      narrative: `${members.length} nodes ${via} are degrading together while the rest of the mesh is healthy, ${headClause} — the shared dependency (its link, power, or placement) is the likely common cause, not each node individually. Check that repeater before touching the downstream devices.`,
+      narrative: `${members.length} nodes ${via} are degrading together, ${headClause} — the shared dependency (its link, power, or placement) is the likely common cause, not each node individually. Check that repeater before touching the downstream devices.`,
     });
     for (const s of out) {
       if (s.nodeId != null && s.kind !== 'chatty-device' && s.kind !== 'edge-cluster' && members.includes(s.nodeId)) {
@@ -1992,6 +2114,15 @@ export function detectSymptoms(input: DetectInput, state: SymptomState): Symptom
 function representativeFloor(input: DetectInput): { floor: number; measured: boolean } {
   const m = medianNoiseFloor(input.controller?.backgroundRSSI ?? []);
   return { floor: m ?? DEFAULT_NOISE_FLOOR, measured: m != null };
+}
+
+/** Forgets what the detector keeps about a node: its dwells, since when it has
+ *  had each problem, its place in the clusters it was in, and its part in the
+ *  faults of repeaters, its own among them (v0.82.2). */
+export function forgetNode(state: SymptomState, nodeId: number): void {
+  for (const m of [state, state.problems, state.shared]) for (const k of [...(m?.keys() ?? [])]) if (k.startsWith(`${nodeId}:`)) m!.delete(k);
+  for (const k of [...(state.shared?.keys() ?? [])]) if (k.endsWith(`:${nodeId}`)) state.shared!.delete(k);
+  for (const e of state.values()) e.onHead?.delete(nodeId);
 }
 
 /** The set of node ids with an ACTIVE (non-subsumed) symptom — for quarantine
@@ -2083,6 +2214,29 @@ export function seedNodeDown(state: SymptomState, carried: readonly NodeDownCarr
   return n;
 }
 const NODE_DOWN_SUFFIX = ':node-down';
+
+/**
+ * The parts nodes have in the faults of repeaters, to carry across a restart of
+ * this add-on (v0.82.2 review). The evidence file keeps slow runs with their
+ * starts, but not when a problem of another kind began, nor who was linked to
+ * whom. Without the parts a cluster was not raised again after an update of the
+ * add-on, though nothing had changed, when one member was slow and another lost
+ * replies, when one had gone slow anew, or when two were linked through a
+ * device well again since.
+ */
+export function sharedFaultCarry(state: SymptomState): SharedFaultCarry[] {
+  return [...(state.shared ?? [])].map(([k, f]) => {
+    const [nodeId, rep] = k.split(':').map(Number);
+    return { nodeId, rep, began: f.began, at: f.at };
+  });
+}
+
+/** Seed them, where `keep` admits the node and the repeater. The next tick
+ *  drops any that has run out, and counts no node without a problem. */
+export function seedSharedFaults(state: SymptomState, carried: readonly SharedFaultCarry[], keep: (nodeId: number) => boolean): void {
+  const shared = (state.shared ??= new Map<string, SharedFault>());
+  for (const c of carried) if (keep(c.nodeId) && keep(c.rep)) shared.set(`${c.nodeId}:${c.rep}`, { began: c.began, at: c.at });
+}
 
 const CHRONIC_RP_SUFFIX = ':chronic-return-path';
 const MISSED_REPLIES_SUFFIX = ':missed-replies';

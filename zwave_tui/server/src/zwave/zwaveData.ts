@@ -71,7 +71,7 @@ import { createBaselineStore, bandOf, N_BANDS, RTT_MAD_FLOOR, type BaselineStore
 import { refusalScope } from './planner';
 import { noteDrop, burstsOf, type Burst } from './repeatedFrames';
 import { sleeperWatch, latchWatch, type Declared, type SleeperWatch, type WatchLatch } from './missedReport';
-import { detectSymptoms, symptomaticNodes, armingKeys, armingNodes, heldOnlyNodes, heldSymptoms, nodeDownCarry, seedNodeDown, type DriverStart, windowTimeoutRate, rttFoldResidue, rttYardstick, type RttYardstick, WINDOW_MS as SYMPTOM_WINDOW_MS, DWELL_MS as SYMPTOM_DWELL_MS, WEAK_EVENT_LOOKBACK_MS, CHRONIC_DAYS_MS, type Symptom, type SymptomKind, type SymptomState, type Severity } from './symptoms';
+import { detectSymptoms, forgetNode, symptomaticNodes, armingKeys, armingNodes, heldOnlyNodes, heldSymptoms, nodeDownCarry, seedNodeDown, sharedFaultCarry, seedSharedFaults, type DriverStart, windowTimeoutRate, rttFoldResidue, rttYardstick, type RttYardstick, WINDOW_MS as SYMPTOM_WINDOW_MS, DWELL_MS as SYMPTOM_DWELL_MS, WEAK_EVENT_LOOKBACK_MS, CHRONIC_DAYS_MS, type Symptom, type SymptomKind, type SymptomState, type Severity } from './symptoms';
 import { createOutcomeStore, windowMetrics, degradedSpan, confirmBurstDue, planEpisodeLifecycle, metricOf, type OutcomeStore, type Efficacy, rttSeedBefore } from './outcomes';
 import { isPingCandidate, ANSWER_GRACE_MS, ROSTER_DEPART_MS, type AutoPingSnapshot } from './autoPing';
 import { createNodeDownHold } from './nodeDownHold';
@@ -1554,8 +1554,11 @@ class ZwaveDataImpl implements ZwaveData {
           // the carry, a dwell still on its 5-minute dwell is written by the
           // shutdown save only (v0.79.5; stop() sets `stopped` before it
           // saves): a copy a save wrote while the engine ran could outlive the
-          // dwell, and a crash restart brought it back.
-          carry: () => ({ homeId: this.lastHomeId, nodeDown: nodeDownCarry(this.symptomState, this.stopped), driverStart: this.newestDriverRestart(), driverDrop: this.driverWs?.peerClosedAt() ?? null }),
+          // dwell, and a crash restart brought it back. So do the devices that
+          // counted in a repeater's shown cluster (v0.82.2), at every save: one
+          // that went slow hours after the others would not count in it on the
+          // next run.
+          carry: () => ({ homeId: this.lastHomeId, nodeDown: nodeDownCarry(this.symptomState, this.stopped), shared: sharedFaultCarry(this.symptomState), driverStart: this.newestDriverRestart(), driverDrop: this.driverWs?.peerClosedAt() ?? null }),
         })
       : null;
     const restored = this.evidenceStore?.load();
@@ -1982,6 +1985,7 @@ class ZwaveDataImpl implements ZwaveData {
         // writes (v0.79.5): the first tick's save takes it off the disk, so a
         // crash after it cannot bring it back.
         this.promptSavedKey = promptCarryKey(carry.nodeDown, carry.driverStart);
+        seedSharedFaults(this.symptomState, carry.shared ?? [], (id) => onRoster.has(id));
         const n = seedNodeDown(this.symptomState, carry.nodeDown, (id) => onRoster.has(id), now);
         if (n > 0) {
           const raised = carry.nodeDown.filter((d) => d.latched && onRoster.has(d.nodeId)).length;
@@ -3855,7 +3859,7 @@ class ZwaveDataImpl implements ZwaveData {
           // Its dwells too (v0.79.3): a raised node-down is held through an
           // Unknown reading now, so a device that reuses the id would re-raise
           // it while it is interviewed — and it would be carried.
-          for (const k of [...this.symptomState.keys()]) if (k.startsWith(`${id}:`)) this.symptomState.delete(k);
+          forgetNode(this.symptomState, id);
           // Its logged symptoms leave the Log screen with no event of their own
           // (v0.82.0 review): none ended, and the departure is logged. The
           // add-on's own log says each was dropped (v0.82.1).
@@ -4104,6 +4108,8 @@ class ZwaveDataImpl implements ZwaveData {
         // M3 engine state is node-id-keyed — a different network invalidates it.
         this.baselines?.reset();
         this.symptomState.clear();
+        this.symptomState.problems?.clear();
+        this.symptomState.shared?.clear();
         this.lastSymptoms = [];
         this.missedReplyRatedIds = new Set();
         // A network change WIPES state; it does not "resolve" symptoms. No
@@ -4516,9 +4522,9 @@ class ZwaveDataImpl implements ZwaveData {
     this.otherDeviceAt.delete(nodeId);
     // The operator's removal of the old device is served with it (v0.82.0 review).
     this.removedNodes.delete(nodeId);
-    for (const k of [...this.symptomState.keys()]) if (k.startsWith(`${nodeId}:`)) this.symptomState.delete(k);
-    // Nor was the new device ever a member of a cluster it was in (v0.82.1 review).
-    for (const e of this.symptomState.values()) e.onHead?.delete(nodeId);
+    // Nor was the new device ever a member of a cluster it was in (v0.82.1
+    // review), or has it had a problem since the old one did (v0.82.2).
+    forgetNode(this.symptomState, nodeId);
     this.dropLoggedSymptoms('its device changed', `${nodeId}:`);
     this.forgetNodeBaselines(nodeId);
     this.statsByNode.delete(nodeId);

@@ -5,7 +5,10 @@
  * (admission.ts), so a problem the engine cannot solve by itself has to reach
  * the owner — and until now it reached only a screen nobody was looking at.
  * `sensor.zwave_tui_recommendation` names ONE problem and the first thing to
- * try, so a notification automation has a single state to trigger on:
+ * try, so a notification automation has a single ENTITY to watch. Not its state
+ * alone (v0.82.2): that is the kind of the first step, and passes from one
+ * problem to the next without reading `none` between them. The example in DOCS
+ * §12.11 triggers on every change and compares the problem named.
  *
  *   summons   auto-ping gave up on a device — it spent its whole budget
  *   action    a symptom has lasted RECOMMEND_PERSIST_MS; its first step is a

@@ -56,7 +56,7 @@ health endpoint.
 | --- | --- |
 | Server | about 38,000 lines of TypeScript; 9 screens; SSH, browser and Home Assistant entity interfaces |
 | Detection | 15 per-node detectors, 2 cross-node correlations, controller serial-link health |
-| Verification | 2,440 tests; a mutation-testing harness of 3,212 hand-written mutants (21 labelled equivalent), run in full on each release |
+| Verification | 2,479 tests; a mutation-testing harness of 3,333 hand-written mutants (21 labelled equivalent), run in full on each release |
 | Integration | Home Assistant Core WebSocket (roster, statistics, gated actions) plus a read-only Z-Wave JS driver WebSocket (noise floor, capabilities, log stream) |
 
 ![The Overview screen: a live node table sorted worst-health-first, with per-node health scores, SNR margin, RTT, timeout rate, hop count, data rate and triage flags](docs/screenshots/overview.svg)
@@ -117,24 +117,26 @@ measured evidence:**
    **missed report** (a sleeping device silent past 1.5× — 2.5× for a warning —
    the Wake Up or heartbeat interval it declares; a device that declares none is
    not watched), and correlation across nodes: an **edge-cluster** (a small
-   group sharing one repeater) and a mesh-wide interference event, which
-   *subsume* the per-node symptoms beneath them so you see one cause, not N
-   faults. A detector that counts events (flaps, timeouts, S2 resyncs,
-   re-routes) only fires while the condition is *still happening* — a burst that
-   ends de-asserts rather than maturing into a "persistent" symptom. Missed
-   replies is judged over a day by design: it clears once its misses fall under
-   15 % per judged half-hour, its newest half-hour included, or once three
-   judged half-hours in a row (half-hours with no verdict are skipped) are
-   answered, the newest beginning at least 6 h after the last miss's half-hour.
-   Rate fallback is the other exception: a slow reading within 30 s of the last
-   counted one is the same exchange, so one retried exchange never fires it, but
-   once two separate slow acknowledged transmissions follow a 100 kbps one on
-   the same route, the newest reading decides — it holds until a 100 kbps
-   reading, or a reading on a different route, clears it, which on a node that
-   only the liveness sweep addresses can be hours. While the driver reports no
-   route, or a different route that has carried no reading yet, the symptom is
-   withdrawn but its evidence is kept: it returns after the 5-minute dwell if
-   the same route reappears, with no new reading needed.
+   group on one repeater whose problems began together) and a mesh-wide
+   interference event, which *subsume* the per-node symptoms beneath them so
+   you see one cause, not N faults. A detector that counts events (flaps,
+   timeouts, S2 resyncs, re-routes) only fires while the condition is *still
+   happening* — a burst that ends de-asserts rather than maturing into a
+   "persistent" symptom. Missed replies is judged over a day by design: it
+   clears once its misses fall under 15 % per judged half-hour, its newest
+   half-hour included, or once three judged half-hours in a row (half-hours
+   with no verdict are skipped) are answered, the newest beginning at least 6 h
+   after the last miss's half-hour. Rate fallback is the other exception: a
+   slow reading within 30 s of the last counted one is the same exchange, so
+   one retried exchange never fires it, but once two separate slow acknowledged
+   transmissions follow a 100 kbps one on the same route, the newest reading
+   decides — it holds until a 100 kbps reading, or a reading on a different
+   route, clears it, which on a node that only the liveness sweep addresses can
+   be hours. While the driver reports no route, or a different route that has
+   carried no reading yet, the symptom is withdrawn but its evidence is kept:
+   it returns after the 5-minute dwell if the same route reappears, with no new
+   reading needed. A node that comes back to the route it left last within 2.5
+   hours goes on from the same evidence (v0.82.2).
 4. **Planner** — each symptom becomes a ranked set of recommendations: physical
    guidance first (most Z-Wave fixes are physical — move a repeater, power-cycle,
    relocate the stick) plus any safe executable probe. Safety gates fail closed;
@@ -414,7 +416,7 @@ re-asserted every 30 seconds:
 | `sensor.zwave_tui_summons` | count of nodes needing a person | `node_ids` |
 | `sensor.zwave_tui_symptoms` | live symptom count | `critical`, `warning`, `kinds` |
 | `sensor.zwave_tui_route_failures` | route failures in the last 7 days (`unknown` while the feed is blind or while the roster holds only the controller) | `links` (ranked, at most 10), `link_count`, `node_ids`, `last_failure_at`, `lower_bound` |
-| `sensor.zwave_tui_recommendation` | `summons` / `action` / `physical` / `none` | `node_id`, `node_name`, `symptom`, `since`, `headline`, `recommendation`, `action`, `automatic` (always `false`), … |
+| `sensor.zwave_tui_recommendation` | `summons` / `action` / `physical` / `none` | `node_id`, `node_name`, `symptom`, `severity`, `since`, `headline`, `recommendation`, `action`, `automatic` (always `false`), … |
 
 The engine sensor's states are listed in the order the code checks them:
 `awaiting-identity-decision` (a mesh identity decision is pending; it outranks

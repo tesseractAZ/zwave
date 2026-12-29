@@ -20,7 +20,8 @@
  * handled by re-publishing on a cadence rather than by adding an MQTT
  * dependency — the add-on is already a long-running process with a tick, so a
  * Core restart self-heals within one interval. Attributes carry the detail; the
- * state itself is always the ONE number or word an automation triggers on.
+ * state itself is always the ONE number or word an automation triggers on (the
+ * recommendation excepted: which problem it names is in its attributes, v0.82.2).
  */
 
 import type { DataProvider } from './types';

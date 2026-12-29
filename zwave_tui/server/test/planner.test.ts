@@ -387,6 +387,8 @@ test('edge-cluster: the plan says the shared repeater is not marked degrading, n
   assert.ok(inspect, 'fixture guard: the inspect row');
   assert.match(inspect.rationale, /— and that repeater itself is not marked degrading\./);
   assert.doesNotMatch(inspect.rationale, /looks fine/);
+  // Nor anything about the other nodes: the detector asks nothing of them (v0.82.2).
+  for (const c of p.candidates) assert.doesNotMatch(`${c.title} ${c.rationale}`, /healthy|rest of the mesh/, c.title);
 });
 
 test('missed-replies on a Long-Range node names no repeater in any title or rationale', () => {

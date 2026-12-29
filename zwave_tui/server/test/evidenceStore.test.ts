@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { mkdtempSync, writeFileSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { createEvidenceStore, COARSE_BUCKET_MS, routeKeyOfLwr, isRouteChange, type EvidenceStoreOptions } from '../src/zwave/evidenceStore';
+import { createEvidenceStore, foldRateRun, COARSE_BUCKET_MS, RATE_RETURN_MS, RATE_STEADY_MS, routeKeyOfLwr, routeKeyVia, isRouteChange, type EvidenceSample, type EvidenceStoreOptions, type RateRun } from '../src/zwave/evidenceStore';
 import { NodeStatus, type NodeStats, type RouteStat } from '../src/types';
 
 function freshPath(): string {
@@ -1087,7 +1087,7 @@ test('the rate run counts only ACKNOWLEDGED, separate transmissions — and outl
   s.record(6, stats({ commandsTX: 3, commandsDroppedTX: 1, lwr: lwrAt(3) }), NodeStatus.Alive, FRESH, at());   // a send cut short by a nonce report rewrote the rate to 100k
   s.record(6, stats({ commandsTX: 4, commandsDroppedTX: 1, lwr: lwrAt(2) }), NodeStatus.Alive, FRESH, at());   // a separate 40k exchange
   assert.equal(s.forNode(6).length, 3, 'the fine ring has long since dropped the 100k reading');
-  assert.deepEqual(s.rateRun(6), { routeKey: 'direct', sawHundred: true, belowTx: 2, lastBelowTxAt: FIXED + 15 * TICK, rateKbps: 40 });
+  assert.deepEqual(s.rateRun(6), { routeKey: 'direct', sawHundred: true, belowTx: 2, firstBelowTxAt: FIXED + 2 * TICK, lastBelowTxAt: FIXED + 15 * TICK, rateKbps: 40 });
 });
 
 test('a tick with no route visibility leaves the rate run as it was (v0.64.6)', () => {
@@ -1164,7 +1164,7 @@ test('the 30 s gap is measured from the previous COUNTED reading, and exactly 30
   s.record(6, stats({ commandsTX: 2, lwr: lwrAt(2) }), NodeStatus.Alive, { fresh: false }, at()); // k3 copy
   s.record(6, stats({ commandsTX: 3, lwr: lwrAt(2) }), NodeStatus.Alive, FRESH, at());          // k4 +20 s: the same exchange
   s.record(6, stats({ commandsTX: 4, lwr: lwrAt(2) }), NodeStatus.Alive, FRESH, at());          // k5 +30 s from k2: counted
-  assert.deepEqual(s.rateRun(6), { routeKey: 'direct', sawHundred: true, belowTx: 2, lastBelowTxAt: FIXED + 5 * TICK, rateKbps: 40 });
+  assert.deepEqual(s.rateRun(6), { routeKey: 'direct', sawHundred: true, belowTx: 2, firstBelowTxAt: FIXED + 2 * TICK, lastBelowTxAt: FIXED + 5 * TICK, rateKbps: 40 });
 });
 
 test('a persisted rate run survives a restart the fine ring does not (v0.64.6 review)', () => {
@@ -1204,6 +1204,156 @@ test('a snapshot written before rate runs were persisted re-folds them from the 
   const d = mkStore(path);
   d.load();
   assert.deepEqual(d.rateRun(6), before, 're-folded from the ring');
+});
+
+/* ── v0.82.2: a slow run's start, and the run of the route left last ──────── */
+
+/** One reading on route `rk` at `t`: an acknowledged send at `rate`. */
+const reading = (t: number, rk: string | null, rate: number, over: Partial<EvidenceSample> = {}): EvidenceSample =>
+  ({ t, dTx: 1, dTimeout: 0, dDropTx: 0, dRx: 1, dFlaps: 0, dRouteChanges: 0, dS2Resync: 0, fresh: true, rtt: null, rssi: null, rateKbps: rate,
+    routeKey: rk, status: NodeStatus.Alive, lastSeen: null, isListening: null, isFrequentListening: null, ...over });
+const foldAll = (...s: EvidenceSample[]) => s.reduce<RateRun | null>(foldRateRun, null);
+
+test('the rate run dates a slow stretch from its first slow reading; a reading at 100k ends the count, and the stretch only when it comes five minutes or more after the first of an unbroken row of them (v0.82.2)', () => {
+  const m = 60_000;
+  assert.equal(foldAll(reading(0, 'r6', 100))?.firstBelowTxAt, null, 'none yet');
+  assert.equal(foldAll(reading(0, 'r6', 40))?.firstBelowTxAt, 0, 'a route never seen at 100k has a start too');
+  const run = foldAll(reading(0, 'r6', 100), reading(5 * m, 'r6', 40), reading(5 * m + 10_000, 'r6', 40), reading(9 * m, 'r6', 40))!;
+  assert.deepEqual([run.belowTx, run.firstBelowTxAt, run.lastBelowTxAt], [2, 5 * m, 9 * m], 'not moved by the same exchange, nor by the next one');
+  const then = (...r: EvidenceSample[]) => { const x = r.reduce<RateRun | null>(foldRateRun, run)!; return [x.belowTx, x.firstBelowTxAt]; };
+  const slowAgain = reading(900 * m, 'r6', 40);
+  // One, however long after the last slow reading and before the next: the link carried a frame at 100k.
+  assert.deepEqual(then(reading(400 * m, 'r6', 100)), [0, 5 * m]);
+  assert.deepEqual(then(reading(400 * m, 'r6', 100), slowAgain), [1, 5 * m]);
+  // Two, a millisecond short of the five minutes apart; then exactly that. Set back, the clock says no less.
+  for (const [apart, want] of [[RATE_STEADY_MS - 1, 5 * m], [RATE_STEADY_MS, 900 * m], [-RATE_STEADY_MS, 900 * m]] as const) {
+    assert.deepEqual(then(reading(400 * m, 'r6', 100), reading(400 * m + apart, 'r6', 100), slowAgain), [1, want], `${apart} ms`);
+  }
+  assert.deepEqual(then(reading(20 * m, 'r6', 100), reading(23 * m, 'r6', 100), reading(25 * m, 'r6', 100)), [0, null], 'timed from the first of them');
+  assert.deepEqual(then(reading(20 * m, 'r6', 100), reading(24 * m, 'r6', 40), reading(25 * m, 'r6', 100), reading(29 * m, 'r6', 100), slowAgain), [1, 5 * m], 'and anew after a slow one');
+});
+
+test('a lull of one reading at 100k is saved with the start of the stretch it interrupts; how long the route has been steady is not (v0.82.2)', () => {
+  const path = freshPath();
+  const a = mkStore(path);
+  let k = 0;
+  const at = () => FIXED - 30 * TICK + (k++) * TICK;
+  const send = (tx: number, rate: number) => a.record(6, stats({ commandsTX: tx, lwr: lwrAt(rate) }), NodeStatus.Alive, FRESH, at());
+  send(0, 3); send(1, 3); send(2, 2); send(3, 3);
+  const start = FIXED - 28 * TICK;
+  assert.deepEqual([a.rateRun(6)?.belowTx, a.rateRun(6)?.firstBelowTxAt, a.rateRun(6)?.steadySince], [0, start, FIXED - 27 * TICK], 'precondition: in the lull');
+  a.save();
+  const b = mkStore(path);
+  b.load();
+  const run = b.rateRun(6)!;
+  assert.deepEqual([run.belowTx, run.firstBelowTxAt, run.steadySince], [0, start, undefined]);
+  assert.equal(foldRateRun(run, reading(FIXED, 'direct', 40))?.firstBelowTxAt, start, 'slow at the next reading: it goes on');
+  assert.equal(foldRateRun(run, reading(FIXED, 'direct', 100))?.firstBelowTxAt, null, 'at 100k again: it is over');
+});
+
+test('a slow run saved by an older version has no known start, and gets none until it begins again (v0.82.2)', () => {
+  const path = freshPath();
+  const a = mkStore(path);
+  let k = 0;
+  const at = () => FIXED - 30 * TICK + (k++) * TICK;
+  const send = (tx: number, rate: number) => a.record(6, stats({ commandsTX: tx, lwr: lwrAt(rate) }), NodeStatus.Alive, FRESH, at());
+  send(0, 3); send(1, 3); send(2, 2); k += 3; a.record(6, stats({ commandsTX: 2, lwr: lwrAt(2) }), NodeStatus.Alive, { fresh: false }, at());
+  assert.equal(a.rateRun(6)?.firstBelowTxAt, FIXED - 28 * TICK, 'precondition: this build knows it');
+  a.save();
+  const raw = JSON.parse(readFileSync(path, 'utf8')) as { rateRuns: Record<string, { fb?: number | null }> };
+  assert.equal(raw.rateRuns['6'].fb, FIXED - 28 * TICK, 'and saves it');
+  delete raw.rateRuns['6'].fb;
+  writeFileSync(path, JSON.stringify(raw));
+  const b = mkStore(path);
+  b.load();
+  assert.equal(b.rateRun(6)?.firstBelowTxAt, null);
+  assert.equal(b.rateRun(6)?.belowTx, 1, 'the run itself is kept');
+  const run = b.rateRun(6)!;
+  const on = foldRateRun(run, reading(FIXED + 60_000, 'direct', 40))!;
+  assert.deepEqual([on.belowTx, on.firstBelowTxAt], [2, null], 'it goes on: its first reading was before this one');
+  const anew = [reading(FIXED + 90_000, 'direct', 100), reading(FIXED + 120_000, 'direct', 40)].reduce<RateRun | null>(foldRateRun, on)!;
+  assert.equal(anew.firstBelowTxAt, FIXED + 120_000);
+  // Saved again, it is no better known; nor is a start that is not a number.
+  b.record(6, stats({ commandsTX: 2, lwr: lwrAt(2) }), NodeStatus.Alive, { fresh: false }, FIXED); // the store writes only what changed
+  b.save();
+  const twice = JSON.parse(readFileSync(path, 'utf8')) as { rateRuns: Record<string, { fb?: unknown }> };
+  assert.equal(twice.rateRuns['6'].fb, null, 'written again, as not known');
+  twice.rateRuns['6'].fb = 'yesterday';
+  writeFileSync(path, JSON.stringify(twice));
+  const c = mkStore(path);
+  c.load();
+  assert.deepEqual([c.rateRun(6)?.belowTx, c.rateRun(6)?.firstBelowTxAt], [1, null]);
+});
+
+test('a route that never carried 100k is saved and restored without the capability, and a restart in the middle of a detour forgets the route left (v0.82.2)', () => {
+  let k = 0;
+  const at = () => FIXED - 30 * TICK + (k++) * TICK;
+  const via = (repeaters: number[], protocolDataRate: number) => ({ ...lwrAt(protocolDataRate), repeaters });
+  const path = freshPath();
+  const a = mkStore(path);
+  for (const [tx, lwr] of [[0, via([6], 3)], [1, via([6], 3)], [2, via([6], 2)], [3, via([3], 2)]] as const) a.record(6, stats({ commandsTX: tx, lwr }), NodeStatus.Alive, FRESH, at());
+  assert.deepEqual([a.rateRun(6)?.routeKey, a.rateRun(6)?.sawHundred, a.rateRun(6)?.left?.run.routeKey], ['r3', false, 'r6'], 'precondition: slow on a detour');
+  a.save();
+  const b = mkStore(path);
+  b.load();
+  assert.deepEqual([b.rateRun(6)?.routeKey, b.rateRun(6)?.sawHundred, b.rateRun(6)?.left], ['r3', false, undefined]);
+});
+
+test('the rate run of a route left goes on when the node is back on it within RATE_RETURN_MS, that long included, and starts over after it (v0.82.2)', () => {
+  const m = 60_000;
+  const on6 = [reading(0, 'r6', 100), reading(10 * m, 'r6', 40), reading(12 * m, 'r6', 40)];
+  const off = reading(20 * m, 'r3', 100);
+  const away = foldAll(...on6, off)!;
+  assert.deepEqual(away, { routeKey: 'r3', sawHundred: true, belowTx: 0, firstBelowTxAt: null, lastBelowTxAt: null, rateKbps: 100, steadySince: 20 * m,
+    left: { run: { routeKey: 'r6', sawHundred: true, belowTx: 2, firstBelowTxAt: 10 * m, lastBelowTxAt: 12 * m, rateKbps: 40 }, at: 20 * m } });
+  // Slow still on its return: the third slow reading of one run.
+  const back = foldRateRun(away, reading(20 * m + RATE_RETURN_MS, 'r6', 40))!;
+  assert.deepEqual([back.sawHundred, back.belowTx, back.firstBelowTxAt, back.lastBelowTxAt], [true, 3, 10 * m, 20 * m + RATE_RETURN_MS]);
+  assert.deepEqual(back.left, { run: { routeKey: 'r3', sawHundred: true, belowTx: 0, firstBelowTxAt: null, lastBelowTxAt: null, rateKbps: 100, steadySince: 20 * m }, at: 20 * m + RATE_RETURN_MS }, 'one route is kept, and nothing is nested in it');
+  const late = foldRateRun(away, reading(20 * m + RATE_RETURN_MS + 1, 'r6', 40))!;
+  assert.deepEqual([late.sawHundred, late.belowTx, late.firstBelowTxAt], [false, 1, 20 * m + RATE_RETURN_MS + 1], 'a millisecond more: the route starts over');
+  // The time runs from the first reading off the route, however long it was silent before that.
+  for (const rate of [100, 40]) {
+    const slowRead: RateRun = foldRateRun(foldRateRun(away, reading(100 * m, 'r3', rate)), reading(20 * m + RATE_RETURN_MS + 1, 'r6', 40))!;
+    assert.equal(slowRead.sawHundred, false, `a later reading on the other route, at ${rate}k, does not renew it`);
+    const later: RateRun = foldRateRun(foldRateRun(away, reading(30 * m, 'r3', rate)), reading(40 * m, 'r6', 40))!;
+    assert.deepEqual([later.belowTx, later.firstBelowTxAt], [3, 10 * m], `nor does one at ${rate}k drop it`);
+  }
+  // At full speed on its return, it is a recovery, and the route visited is the one left last.
+  const good = foldRateRun(away, reading(30 * m, 'r6', 100))!;
+  assert.deepEqual([good.belowTx, good.firstBelowTxAt, good.left?.run.routeKey, good.left?.at], [0, 10 * m, 'r3', 30 * m]);
+  // A clock set back does not make an old run new.
+  assert.equal(foldRateRun(away, reading(20 * m - RATE_RETURN_MS, 'r6', 40))!.sawHundred, true);
+  assert.equal(foldRateRun(away, reading(20 * m - RATE_RETURN_MS - 1, 'r6', 40))!.sawHundred, false);
+});
+
+test('a return gives a route no more than it had: no capability it never showed, and one slow reading for one exchange that failed over and back (v0.82.2)', () => {
+  const m = 60_000;
+  const never = foldAll(reading(0, 'r6', 40), reading(5 * m, 'r3', 100), reading(6 * m, 'r6', 40), reading(7 * m, 'r6', 40))!;
+  assert.deepEqual([never.sawHundred, never.belowTx, never.firstBelowTxAt], [false, 3, 0]);
+  const once = foldAll(reading(0, 'direct', 100), reading(10 * m, 'direct', 40), reading(10 * m + 10_000, 'r8', 40), reading(10 * m + 20_000, 'direct', 40))!;
+  assert.deepEqual([once.belowTx, once.firstBelowTxAt, once.lastBelowTxAt], [1, 10 * m, 10 * m]);
+  const twice = foldAll(reading(0, 'r6', 100), reading(10 * m, 'r6', 40), reading(20 * m, 'r3', 40), reading(20 * m + 10_000, 'r6', 40))!;
+  assert.deepEqual([twice.belowTx, twice.lastBelowTxAt], [2, 20 * m + 10_000], 'the 30 s are those since this route\'s own reading');
+});
+
+test('only the route left last is kept, and another one inherits nothing from it (v0.82.2)', () => {
+  const m = 60_000;
+  const on6 = [reading(0, 'r6', 100), reading(10 * m, 'r6', 40), reading(12 * m, 'r6', 40)];
+  const third = foldAll(...on6, reading(20 * m, 'r3', 100), reading(21 * m, 'r8', 40))!;
+  assert.deepEqual([third.routeKey, third.sawHundred, third.belowTx, third.left?.run.routeKey], ['r8', false, 1, 'r3']);
+  const back = foldRateRun(third, reading(22 * m, 'r6', 40))!;
+  assert.deepEqual([back.sawHundred, back.belowTx], [false, 1], 'two routes on, the first is forgotten');
+  const slow = foldAll(...on6, reading(20 * m, 'r3', 40), reading(21 * m, 'r8', 40), reading(22 * m, 'r6', 40))!;
+  assert.equal(slow.sawHundred, false, 'by one that never carried 100k as well');
+  // Copies and ticks with no route in between move nothing.
+  const quiet = [reading(20 * m, 'r3', 100), reading(21 * m, 'r3', 100, { fresh: false, dTx: 0 }), reading(22 * m, null, 40)].reduce<RateRun | null>(foldRateRun, foldAll(...on6))!;
+  assert.deepEqual([quiet.routeKey, quiet.left?.run.routeKey, quiet.left?.at], ['r3', 'r6', 20 * m]);
+});
+
+test('routeKeyVia names the repeaters of a route key, whole ids only (v0.82.2)', () => {
+  assert.deepEqual(['r6', 'r3-6', 'r6-12', 'r16', 'r60', 'r1-66', 'direct'].map((k) => routeKeyVia(k, 6)), [true, true, true, false, false, false, false]);
+  for (const reps of [[6], [3, 6], []]) assert.equal(routeKeyVia(routeKeyOfLwr({ ...lwrAt(2), repeaters: reps })!, 6), reps.includes(6), 'as routeKeyOfLwr writes them');
 });
 
 /* ── v0.71.0: the routed-read subset and the stored-route failovers ────── */
