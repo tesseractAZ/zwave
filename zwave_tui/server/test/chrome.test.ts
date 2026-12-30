@@ -9,7 +9,7 @@ const view = (cols: number, rows = 24) => ({ cols, rows }) as ViewState;
 const SIZES = [40, 60, 80, 100, 120, 160, 200];
 
 function mockData(over: Partial<DataProvider> = {}): DataProvider {
-  const ctrl = { homeId: 3586281591 } as ControllerSnapshot;
+  const ctrl = { homeId: 3237998081 } as ControllerSnapshot;
   return {
     pendingIdentity: () => null, resolveIdentityDecision: () => false,
     autonomyPause: () => null, pauseAutonomy: () => ({ by: ["tui"], since: 0, reason: "" }), resumeAutonomy: () => ({ resumed: false, stillPausedBy: null }), autonomyPauseOverdue: () => false,
@@ -36,7 +36,7 @@ test('masthead / titleRule / commandBar / fieldStrip never exceed cols', () => {
   const now = 1_700_000_000_000;
   for (const cols of SIZES) {
     for (const link of ['online', 'stale', 'offline'] as const) {
-      okWidth(masthead(view(cols), { link, homeId: 3586281591, now }), cols, `masthead ${cols} ${link}`);
+      okWidth(masthead(view(cols), { link, homeId: 3237998081, now }), cols, `masthead ${cols} ${link}`);
     }
     okWidth(titleRule(view(cols), 'OVERVIEW', 'END 39 · 2 DIRECT'), cols, `titleRule ${cols}`);
     okWidth(titleRule(view(cols), 'A VERY LONG SCREEN TITLE THAT MUST CLIP', ''), cols, `titleRule-long ${cols}`);
@@ -164,7 +164,7 @@ test('the suppression chip outranks HOME and the timestamp for space', () => {
   // `lr` truncates the LEFT first but falls back to truncating the RIGHT once
   // that side alone exceeds the width — and the chip sits at the front of that
   // side, so a naive join clips the alarm mid-word.
-  const base = { link: 'online' as const, homeId: 3586281591, now: 1_700_000_000_000 };
+  const base = { link: 'online' as const, homeId: 3237998081, now: 1_700_000_000_000 };
   for (const cols of [40, 56, 72, 80, 100, 120, 200]) {
     const out = strip(masthead(view(cols), { ...base, apSuppressed: 'rebuild' }));
     assert.ok(out.length <= cols, `${cols}: overflow — "${out}"`);
@@ -174,11 +174,11 @@ test('the suppression chip outranks HOME and the timestamp for space', () => {
 });
 
 test('every masthead field is WHOLE or absent — never a clipped home id', () => {
-  const base = { link: 'online' as const, homeId: 3586281591, now: 1_700_000_000_000 };
+  const base = { link: 'online' as const, homeId: 3237998081, now: 1_700_000_000_000 };
   // A wide terminal must actually CARRY the optional fields — otherwise
   // "whole or absent" is satisfied vacuously by dropping everything.
   const wide = strip(masthead(view(200), { ...base, apSuppressed: 'storm' }));
-  assert.match(wide, /HOME 3586281591/, `wide terminals keep HOME: "${wide}"`);
+  assert.match(wide, /HOME 3237998081/, `wide terminals keep HOME: "${wide}"`);
   assert.match(wide, /\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}/, 'and the timestamp');
   assert.match(wide, /⚠ AUTO-PING STORM/, 'and the alarm');
   // And the ladder DEGRADES rather than collapsing: at 80 columns the home id
@@ -191,7 +191,7 @@ test('every masthead field is WHOLE or absent — never a clipped home id', () =
   for (const cols of [40, 56, 72, 80, 100, 120, 200]) {
     const out = strip(masthead(view(cols), { ...base, apSuppressed: 'storm' }));
     if (/HOME/.test(out)) {
-      assert.match(out, /HOME 3586281591/, `${cols}: home id clipped — "${out}"`);
+      assert.match(out, /HOME 3237998081/, `${cols}: home id clipped — "${out}"`);
     }
     // A timestamp, if present, is complete.
     const ts = /(\d{4}-\d{2}-\d{2}[^ ]*|\d{2}:\d{2}:\d{2})/.exec(out);
@@ -273,7 +273,7 @@ test('a live ROSTER is not a live FEED — the masthead says which (v0.61.0)', (
 
 test('a PAUSE chip carries its age, and survives a narrow masthead whole (v0.72.0)', () => {
   const now = 1_700_000_000_000;
-  const base = { link: 'online' as const, homeId: 3586281591, now, apSuppressed: 'paused' };
+  const base = { link: 'online' as const, homeId: 3237998081, now, apSuppressed: 'paused' };
   assert.match(strip(masthead(view(120), { ...base, pausedSince: now - 45 * 60_000 })), /⚠ AUTO-PING PAUSED 45m/);
   assert.match(strip(masthead(view(120), { ...base, pausedSince: now - 7 * 3_600_000 })), /⚠ AUTO-PING PAUSED 7h/);
   assert.match(strip(masthead(view(120), { ...base, pausedSince: now - 72 * 3_600_000 })), /⚠ AUTO-PING PAUSED 3d/);

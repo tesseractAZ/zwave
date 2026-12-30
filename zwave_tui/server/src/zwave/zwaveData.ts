@@ -861,7 +861,7 @@ const MAX_NODE_ID = 4000;
  *  Only `<home_id>-<node_id>` (optionally followed by `-…`) names a node. A
  *  SmartStart provisioning entry is also a zwave_js device, identified
  *  `provision_<DSK>`, and splitting that on '-' read the DSK's second block
- *  as a node id (v0.73.2: a provisioned thermostat became "node 40489"). */
+ *  as a node id (v0.73.2: a provisioned thermostat became "node 23456"). */
 export function nodeIdOfDevice(d: RawDevice): number | null {
   const ids = d.identifiers;
   if (!Array.isArray(ids)) return null;

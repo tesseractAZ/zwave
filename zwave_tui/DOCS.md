@@ -4818,7 +4818,7 @@ authoritative.
 
 #### Nothing is ever deleted
 
-Archives are renames: `/data/outcomes.json` → `/data/outcomes.home-3586281591.json`,
+Archives are renames: `/data/outcomes.json` → `/data/outcomes.home-3237998081.json`,
 then `.2.json`, `.3.json`. `archivePathFor` walks a counter until it finds a free
 name, so **an archive is never a rename target** and parking can only ever ADD a
 file. The tempting one-sidecar-per-home design looks equivalent until the second

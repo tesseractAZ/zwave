@@ -18,7 +18,7 @@ function node(id: number): NodeSnapshot {
   };
 }
 const nodes = [node(1), node(6), node(7)];
-const ctrl = { homeId: 3586281591 } as ControllerSnapshot;
+const ctrl = { homeId: 3237998081 } as ControllerSnapshot;
 
 type Eff = ReturnType<DataProvider['efficacyFor']>;
 function data(symptoms: Symptom[], efficacyFor: DataProvider['efficacyFor'] = () => null): DataProvider {

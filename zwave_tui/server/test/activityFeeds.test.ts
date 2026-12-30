@@ -24,7 +24,7 @@ import { createZwaveData } from '../src/zwave/zwaveData';
 import { PAUSE_ENTITY } from '../src/zwave/autonomyPause';
 import type { HaWsClient, HaEventHandler, HaSubscription } from '../src/ha/haWsClient';
 
-const HOME = 3586281591;
+const HOME = 3237998081;
 const ENTRY = 'E1';
 const SWITCH = 'switch.node_seven';
 const NOT_LOADED = 'HA WS error (not_loaded): Config entry E1 not loaded';

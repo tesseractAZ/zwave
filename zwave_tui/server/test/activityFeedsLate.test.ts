@@ -21,7 +21,7 @@ import { WebSocketServer, type WebSocket as WsSocket } from 'ws';
 import { createHaWsClient } from '../src/ha/haWsClient';
 import { createZwaveData } from '../src/zwave/zwaveData';
 
-const HOME = 3586281591;
+const HOME = 3237998081;
 const ENTRY = 'E1';
 const SWITCH = 'switch.node_seven';
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));

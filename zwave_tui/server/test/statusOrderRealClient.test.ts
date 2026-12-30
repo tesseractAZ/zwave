@@ -31,7 +31,7 @@ import { createHaWsClient, type HaWsClient } from '../src/ha/haWsClient';
 import { createZwaveData } from '../src/zwave/zwaveData';
 
 const DAY = 86_400_000;
-const HOME = 3586281591;
+const HOME = 3237998081;
 const ENTRY = 'E1';
 const sleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
 

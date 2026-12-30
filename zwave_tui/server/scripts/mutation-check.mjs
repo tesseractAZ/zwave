@@ -5497,7 +5497,7 @@ const MUTANTS = [
     repl: "      linkLive: true,",
     what: "a dropped driver link makes the watch blind" },
   // v0.73.2: a SmartStart provisioning entry (`provision_<DSK>`) was read as
-  // a node — its DSK's second block became "node 40489".
+  // a node — its DSK's second block became "node 23456".
   { id: "identifier-provision-is-a-node", file: "src/zwave/zwaveData.ts", tests: ["zwaveDataChurn"],
     find: "      const m = /^\\d+-(\\d+)(?:-|$)/.exec(id[1]);",
     repl: "      const m = /-(\\d+)(?:-|$)/.exec(id[1]);",

@@ -25,7 +25,7 @@ import type { ActionRunner, ControllerSnapshot, DataProvider, ViewState } from '
 import { mockData } from './_logHelpers';
 import { buildStates, ENTITY_DEGRADED, ENTITY_ENGINE } from '../src/haStates';
 
-const HOME_A = 3586281591;
+const HOME_A = 3237998081;
 const HOME_B = 111222333;
 
 const dir = (): string => mkdtempSync(join(tmpdir(), 'zw-hometag-'));
@@ -37,7 +37,7 @@ test('readHomeTag: absent/garbage reads null — an untagged file is adopted, no
   // install's real data and starts them fresh.
   assert.equal(readHomeTag({ v: 1 }), null, 'pre-upgrade file (no homeId)');
   assert.equal(readHomeTag({ homeId: null }), null);
-  assert.equal(readHomeTag({ homeId: '3586281591' }), null, 'string is not a tag');
+  assert.equal(readHomeTag({ homeId: '3237998081' }), null, 'string is not a tag');
   assert.equal(readHomeTag({ homeId: NaN }), null, 'NaN is not a tag');
   assert.equal(readHomeTag({ homeId: Infinity }), null);
   assert.equal(readHomeTag(null), null);

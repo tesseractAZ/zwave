@@ -235,7 +235,7 @@ test('ENGINE classifies the driver link on its STATE, never on the prose (v0.43.
   // backoff line (`${reason} — retry in Ns (attempt N)`), whose text need
   // contain none of the words a regex looks for.
   const live = plain(renderEngine(ctx(120, 30, {
-    driverWsStatus: () => 'live (schema 41, home 3586281591)', driverWsState: () => 'live',
+    driverWsStatus: () => 'live (schema 41, home 3237998081)', driverWsState: () => 'live',
   })));
   assert.match(live, /DRIVER LINK/);
   assert.match(live, /live · live \(schema 41/);
@@ -730,7 +730,7 @@ test('ENGINE says how many sleepers the missed-report watch covers, and why each
   const w = (nodeId: number, watched: boolean, reason: string | null) =>
     ({ nodeId, watched, reason, periodMs: null, source: null, silentMs: null, radioAllowance: false, severity: null }) as never;
   const out = plain(renderEngine(ctx(120, 40, {
-    driverWsStatus: () => 'live (schema 41, home 3586281591)', driverWsState: () => 'live',
+    driverWsStatus: () => 'live (schema 41, home 3237998081)', driverWsState: () => 'live',
     sleeperWatches: () => [w(60, true, null), w(61, true, null), w(63, false, 'no-declared-interval')],
   })));
   assert.match(out, /SLEEPERS {2}2 of 3 watched for a missed report/);

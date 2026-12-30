@@ -72,7 +72,7 @@ export async function mockServer(over: { minSchema?: number; maxSchema?: number;
     });
     ws.send(JSON.stringify({
       type: 'version', driverVersion: '15.25.0', serverVersion: '3.10.0',
-      homeId: over.homeId ?? 3586281591,
+      homeId: over.homeId ?? 3237998081,
       minSchemaVersion: over.minSchema ?? 0,
       maxSchemaVersion: over.maxSchema ?? 42,
     }));

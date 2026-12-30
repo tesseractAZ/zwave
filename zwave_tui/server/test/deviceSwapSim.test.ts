@@ -29,7 +29,7 @@ import type { HaWsClient, HaEventHandler, HaSubscription } from '../src/ha/haWsC
 const MIN = 60_000;
 const DAY = 86_400_000;
 const TICK = 30_000;
-const HOME = 3586281591;
+const HOME = 3237998081;
 /** The home id of a controller that replaced this network's. */
 const HOME_K = 4012345678;
 const P1 = '634:20548:13';
