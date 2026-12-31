@@ -1,4 +1,4 @@
-import type { SleeperWatch } from '../src/zwave/missedReport';
+import { sleeperWatch, latchWatch, type Declared, type SleeperWatch, type WatchLatch } from '../src/zwave/missedReport';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { detectSymptoms, heldSymptoms, windowTimeoutRate, rttRestartResidue, rttFoldResidue, rttYardstick, unmeasuredProbeAnswer, RTT_SEED_MAX_MS, RTT_CEILING_MS, RTT_HOLD_MARGIN_MS, PROBE_ANSWER_SPAN_MS, WINDOW_MS, DWELL_MS, NODE_DOWN_START_DWELL_MS, NODE_DOWN_START_WINDOW_MS, SHARED_FAULT_MS, forgetNode, sharedFaultCarry, seedSharedFaults, type DetectInput, type Symptom, type SymptomState } from '../src/zwave/symptoms';
@@ -3315,6 +3315,105 @@ test('missed-report: a sleeper past its declared interval fires after the dwell,
   assert.equal(detectSymptoms(inp(T + 7 * MIN), state).find((s) => s.kind === 'missed-report')?.severity, 'warn');
   sev = null;
   assert.equal(detectSymptoms(inp(T + 8 * MIN), state).filter((s) => s.kind === 'missed-report').length, 0, 'a report clears it at once');
+});
+
+/** A sleeping node (61) last heard 100 minutes before T, with an hourly
+ *  heartbeat, judged through the real watch and its latch (v0.82.3). */
+function silentSleeper(driverStarts?: { from: number; to: number }[]) {
+  const state: SymptomState = new Map();
+  const handed: [string, string][] = [];
+  let latch: WatchLatch | undefined;
+  const at = (m: number, o: { status?: NodeStatus; linkLive?: boolean; declared?: Declared; seen?: number } = {}): Symptom[] => {
+    const now = T + m * MIN;
+    const n = node(61, { isListening: false, status: o.status ?? NodeStatus.Asleep, stats: { lastSeen: o.seen ?? T - 100 * MIN } as never });
+    return detectSymptoms(input({
+      now, nodes: [node(1), n], recent: new Map(), handed, ...(driverStarts ? { driverStarts } : {}),
+      sleeperWatch: (x) => {
+        const w = sleeperWatch({ node: x, declared: o.declared ?? { ms: 60 * MIN, source: 'heartbeat' }, linkLive: o.linkLive ?? true, lastRfOnAt: null, rfWatchSince: T - 48 * 60 * MIN, now });
+        if (w == null) return null;
+        const l = latchWatch(w, x.stats?.lastSeen ?? null, latch);
+        latch = l.next;
+        return l.w;
+      },
+    }), state).filter((s) => s.nodeId === 61);
+  };
+  return { state, handed, at };
+}
+
+test('missed-report: one SHOWN goes on while the driver link is down or a restarted driver has not read the node, and ends on a report (v0.82.3)', () => {
+  // A Z-Wave JS update ended the link: the Log said "missed-report cleared"
+  // though nothing had been heard from the device.
+  const r = silentSleeper();
+  let out: Symptom[] = [];
+  for (let m = 0; m <= 6; m++) out = r.at(m);
+  assert.deepEqual(out.map((s) => [s.kind, s.severity, s.sinceMs]), [['missed-report', 'watch', T]], 'fixture guard: shown');
+  assert.equal(out[0].evidence.length, 2, 'watched: no word about a check');
+  assert.doesNotMatch(out[0].narrative, /cannot be checked/);
+  for (const [m, o, why] of [
+    [7, { linkLive: false }, 'the driver link is down'],
+    [8, { declared: { reason: 'no-declared-interval' } }, 'the driver has not read the device\'s values yet'],
+  ] as [number, Parameters<typeof r.at>[1], string][]) {
+    out = r.at(m, o);
+    assert.deepEqual(out.map((s) => [s.kind, s.severity, s.sinceMs]), [['missed-report', 'watch', T]], why);
+    assert.deepEqual(out[0].evidence, [{ label: 'last heard', value: `${100 + m} min ago` }, { label: 'declared', value: 'heartbeat interval 60 min' }, { label: 'checked now', value: `no, ${why}` }]);
+    assert.match(out[0].narrative, new RegExp(`has not been heard from in ${100 + m} min\\. It cannot be checked now \\(${why}\\), and nothing has shown that it is back\\.`));
+  }
+  assert.equal(r.at(9)[0]?.sinceMs, T, 'watched again: the same one');
+  assert.deepEqual(r.at(10, { linkLive: false, seen: T + 9 * MIN }), [], 'heard through Home Assistant while the link is down: over');
+  assert.deepEqual(r.handed, []);
+
+  const arming = silentSleeper();
+  for (let m = 0; m <= 4; m++) assert.deepEqual(arming.at(m), []);
+  assert.deepEqual(arming.at(5, { linkLive: false }), [], 'not shown yet: a blind reading does not mature it');
+  assert.equal(arming.state.has('61:missed-report'), false);
+  const edge = silentSleeper();
+  for (let m = 0; m <= 5; m++) edge.at(m);
+  assert.equal(edge.at(6, { linkLive: false }).length, 1, 'shown at exactly its dwell: held at the next tick');
+  const off = silentSleeper();
+  for (let m = 0; m <= 6; m++) off.at(m);
+  assert.deepEqual(off.at(7, { declared: { reason: 'interval-disabled' } }), [], 'an interval switched off expects no report');
+});
+
+test('missed-report: one SHOWN is held while its node reads Dead and handed to node-down on the tick that is raised, 90 minutes on after a driver start — never both, never neither (v0.82.3)', () => {
+  // The sleeper a restarted driver found Dead had no card for node-down's 90
+  // minutes, though it had been shown until the restart.
+  for (const [starts, raisedAt] of [[undefined, 12], [[{ from: T + 6.5 * MIN, to: T + 6.9 * MIN }], 97]] as [{ from: number; to: number }[] | undefined, number][]) {
+    const r = silentSleeper(starts);
+    for (let m = 0; m <= 6; m++) r.at(m);
+    let out: Symptom[] = [];
+    for (let m = 7; m < raisedAt; m++) {
+      out = r.at(m, { status: NodeStatus.Dead });
+      assert.deepEqual(out.map((s) => [s.kind, s.sinceMs]), [['missed-report', T]], `T+${m}: still shown while node-down arms`);
+    }
+    const silentMin = 99 + raisedAt;
+    assert.equal(out[0].narrative, `Node 61 is now marked Dead by the driver — a transmission to it failed. It is a sleeping device that declares a heartbeat interval of 60 min and has not been heard from in ${silentMin} min.`);
+    assert.deepEqual(out[0].evidence, [{ label: 'last heard', value: `${silentMin} min ago` }, { label: 'declared', value: 'heartbeat interval 60 min' }, { label: 'driver status', value: 'Dead' }]);
+    assert.deepEqual(r.handed, [], 'nothing handed over yet');
+    out = r.at(raisedAt, { status: NodeStatus.Dead });
+    assert.deepEqual(out.map((s) => [s.kind, s.sinceMs, s.problemSinceMs]), [['node-down', T + 7 * MIN, T]], 'dated from the missed report');
+    assert.deepEqual(r.handed, [['61:missed-report', 'node-down']]);
+    assert.equal(r.state.has('61:missed-report'), false);
+    assert.deepEqual(r.at(raisedAt + 1, { status: NodeStatus.Dead }).map((s) => s.kind), ['node-down']);
+    for (let m = 2; m <= 9; m++) {
+      assert.deepEqual(r.at(raisedAt + m, { status: NodeStatus.Unknown }).map((s) => s.kind), ['node-down'], 'nor beside a raised node-down that an Unknown reading keeps');
+    }
+    assert.equal(r.handed.length, 1, 'handed over once');
+  }
+});
+
+test('node-down says how the device comes back: a ping for a mains node, its own report for one that saves a battery (v0.82.3)', () => {
+  for (const [over, battery] of [
+    [{ isListening: true }, false],
+    [{ isListening: null }, false],
+    [{ isListening: false }, true],
+    [{ isListening: true, battery: { level: 40, isLow: false } }, true],
+  ] as [Partial<NodeSnapshot>, boolean][]) {
+    const state: SymptomState = new Map();
+    const out = settle((now) => input({ now, nodes: [node(1), node(9, { status: NodeStatus.Dead, ...over })], recent: new Map() }), state, T, 6);
+    const text = out.find((s) => s.kind === 'node-down')!.narrative;
+    assert.equal(/A ping often revives a node/.test(text), !battery, JSON.stringify(over));
+    assert.equal(/does not ping it: a report from the device itself returns it to Alive\.$/.test(text), battery, JSON.stringify(over));
+  }
 });
 
 test('repeated-frames: a node repeating its frames fires after the dwell, never on a Dead node (v0.74.0)', () => {

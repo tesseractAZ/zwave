@@ -55,6 +55,7 @@
 
 import WebSocket from 'ws';
 import type { LogSink } from '../logger';
+import { parseControllerStatus, type CtrlStatus } from './controllerStatus';
 import { findDeclared, declaredFrom, type Declared, type DeclaredRef, type DumpValue } from './missedReport';
 
 /** The ONLY commands this client may ever send. Frozen — see header. */
@@ -84,6 +85,9 @@ export type BgRssiChannels = (number | null)[];
 export interface DriverWsCallbacks {
   /** Controller background RSSI update (channels 0..3, nulls for absent). */
   onBgRssi?: (channels: BgRssiChannels, at: number) => void;
+  /** The driver's status for its controller, from the state dump and then each
+   *  change (v0.82.3): jammed, unresponsive or ready again. */
+  onControllerStatus?: (status: CtrlStatus, at: number) => void;
   /** A node's driver-side lastSeen advanced (epoch ms). */
   onNodeLastSeen?: (nodeId: number, lastSeen: number) => void;
   /** Node capability flags from the state dump (listening / FLiRS). */
@@ -1048,6 +1052,8 @@ export function createDriverWsClient(opts: DriverWsClientOptions): DriverWsClien
     const ctrlStats = ctrl?.statistics as Record<string, unknown> | undefined;
     const bg = parseBgRssi(ctrlStats?.backgroundRSSI);
     if (bg) cb.onBgRssi?.(bg, Date.now());
+    const status = parseControllerStatus(ctrl?.status);
+    if (status != null) cb.onControllerStatus?.(status, Date.now());
     // Nodes: capability flags + initial lastSeen.
     const nodes = Array.isArray(s.nodes) ? s.nodes : [];
     let flagged = 0;
@@ -1216,6 +1222,11 @@ export function createDriverWsClient(opts: DriverWsClientOptions): DriverWsClien
       const stats = ev.statistics as Record<string, unknown> | undefined;
       const bg = parseBgRssi(stats?.backgroundRSSI);
       if (bg) cb.onBgRssi?.(bg, Date.now());
+      return;
+    }
+    if (ev.source === 'controller' && ev.event === 'status changed') {
+      const status = parseControllerStatus(ev.status);
+      if (status != null) cb.onControllerStatus?.(status, Date.now());
       return;
     }
     if (ev.source === 'node' && ev.event === 'statistics updated') {

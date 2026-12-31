@@ -580,7 +580,7 @@ test('/api/health waits for the publisher\'s gate: before the engine has run, de
   const after = healthConclusions(d, 1e12, bo);
   assert.equal(after.conclusionsReady, true);
   assert.equal(after.degraded, true);
-  assert.equal(after.degradedReason, '1 critical symptom(s)');
+  assert.equal(after.degradedReason, '1 critical symptom(s) (node 7)');
   assert.deepEqual(Object.keys(after.engine).sort(), buildStates(d, 1e12, bo).map((s) => s.entity.split('.')[1]).sort());
   assert.equal(after.engine.zwave_tui_degraded!.state, 'on');
   syms = [];
@@ -635,10 +635,20 @@ test('a node-down the engine holds is left out of the degraded alarm and its rea
   for (const [label, over] of [['held: none', { nodeDownHeld: () => [] }], ['no hold reported', {}]] as const) {
     const d2 = data({ symptoms: () => [nodeDown()], ...over });
     assert.equal(by(buildStates(d2), ENTITY_DEGRADED).state, 'on', label);
-    assert.equal(by(buildStates(d2), ENTITY_DEGRADED).attrs.reason, '1 critical symptom(s)', label);
+    assert.equal(by(buildStates(d2), ENTITY_DEGRADED).attrs.reason, '1 critical symptom(s) (node 6)', label);
     assert.deepEqual(by(buildStates(d2), ENTITY_DEGRADED).attrs.node_down_held, [], label);
     assert.equal(healthConclusions(d2, 1e12, bo).degraded, true, `${label}: /api/health agrees`);
   }
+});
+
+test('the alarm\'s reason names the nodes behind its count: each once, in order, at most eight, none for the whole mesh, none held (v0.82.3)', () => {
+  const reason = (over: Partial<DataProvider>) => by(buildStates(data(over)), ENTITY_DEGRADED).attrs.reason;
+  const crit = (nodeId: number | null, kind = 'dead-flap') => sym({ kind: kind as never, nodeId, severity: 'crit' as never });
+  assert.equal(reason({ symptoms: () => [crit(12), crit(7), crit(12, 'node-down'), sym({ nodeId: 3 })] }), '3 critical symptom(s) (nodes 7, 12)', 'node 3 is only a warning');
+  assert.equal(reason({ symptoms: () => [crit(null, 'controller-degraded')] }), '1 critical symptom(s)');
+  assert.equal(reason({ symptoms: () => [nodeDown(6), crit(9)], nodeDownHeld: () => [6] }), '1 critical symptom(s) (node 9)', 'the held one is not counted and not named');
+  assert.equal(reason({ symptoms: () => Array.from({ length: 10 }, (_, i) => crit(20 - i)) }), '10 critical symptom(s) (nodes 11, 12, 13, 14, 15, 16, 17, 18 and 2 more)');
+  assert.equal(reason({ symptoms: () => Array.from({ length: 8 }, (_, i) => crit(11 + i)) }), '8 critical symptom(s) (nodes 11, 12, 13, 14, 15, 16, 17, 18)');
 });
 
 test('the hold is node-down\'s alone: another critical kind on the same node raises the alarm, the reason counts only what is not held, and a held id with no node-down holds nothing (v0.80.1)', () => {
@@ -648,10 +658,10 @@ test('the hold is node-down\'s alone: another critical kind on the same node rai
   });
   const s = buildStates(d);
   assert.equal(by(s, ENTITY_DEGRADED).state, 'on');
-  assert.equal(by(s, ENTITY_DEGRADED).attrs.reason, '1 critical symptom(s)', 'the dead-flap, not the held node-down');
+  assert.equal(by(s, ENTITY_DEGRADED).attrs.reason, '1 critical symptom(s) (node 6)', 'the dead-flap, not the held node-down');
   assert.equal(by(s, SYMPTOMS).attrs.critical, 2, 'the symptom count keeps both');
   assert.deepEqual(by(s, ENTITY_DEGRADED).attrs.node_down_held, [6]);
-  assert.equal(healthConclusions(d, 1e12, { writeActions: false, startedAt: 0 }).degradedReason, '1 critical symptom(s)', '/api/health agrees');
+  assert.equal(healthConclusions(d, 1e12, { writeActions: false, startedAt: 0 }).degradedReason, '1 critical symptom(s) (node 6)', '/api/health agrees');
   const gone = buildStates(data({ symptoms: () => [nodeDown(9)], nodeDownHeld: () => [6] }));
   assert.equal(by(gone, ENTITY_DEGRADED).state, 'on', 'node 9\'s node-down is not node 6\'s');
   assert.deepEqual(by(gone, ENTITY_DEGRADED).attrs.node_down_held, []);

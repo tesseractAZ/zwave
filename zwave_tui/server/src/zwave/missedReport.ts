@@ -30,6 +30,10 @@
  * driver's log stream (where a radio-off shows) was not watched — is given one
  * more interval before it counts.
  *
+ * A severity once raised is HELD while the node cannot be watched (v0.82.3):
+ * the link to the driver is down, a restarted driver has not read the node's
+ * values yet, or the node is Dead. None of these is a report, so none ends it.
+ *
  * PURE: the caller supplies the clock and the observations.
  */
 
@@ -137,6 +141,8 @@ export interface SleeperWatch {
   /** One more interval was allowed for a radio-off inside the silence. */
   radioAllowance: boolean;
   severity: 'watch' | 'warn' | null;
+  /** Not watched now, and what the watch last raised goes on (v0.82.3). */
+  held?: WatchLatch;
 }
 
 export interface WatchInput {
@@ -153,7 +159,7 @@ export interface WatchInput {
 }
 
 /** What the watch last raised for a node, held until it reports again. */
-export interface WatchLatch { seen: number; periodMs: number; severity: 'watch' | 'warn' }
+export interface WatchLatch { seen: number; periodMs: number; source: SleeperWatch['source']; severity: 'watch' | 'warn' }
 
 const RANK = { watch: 1, warn: 2 } as const;
 
@@ -163,13 +169,19 @@ const RANK = { watch: 1, warn: 2 } as const;
  *  crossed cannot explain the miss that crossed it, yet it widened the
  *  threshold and cleared the symptom — logged "cleared" with no report. The
  *  same happened when the log stream went dark or reconnected. A blind or
- *  Dead reading leaves the latch as it is. */
+ *  Dead reading leaves the latch as it is, and passes it on as `held`
+ *  (v0.82.3): reported as no severity at all, it ended the symptom. Only being
+ *  heard, or an interval switched off, ends a silence; a declaration cannot
+ *  change without the device being heard. */
 export function latchWatch(w: SleeperWatch, seen: number | null, prev: WatchLatch | undefined): { w: SleeperWatch; next: WatchLatch | undefined } {
-  if (!w.watched) return { w, next: prev };
+  if (!w.watched) {
+    const goesOn = prev != null && w.reason !== 'interval-disabled' && (seen == null || seen <= prev.seen);
+    return { w: goesOn ? { ...w, held: prev } : w, next: prev };
+  }
   if (seen == null || w.periodMs == null) return { w, next: undefined };
   const same = prev != null && prev.seen === seen && prev.periodMs === w.periodMs;
   const held = same && prev != null && (w.severity == null || RANK[prev.severity] > RANK[w.severity]) ? prev.severity : w.severity;
-  return { w: held === w.severity ? w : { ...w, severity: held }, next: held == null ? undefined : { seen, periodMs: w.periodMs, severity: held } };
+  return { w: held === w.severity ? w : { ...w, severity: held }, next: held == null ? undefined : { seen, periodMs: w.periodMs, source: w.source, severity: held } };
 }
 
 /** A sleeping node's watch status, or null for a node that does not sleep. */

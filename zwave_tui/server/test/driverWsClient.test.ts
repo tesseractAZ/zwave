@@ -62,6 +62,22 @@ function collect() {
 
 /* ── Handshake + state dump ──────────────────────────────────────────────── */
 
+test('the controller\'s status comes from the dump, then from each change; a value that is no status is ignored (v0.82.3)', async () => {
+  const srv = await mockServer({ controllerStatus: 2 });
+  const seen: string[] = [];
+  const c = createDriverWsClient({ url: srv.url, callbacks: { onControllerStatus: (s) => seen.push(s) } });
+  c.start();
+  try {
+    await waitFor(() => seen.length >= 1);
+    for (const status of [0, 7, '2', null, 1, 2]) srv.push({ source: 'controller', event: 'status changed', status });
+    srv.push({ source: 'node', event: 'status changed', nodeId: 6, status: 0 });
+    srv.push({ source: 'controller', event: 'status changed', status: 0 });
+    await waitFor(() => seen.length >= 5);
+    await sleep(100);
+    assert.deepEqual(seen, ['jammed', 'ready', 'unresponsive', 'jammed', 'ready']);
+  } finally { c.stop(); await srv.close(); }
+});
+
 test('a sleeper\'s declared report interval comes from the dump, then from value events for that value alone (v0.73.0)', async () => {
   const srv = await mockServer();
   const declared: [number, unknown][] = [];

@@ -280,6 +280,26 @@ test('the quiet-node ping card says the node is not marked Dead, never that no t
   assert.match(ping!.rationale, /^The node hasn’t communicated in a while, yet it is not marked Dead — silence is not proof of failure\./);
 });
 
+test('node-down on a battery device leads with what can be done, not with a ping the gate withholds, and every node-down says how to end one for a device that is gone (v0.82.3)', () => {
+  for (const ctx of [ON, OFF]) {
+    for (const over of [{ isListening: false }, { battery: { level: 40, isLow: false } }] as Partial<NodeSnapshot>[]) {
+      const p = planFor(sym('node-down', { nodeId: 7, severity: 'crit' }), node(7, { status: NodeStatus.Dead, ...over }), ctx);
+      assert.equal(p.headline, 'Battery device is DOWN — the driver proved it, check it in person');
+      assert.ok(p.headline.length <= 74, 'whole in REMEDY\'s head row at 80 columns');
+      assert.deepEqual(p.candidates.map((c) => [c.title, c.cost, c.blocked]), [
+        ['Check the battery, then trigger the device to make it report', 'physical', null],
+        ['Check its range if a fresh battery does not help', 'physical', null],
+        ['No longer installed? Remove it from the network', 'destructive', null],
+      ]);
+      assert.ok(p.candidates.every((c) => c.action == null), 'nothing the add-on would send');
+    }
+    const mains = planFor(sym('node-down', { nodeId: 7, severity: 'crit' }), node(7, { status: NodeStatus.Dead }), ctx);
+    assert.match(mains.headline, /a ping often revives it$/);
+    assert.deepEqual(mains.candidates.map((c) => c.action), ['ping', null, null]);
+    assert.equal(mains.candidates[2].title, 'No longer installed? Remove it from the network');
+  }
+});
+
 test('the quiet-node card on a node that now reads Dead is node-down\'s card in waiting: the Dead headline, a safe ping, the physical step, no silence-is-benign line (v0.82.0 review)', () => {
   // A shown quiet-node stays shown while node-down arms on its node. The card
   // had kept the quiet headline, priced the ping `caution` with a warning that

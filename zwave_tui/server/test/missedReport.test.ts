@@ -100,7 +100,7 @@ test('a raised severity holds until the node reports, whatever widens the thresh
   const watch = sleeperWatch(inp({ node: silent(1.6 * P) }))!;
   assert.equal(watch.severity, 'watch');
   let l = latchWatch(watch, seen, undefined);
-  assert.deepEqual(l.next, { seen, periodMs: P, severity: 'watch' });
+  assert.deepEqual(l.next, { seen, periodMs: P, source: 'heartbeat', severity: 'watch' });
   // The nightly radio-off comes back on after the watch fired: unlatched, it
   // would widen the threshold and clear the symptom with no report.
   const widened = sleeperWatch(inp({ node: silent(1.6 * P), lastRfOnAt: NOW - 1 }))!;
@@ -117,4 +117,28 @@ test('a raised severity holds until the node reports, whatever widens the thresh
   const blind = latchWatch({ ...widened, watched: false, reason: 'link-not-live', severity: null }, seen, warn.next);
   assert.equal(blind.w.severity, null);
   assert.deepEqual(blind.next, warn.next);
+});
+
+test('what was raised is passed on while the node cannot be watched, until it is heard or its interval is off (v0.82.3)', () => {
+  const seen = NOW - 3 * P;
+  const raised = latchWatch(sleeperWatch(inp({ node: silent(3 * P) }))!, seen, undefined);
+  assert.equal(raised.w.held, undefined, 'watched: nothing is held');
+  const latch = { seen, periodMs: P, source: 'heartbeat' as const, severity: 'warn' as const };
+  assert.deepEqual(raised.next, latch);
+  const dead = node({ status: NodeStatus.Dead, stats: { lastSeen: seen } } as Partial<NodeSnapshot>);
+  const blind = (over: Partial<WatchInput>, at: number | null = seen) => latchWatch(sleeperWatch(inp({ node: silent(3 * P), ...over }))!, at, raised.next);
+  for (const [reason, over] of [
+    ['link-not-live', { linkLive: false }],
+    ['dead', { node: dead }],
+    ['no-declared-interval', { declared: { reason: 'no-declared-interval' } }],
+    ['unit-unknown', { declared: { reason: 'unit-unknown' } }],
+  ] as [string, Partial<WatchInput>][]) {
+    const b = blind(over);
+    assert.deepEqual([b.w.reason, b.w.severity, b.w.held], [reason, null, latch], reason);
+    assert.deepEqual(b.next, latch, `${reason}: and kept`);
+    assert.equal(blind(over, seen + 1).w.held, undefined, `${reason}: heard since, so the silence is over`);
+    assert.deepEqual(blind(over, null).w.held, latch, `${reason}: no time at all is no report`);
+  }
+  assert.equal(blind({ declared: { reason: 'interval-disabled' } }).w.held, undefined, 'an interval switched off expects no report');
+  assert.equal(latchWatch(sleeperWatch(inp({ linkLive: false }))!, seen, undefined).w.held, undefined, 'nothing was raised, so nothing goes on');
 });
