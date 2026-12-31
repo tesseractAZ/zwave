@@ -2662,6 +2662,36 @@ test('a sleeper\'s declared interval crosses the production hop into the missed-
   }
 });
 
+test('a jam the driver reports is a line in the add-on log and on the Log screen; a second one soon after is counted and told at shutdown (v0.82.3)', async () => {
+  const srv = await mockServer();
+  const lines: string[] = [];
+  const dir = mkdtempSync(join(tmpdir(), 'zwtui-jam-'));
+  const zd = await bootedZwaveData(fakeHa(), { refreshMs: 60, evidenceSampleMs: 60, evidencePath: join(dir, 'evidence.json'), driverWsUrl: srv.url, log: (m: string) => lines.push(m) });
+  const said = () => lines.filter((l) => l.startsWith('controller: '));
+  const jam = () => { for (const status of [2, 0]) srv.push({ source: 'controller', event: 'status changed', status }); };
+  try {
+    await waitFor(() => lines.some((l) => /state dump processed/.test(l)), 6000);
+    assert.deepEqual(said(), [], 'a controller that is ready is no news');
+    jam();
+    await waitFor(() => said().length === 1, 6000);
+    assert.match(said()[0], /^controller: radio channel jammed for \d+\.\d s from \d\d:\d\d:\d\dZ$/);
+    const shown = zd.events().filter((e) => e.kind === 'system' && e.text.startsWith('controller: '));
+    assert.deepEqual(shown.map((e) => [e.source, e.severity, e.nodeId, e.text]), [['net', 'warn', null, said()[0]]]);
+    jam();
+    const log = (zd as unknown as { ctrlStatus: { open: { at: number } | null; spoken: Map<string, { held: { n: number } | null }> } }).ctrlStatus;
+    await waitFor(() => log.spoken.get('jammed')?.held?.n === 1, 6000);
+    assert.equal(said().length, 1, 'counted, not told');
+    // One that goes on is told on an evidence tick, not only at its end.
+    srv.push({ source: 'controller', event: 'status changed', status: 1 });
+    await waitFor(() => log.open != null, 6000);
+    log.open!.at -= 15_000;
+    await waitFor(() => said().length === 2, 6000);
+    assert.match(said()[1], /^controller: not responding since \d\d:\d\d:\d\dZ, 15\.\d s so far$/);
+  } finally { zd.stop(); await srv.close(); rmSync(dir, { recursive: true, force: true }); }
+  assert.match(said()[2] ?? '', /^controller: radio channel jammed 1 more time from \d\d:\d\d:\d\dZ, \d+\.\d s at the longest$/, 'told at shutdown');
+  assert.equal(said().length, 3);
+});
+
 test('a config-entry reload anchors the driver-restart burst window even with the driver-WS dark (v0.65.0 review)', async () => {
   // `driverReconnectedAt()` used to read ONLY the driver-WS version handshake.
   // A driver restart is the event most likely to take that link down, and in
@@ -6299,7 +6329,7 @@ const blinkScreen = (r: Awaited<ReturnType<typeof blinkRig>>, screen: 'remedy' |
 };
 
 /** Node 7 Dead from minute 6, its three pings unanswered, given up at 59. */
-const GAVE_UP = { degraded: 'on', reason: '1 node(s) need a human', held: [], summons: '1', summonsIds: [7], attempts: 3, gaveUp: true, deadSinceMin: 6 };
+const GAVE_UP = { degraded: 'on', reason: '1 node(s) need a human (node 7)', held: [], summons: '1', summonsIds: [7], attempts: 3, gaveUp: true, deadSinceMin: 6 };
 /** What every surface reads once auto-ping holds nothing for node 7 and no symptom of it is raised. */
 const FORGOTTEN = { degraded: 'off', reason: 'none', held: [], summons: '0', summonsIds: [], attempts: 0, gaveUp: false, deadSinceMin: null };
 /** Three ladder misses, the first at info and the rest at warn. */
@@ -6325,7 +6355,7 @@ for (const blink of [1, 4]) {
     try {
       r.setPaused(true);
       for (let m = 0; m < 12; m++) await r.step(m, m < 6 ? 'alive' : 'dead');
-      assert.deepEqual(r.read(), { degraded: 'on', reason: '1 critical symptom(s)', held: [], summons: '0', summonsIds: [], attempts: 0, gaveUp: false, deadSinceMin: 6 },
+      assert.deepEqual(r.read(), { degraded: 'on', reason: '1 critical symptom(s) (node 7)', held: [], summons: '0', summonsIds: [], attempts: 0, gaveUp: false, deadSinceMin: 6 },
         'raised while paused: counted');
       r.setPaused(false);
       await r.step(12, 'dead');
@@ -6339,7 +6369,7 @@ for (const blink of [1, 4]) {
       // auto-ping's episode is the one from minute 6.
       for (let m = 13 + blink; m <= 30; m++) {
         const v = await r.step(m, 'dead');
-        assert.deepEqual([v.degraded, v.reason, v.held, v.deadSinceMin], ['on', '1 critical symptom(s)', [], 6], `minute ${m}`);
+        assert.deepEqual([v.degraded, v.reason, v.held, v.deadSinceMin], ['on', '1 critical symptom(s) (node 7)', [], 6], `minute ${m}`);
       }
       assert.deepEqual(r.pings(), ['1', '2'], 'one ladder, from minute 6');
     } finally { r.done(); }
@@ -7188,6 +7218,37 @@ test('through the real engine pass: while a cluster is held with its head off th
       assert.deepEqual(own(), ['4@8', '5@8'], `10 ${away ? 'away' : 'present'}: 4 and 5 open their own episodes`);
     } finally { r.done(); }
   }
+});
+
+test('through the real engine pass: a shown missed-report outlasts a driver restart and a Dead reading, then is handed to node-down — never logged cleared (v0.82.3)', async () => {
+  // Seen on a live mesh: "missed-report cleared" as a Z-Wave JS update ended
+  // the driver link, and no warning for the 90 minutes until node-down.
+  const r = await supersedeRig();
+  try {
+    let link = 'live';
+    const z = r.zd as unknown as { driverWs: unknown; driverDeclared: Map<number, unknown> };
+    z.driverWs = new Proxy({ state: () => link, rfWatchSince: () => r.T0 - 48 * 3_600_000, stop: () => {} } as Record<string, unknown>, { get: (o, k) => o[k as string] ?? (() => null) });
+    z.driverDeclared.set(7, { ms: 3_600_000, source: 'heartbeat' });
+    const set = (status: NodeStatus) => { r.roster.set(7, { ...r.roster.get(7)!, isListening: false, status, stats: r.link([], r.T0 - 160 * 60_000) } as NodeSnapshot); };
+    set(NodeStatus.Asleep);
+    for (let m = 0; m <= 6; m++) r.tick(m);
+    assert.deepEqual(r.lines(), ['7 onset missed-report'], 'fixture guard: raised');
+    link = 'connecting';
+    r.tick(7);
+    link = 'live';
+    set(NodeStatus.Dead);
+    for (let m = 8; m <= 12; m++) {
+      r.tick(m);
+      assert.equal(r.haState(), '1 missed-report', `T0+${m}: still counted while node-down arms`);
+    }
+    assert.deepEqual(r.lines(), ['7 onset missed-report'], 'nothing logged by the restart or the Dead reading');
+    r.tick(13);
+    assert.deepEqual(r.lines(), ['7 onset missed-report', '7 onset node-down', '7 missed-report handed to node-down — the problem did not end']);
+    assert.equal(r.haState(), '1 node-down');
+    // An hour of the PROBLEM, not of the node-down: the hour runs from the missed report.
+    r.tick(61);
+    assert.equal(r.rec(61), 'physical | node-down | Battery device is DOWN — the driver proved it, check it in person | Check the battery, then trigger the device to make it report | physical | since 0');
+  } finally { r.done(); }
 });
 
 test('through the real engine pass: a shown quiet-node whose node reads Dead stays shown while node-down arms, then is handed to node-down — never logged cleared, and the symptom count never reads 0 (v0.82.0 review)', async () => {

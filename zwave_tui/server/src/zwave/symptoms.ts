@@ -132,8 +132,9 @@ export interface Symptom {
    *  with its episode open, so the engine passes the card to the episode
    *  lifecycle as held: it keeps an open episode alive and opens none. */
   heldUnder?: string;
-  /** A node-down that a shown quiet-node was handed to (v0.82.0 review): when
-   *  the problem began, the earlier of that quiet-node's start and node-down's
+  /** A node-down that a shown quiet-node, or missed-report (v0.82.3), was
+   *  handed to (v0.82.0 review): when the problem began, the earlier of that
+   *  symptom's start and node-down's
    *  own (a node-down armed before an Unknown spell the quiet-node matured in
    *  began first). HA's recommendation measures its persistence from it;
    *  `sinceMs` stays node-down's own dwell start. */
@@ -1076,14 +1077,20 @@ export function detectSymptoms(input: DetectInput, state: SymptomState): Symptom
       }
     }
 
+    // A Dead node is node-down's, below. A symptom already SHOWN on it is
+    // held, still shown, while node-down arms, then handed to it: a mains
+    // node's quiet-node (v0.82.0 review), a sleeping node's missed-report
+    // (v0.82.3). A node is one or the other, so one slot serves both.
+    const dead = node.status === NS.Dead;
+    const downRaised = state.get(key(id, 'node-down'))?.latched === true;
+    let toDown: { key: string; sym: Symptom } | null = null;
+
     // quiet-node — heard from far past the sweep's cadence (v0.38). The sweep
     // asks every listening node every staleMs and an answered probe refreshes
     // lastSeen, so silence this long means probes are not landing — yet the
     // driver has not marked it Dead, because Dead is set only on a failed
     // transmission it actually attempted. With no sweep the bar is the
     // QUIET_MS floor alone.
-    // A shown quiet-node whose node now reads Dead, waiting for node-down.
-    let quietToDown: { key: string; sym: Symptom } | null = null;
     {
       const seen = node.stats?.lastSeen ?? null;
       const qk = key(id, 'quiet-node');
@@ -1097,9 +1104,7 @@ export function detectSymptoms(input: DetectInput, state: SymptomState): Symptom
       // Nor while node-down stays raised on the node through an Unknown
       // reading (`latched`, v0.79.3): two cards for one fault again, and the
       // next Dead reading would hand it over a second time (v0.82.0 review).
-      const dead = node.status === NS.Dead;
       const shownQuiet = qe != null && qe.lastSeen - qe.since >= DWELL_MS;
-      const downRaised = state.get(key(id, 'node-down'))?.latched === true;
       const eligible = node.isListening === true && !downRaised && (!dead || shownQuiet);
       // A node with NO lastSeen at all is not evidence of silence: it may
       // simply never have been heard from since a restart cleared the roster.
@@ -1124,7 +1129,7 @@ export function detectSymptoms(input: DetectInput, state: SymptomState): Symptom
             ? `${node.name} is now marked Dead by the driver — a transmission to it failed. It is a mains node that has not been heard from in ${silentH}h${sweep}.`
             : `${node.name} is a mains node that has not been heard from in ${silentH}h${sweep}. The driver has not marked it Dead, because it does so only when a transmission it attempted fails. Silence this long on a device that never sleeps is the earlier signal.`,
         };
-        if (dead) quietToDown = { key: qk, sym };
+        if (dead) toDown = { key: qk, sym };
         else out.push(sym);
       }
     }
@@ -1134,23 +1139,44 @@ export function detectSymptoms(input: DetectInput, state: SymptomState): Symptom
     // dwells it and words it.
     {
       const w = input.sleeperWatch(node);
-      const b = w != null && w.severity != null;
-      const since = dwell(state, key(id, 'missed-report'), b, now);
-      if (since != null && w != null && w.severity != null && w.periodMs != null && w.silentMs != null) {
+      const mk = key(id, 'missed-report');
+      const me = state.get(mk);
+      // One already SHOWN goes on while the watch cannot judge its node
+      // (`held`, v0.82.3): the driver link is down, a restarted driver has not
+      // read the node's values yet, or the node reads Dead and node-down has
+      // not been raised. Each was taken for its end: the Log said "cleared"
+      // with nothing heard, and a sleeper found Dead at a driver start then
+      // had no card for node-down's 90 minutes. Not beside a raised node-down
+      // that an Unknown reading keeps: two cards for one fault.
+      const shownMissed = me != null && me.lastSeen - me.since >= DWELL_MS;
+      const r = downRaised ? null
+        : w?.severity != null && w.periodMs != null && w.silentMs != null ? { severity: w.severity, periodMs: w.periodMs, silentMs: w.silentMs, source: w.source }
+          : shownMissed && w?.held != null ? { ...w.held, silentMs: Math.max(0, now - w.held.seen) }
+            : null;
+      const since = dwell(state, mk, r != null, now);
+      if (since != null && r != null && w != null) {
         breaching = true;
-        const periodMin = Math.round(w.periodMs / 60_000);
-        const silentMin = Math.round(w.silentMs / 60_000);
-        const what = w.source === 'wake-up' ? 'Wake Up interval' : 'heartbeat interval';
-        out.push({
-          kind: 'missed-report', nodeId: id, severity: w.severity, sinceMs: since, basis: 'measured',
+        const periodMin = Math.round(r.periodMs / 60_000);
+        const silentMin = Math.round(r.silentMs / 60_000);
+        const what = r.source === 'wake-up' ? 'Wake Up interval' : 'heartbeat interval';
+        const silence = `a sleeping device that declares a ${what} of ${periodMin} min and has not been heard from in ${silentMin} min.`;
+        const unread = w.watched || dead ? null : w.reason === 'link-not-live' ? 'the driver link is down' : 'the driver has not read the device\'s values yet';
+        const sym: Symptom = {
+          kind: 'missed-report', nodeId: id, severity: r.severity, sinceMs: since, basis: 'measured',
           evidence: [
             { label: 'last heard', value: `${silentMin} min ago` },
             { label: 'declared', value: `${what} ${periodMin} min` },
+            ...(dead ? [{ label: 'driver status', value: 'Dead' }] : unread != null ? [{ label: 'checked now', value: `no, ${unread}` }] : []),
           ],
-          narrative: `${node.name} is a sleeping device that declares a ${what} of ${periodMin} min and has not been heard from in ${silentMin} min.` +
-            (w.radioAllowance ? ' One extra interval was allowed because a controller radio-off, or a stretch the driver\'s log stream did not watch, falls inside the silence, and a report sent then can be lost.' : '') +
-            ' A battery that has run down, or a device out of range, stops reporting before the driver can mark it Dead.',
-        });
+          narrative: dead
+            ? `${node.name} is now marked Dead by the driver — a transmission to it failed. It is ${silence}`
+            : `${node.name} is ${silence}` +
+              (w.radioAllowance ? ' One extra interval was allowed because a controller radio-off, or a stretch the driver\'s log stream did not watch, falls inside the silence, and a report sent then can be lost.' : '') +
+              (unread != null ? ` It cannot be checked now (${unread}), and nothing has shown that it is back.` : '') +
+              ' A battery that has run down, or a device out of range, stops reporting before the driver can mark it Dead.',
+        };
+        if (dead) toDown = { key: mk, sym };
+        else out.push(sym);
       }
     }
 
@@ -1221,17 +1247,18 @@ export function detectSymptoms(input: DetectInput, state: SymptomState): Symptom
         if (e != null && atStart) e.start = true;
         if (since == null && e?.latched === true) since = e.since;
       }
-      // The shown quiet-node held above is handed to node-down on the tick
-      // node-down is raised (v0.82.0 review): dropped then, and told, so the
-      // Log says so instead of "cleared". Until then it stays shown. The
-      // problem is dated from the earlier start: a node-down armed by a Dead
-      // reading before an Unknown spell the quiet-node matured in began first.
-      if (quietToDown != null) {
+      // The shown quiet-node or missed-report held above is handed to node-down
+      // on the tick node-down is raised (v0.82.0 review, v0.82.3): dropped
+      // then, and told, so the Log says so instead of "cleared". Until then it
+      // stays shown. The problem is dated from the earlier start: a node-down
+      // armed by a Dead reading before an Unknown spell the quiet-node matured
+      // in began first.
+      if (toDown != null) {
         if (since != null) {
-          state.delete(quietToDown.key);
-          input.handedOver?.(quietToDown.key, 'node-down');
-          state.get(nk)!.handedSince = Math.min(quietToDown.sym.sinceMs, since);
-        } else out.push(quietToDown.sym);
+          state.delete(toDown.key);
+          input.handedOver?.(toDown.key, 'node-down');
+          state.get(nk)!.handedSince = Math.min(toDown.sym.sinceMs, since);
+        } else out.push(toDown.sym);
       }
       if (since != null) {
         state.get(nk)!.latched = true;
@@ -1245,7 +1272,9 @@ export function detectSymptoms(input: DetectInput, state: SymptomState): Symptom
           evidence: [{ label: 'driver status', value: noReading ? `Unknown now; Dead for ${downFor}m before` : `Dead for ${downFor}m` }],
           narrative: noReading
             ? `${node.name} read Dead for ${downFor} min and its status is now Unknown, which is no reading: the node-down stays raised until the node reads Alive, Awake or Asleep.`
-            : `${node.name} is marked Dead by the driver — a transmission to it failed and has not since succeeded. Silence alone would not prove this; the status is a measured verdict. A ping often revives a node whose radio is still there.`,
+            : `${node.name} is marked Dead by the driver — a transmission to it failed and has not since succeeded. Silence alone would not prove this; the status is a measured verdict. ${node.battery != null || node.isListening === false
+              ? 'It saves its battery by sleeping or by listening only in short intervals, so this add-on does not ping it: a report from the device itself returns it to Alive.'
+              : 'A ping often revives a node whose radio is still there.'}`,
         });
       }
     }

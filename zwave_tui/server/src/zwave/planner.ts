@@ -113,6 +113,12 @@ function repeaterCandidate(): PlanCandidate {
   return { action: null, title: 'Add/relocate a repeater on an interior path', rationale: REPEATER_RATIONALE, basis: 'lore', cost: 'physical', blocked: null };
 }
 
+/** A node that is down because it was taken away (v0.82.3): its card stays for
+ *  as long as the network lists it, and no other step says how that ends. */
+function goneCandidate(): PlanCandidate {
+  return { action: null, title: 'No longer installed? Remove it from the network', rationale: 'A device that was taken away stays in the network, and this card with it. If it still works, exclude it in Z-Wave JS. If it does not, use "Remove failed node" in the Actions menu, which deletes it from the controller for good: a device that is still needed would have to be included again.', basis: 'source', cost: 'destructive', blocked: null };
+}
+
 /** Build the plan for one symptom. Pure. */
 /**
  * Which detectors ASK for a given action — the scope of a driver refusal
@@ -214,9 +220,20 @@ export function planFor(symptom: Symptom, node: NodeSnapshot | undefined, ctx: P
     }
 
     case 'node-down': {
+      if (isBatteryOrFlirs(node)) {
+        // No ping row (v0.82.3): the gate withholds a probe from these
+        // devices, so the card led with a step it did not allow, under a
+        // headline that promised it would help.
+        headline = 'Battery device is DOWN — the driver proved it, check it in person';
+        candidates.push({ action: null, title: 'Check the battery, then trigger the device to make it report', rationale: 'Dead is a measured verdict: a transmission to this node failed and none has since succeeded. This device sleeps, or listens only in short intervals, to save its battery, so it is not pinged, and the useful checks are physical — a fresh battery, then a trigger (motion, a button, opening a door) that makes it transmit. A report from it returns it to Alive.', basis: 'lore', cost: 'physical', blocked: null });
+        candidates.push({ action: null, title: 'Check its range if a fresh battery does not help', rationale: 'A device that was moved, or whose nearest repeater lost power, can stop reaching the controller. A report that arrives right after moving it closer is the answer.', basis: 'lore', cost: 'physical', blocked: null });
+        candidates.push(goneCandidate());
+        break;
+      }
       headline = 'Node is DOWN — the driver proved it, a ping often revives it';
       candidates.push({ action: 'ping', title: 'Ping the node', rationale: 'Dead is set REACTIVELY: a transmission to this node failed and none has since succeeded. That is a measured verdict, not an inference from silence. A ping is the cheapest thing that can disprove it — a node whose radio is still present often answers and returns to Alive immediately. With auto-ping enabled this is attempted automatically after its dwell, up to its attempt cap; past that cap the engine says so and stops, and a manual ping is worth trying even then, because the cap expiring says nothing about whether the node is reachable NOW.', basis: 'source', cost: 'safe', blocked: gateExecutable(node, ctx, { probes: true }) });
       candidates.push({ action: null, title: 'Power-cycle the device, then exclude/re-include if it persists', rationale: 'If pings do not bring it back, the runbook is physical: power-cycle the device, and if it stays dead, exclude and re-include it. A route rebuild cannot repair a node that cannot be reached — the rebuild\u2019s first step is to query the node, which a dead node cannot answer.', basis: 'lore', cost: 'physical', blocked: null });
+      candidates.push(goneCandidate());
       break;
     }
 

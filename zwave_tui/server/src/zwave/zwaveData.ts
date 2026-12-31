@@ -66,6 +66,7 @@ import {
   type ProbeFrameLite,
   type RttSeed,
 } from './evidenceStore';
+import { ControllerStatusLog, type CtrlLine } from './controllerStatus';
 import { createDriverWsClient, type DriverWsClient, type BgRssiChannels, type DriverLogWatch } from './driverWsClient';
 import { createBaselineStore, bandOf, N_BANDS, RTT_MAD_FLOOR, type BaselineStore } from './baselines';
 import { refusalScope } from './planner';
@@ -1009,6 +1010,8 @@ class ZwaveDataImpl implements ZwaveData {
    *  measurementSent, kept after the probe's report is matched, so an episode's
    *  close can wait for that probe's outcome. */
   private readonly lastProbeAt = new Map<number, number>();
+  /** The controller's jams and silences as log lines (v0.82.3). */
+  private readonly ctrlStatus = new ControllerStatusLog();
   /** nodeId → when its route change was last logged, and the changes held
    *  back since (v0.80.3, see logRouteChange). */
   private readonly routeLog = new Map<number, { at: number; held: { n: number; firstAt: number; lastAt: number; lwr: RouteStat | null } | null }>();
@@ -1628,6 +1631,10 @@ class ZwaveDataImpl implements ZwaveData {
               if (!this.driverHomeOk()) return;
               this.driverBgRssi = { channels, at };
             },
+            onControllerStatus: (status, at) => {
+              if (!this.driverHomeOk()) return;
+              this.sayController(this.ctrlStatus.note(status, at));
+            },
             onNodeLastSeen: (nodeId, seen) => {
               if (!this.driverHomeOk()) return;
               const prev = this.driverLastSeen.get(nodeId);
@@ -1869,6 +1876,7 @@ class ZwaveDataImpl implements ZwaveData {
     // Before the stale-cache guard below: a held route change is a log line,
     // not evidence, and is due whether or not this tick samples.
     this.flushRouteLog(Date.now());
+    this.sayController(this.ctrlStatus.tick(Date.now(), this.driverWs?.state() === 'live'));
     if (!this.evidenceStore) return;
     const now = Date.now();
     // Wedge guard: don't synthesize samples out of a stale cache.
@@ -3419,6 +3427,7 @@ class ZwaveDataImpl implements ZwaveData {
     this.started = false;
     // A route change still held back is logged, not lost with the process (v0.80.3).
     this.flushRouteLog(Date.now(), true);
+    this.sayController(this.ctrlStatus.tick(Date.now(), true, true)); // nor the counted jams (v0.82.3)
     if (this.pollTimer) {
       clearTimeout(this.pollTimer);
       this.pollTimer = null;
@@ -6051,6 +6060,15 @@ class ZwaveDataImpl implements ZwaveData {
       this.log(`route: node ${id} ${routeWords(h.lwr)} since ${utcClock(h.lastAt)} — the newest of ${h.n} change${h.n === 1 ? '' : 's'} ` +
         `from ${utcClock(h.firstAt)} held back by the one-line-per-${ROUTE_LOG_SPACING_MS / 60_000}-min spacing`);
       this.routeLog.set(id, { at: now, held: null });
+    }
+  }
+
+  /** The controller's own troubles (v0.82.3), in the add-on log and on the Log
+   *  screen: a jam is over before anyone could look at one. */
+  private sayController(lines: readonly CtrlLine[]): void {
+    for (const l of lines) {
+      this.log(`controller: ${l.text}`);
+      this.pushEvent('net', l.severity, 'system', null, `controller: ${l.text}`);
     }
   }
 

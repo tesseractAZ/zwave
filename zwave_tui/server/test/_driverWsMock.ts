@@ -14,7 +14,7 @@ import { WebSocketServer, type WebSocket as WsSocket } from 'ws';
  * A minimal mock zwave-js-server: records every command the client sends
  * (the allowlist proof), answers the handshake, and lets tests push events.
  */
-export async function mockServer(over: { minSchema?: number; maxSchema?: number; homeId?: number; nodes?: unknown[]; logLevel?: string; nodeFilter?: number[]; refuseLogs?: boolean; dropBeforeVersion?: number } = {}) {
+export async function mockServer(over: { controllerStatus?: number; minSchema?: number; maxSchema?: number; homeId?: number; nodes?: unknown[]; logLevel?: string; nodeFilter?: number[]; refuseLogs?: boolean; dropBeforeVersion?: number } = {}) {
   // Bound to 127.0.0.1, the address `url` names (v0.79.5). With no host the
   // server binds the wildcard address, and macOS can hand that bind a port
   // another process already listens on at 127.0.0.1: the two share it, and a
@@ -55,7 +55,7 @@ export async function mockServer(over: { minSchema?: number; maxSchema?: number;
               ...(over.logLevel != null || over.nodeFilter != null
                 ? { driver: { logConfig: { enabled: true, level: over.logLevel ?? 'info', ...(over.nodeFilter ? { nodeFilter: over.nodeFilter } : {}) } } }
                 : {}),
-              controller: { statistics: { backgroundRSSI: { channel0: { average: -101, current: -99 }, channel1: { average: -97, current: -95 }, timestamp: 1 } } },
+              controller: { status: over.controllerStatus ?? 0, statistics: { backgroundRSSI: { channel0: { average: -101, current: -99 }, channel1: { average: -97, current: -95 }, timestamp: 1 } } },
               nodes: over.nodes ?? [
                 { nodeId: 6, isListening: true, isFrequentListening: false, statistics: { lastSeen: '2026-07-16T20:00:00.000Z' } },
                 { nodeId: 44, isListening: false, isFrequentListening: true, statistics: {},

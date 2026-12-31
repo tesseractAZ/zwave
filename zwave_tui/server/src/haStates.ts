@@ -149,6 +149,20 @@ export interface StatePost {
  *  same threshold the TUI's own stale-feed chip uses (v0.65.0). */
 const STATS_FEED_DEAD_MS = 10 * 60_000;
 
+/** How many devices the alarm's reason names before it only counts them. */
+const REASON_NODES = 8;
+
+/** The devices behind a count in the alarm's reason (v0.82.3): ` (node 7)`,
+ *  ` (nodes 7, 12)`, and nothing for a problem of the whole mesh. The count
+ *  alone said that something was wrong and not where, and a dead battery
+ *  device is named by no other entity for its first hour. */
+function devicesOf(ids: readonly (number | null)[]): string {
+  const own = [...new Set(ids.filter((id): id is number => id != null))].sort((a, b) => a - b);
+  if (own.length === 0) return '';
+  const more = own.length - REASON_NODES;
+  return ` (node${own.length === 1 ? '' : 's'} ${own.slice(0, REASON_NODES).join(', ')}${more > 0 ? ` and ${more} more` : ''})`;
+}
+
 export function buildStates(data: DataProvider, now: number = Date.now(), bo: BuildOpts = { writeActions: false, startedAt: now }): StatePost[] {
   const syms = data.symptoms();
   const crit = syms.filter((s) => s.severity === 'crit').length;
@@ -183,7 +197,8 @@ export function buildStates(data: DataProvider, now: number = Date.now(), bo: Bu
   // critical); the symptom count below still counts them.
   const held = new Set(data.nodeDownHeld?.() ?? []);
   const heldDown = syms.filter((s) => s.kind === 'node-down' && s.nodeId != null && held.has(s.nodeId));
-  const critAlarm = crit - heldDown.length;
+  const alarmed = syms.filter((s) => s.severity === 'crit' && !heldDown.includes(s));
+  const critAlarm = alarmed.length;
 
   // The engine's own one-word state. `suppressed:<why>` is deliberately NOT
   // collapsed to "off": `storm` and `no-capability-data` mean opposite things
@@ -285,9 +300,9 @@ export function buildStates(data: DataProvider, now: number = Date.now(), bo: Bu
             : statsBlind
             ? `statistics feed silent ${Math.round((statsSilentMs ?? 0) / 60_000)}m — the engine is blind`
             : summonsNodes.length > 0
-            ? `${summonsNodes.length} node(s) need a human`
+            ? `${summonsNodes.length} node(s) need a human${devicesOf(summonsNodes)}`
             : critAlarm > 0
-              ? `${critAlarm} critical symptom(s)`
+              ? `${critAlarm} critical symptom(s)${devicesOf(alarmed.map((s) => s.nodeId))}`
               // A storm or a blind add-on names itself (third review): an
               // overdue pause must not hide what the mesh is doing.
               : pauseOverdue && ap?.suppressed !== 'storm' && ap?.suppressed !== 'no-capability-data'

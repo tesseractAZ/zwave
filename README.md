@@ -56,7 +56,7 @@ health endpoint.
 | --- | --- |
 | Server | about 38,000 lines of TypeScript; 9 screens; SSH, browser and Home Assistant entity interfaces |
 | Detection | 15 per-node detectors, 2 cross-node correlations, controller serial-link health |
-| Verification | 2,482 tests; a mutation-testing harness of 3,333 hand-written mutants (21 labelled equivalent), run in full on each release |
+| Verification | 2,496 tests; a mutation-testing harness of 3,361 hand-written mutants (21 labelled equivalent), run in full on each release |
 | Integration | Home Assistant Core WebSocket (roster, statistics, gated actions) plus a read-only Z-Wave JS driver WebSocket (noise floor, capabilities, log stream) |
 
 ![The Overview screen: a live node table sorted worst-health-first, with per-node health scores, SNR margin, RTT, timeout rate, hop count, data rate and triage flags](docs/screenshots/overview.svg)
@@ -411,7 +411,7 @@ re-asserted every 30 seconds:
 
 | entity | state | notable attributes |
 | --- | --- | --- |
-| `binary_sensor.zwave_tui_degraded` | `on` / `off` | `reason`, `published_at`, `node_down_held` (the nodes whose `node-down` waits for auto-ping's first revive attempt, v0.80.1) |
+| `binary_sensor.zwave_tui_degraded` | `on` / `off` | `reason` (with the nodes it is about, v0.82.3), `published_at`, `node_down_held` (the nodes whose `node-down` waits for auto-ping's first revive attempt, v0.80.1) |
 | `sensor.zwave_tui_engine` | `awaiting-identity-decision` / `disabled` / `no-auto-ping` / `running` / `suppressed:<why>` | `detectors_ready`, `detectors_unmeasured`, `detectors_total`, `rtt_ready`, `rtt_ceiling_only`, `paused_by`, `paused_since`, `auto_remediation`, `sleepers_watched`, `sleepers_total`, `refresh_trial` and its six counts (`refresh_trial_treated`, `…_treated_improved`, `…_treated_deaths`, `refresh_trial_held`, `…_held_improved`, `…_held_deaths`), and since v0.76.1 the driver log lane: `driver_log_level`, `s2_lane`, `silence_watchdog` |
 | `sensor.zwave_tui_summons` | count of nodes needing a person | `node_ids` |
 | `sensor.zwave_tui_symptoms` | live symptom count | `critical`, `warning`, `kinds` |
@@ -472,7 +472,6 @@ automation:
           title: Z-Wave mesh degraded
           message: >-
             {{ state_attr('binary_sensor.zwave_tui_degraded', 'reason') }}
-            (nodes: {{ state_attr('sensor.zwave_tui_summons', 'node_ids') }})
 ```
 
 **`published_at` is how you know the add-on is still there** (v0.66.0). Home
