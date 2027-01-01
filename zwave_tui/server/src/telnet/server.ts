@@ -194,11 +194,11 @@ const HOST_KEY_ATTEMPTS = 8;
 
 /**
  * A new ed25519 host key that parses back, and its fingerprint (v0.78.1).
- * ssh2 1.17.0's generator strips every leading zero byte from the public key,
- * not only the BIT STRING's unused-bits byte, so the 1 key in 256 whose public
- * half starts with 0x00 comes out 31 bytes long and ssh2's own parser rejects
- * it. Such a key is discarded and another generated; after HOST_KEY_ATTEMPTS
- * in a row, this throws.
+ * Before 2.0.0, ssh2's generator stripped every leading zero byte from the
+ * public key, not only the BIT STRING's unused-bits byte, so the 1 key in 256
+ * whose public half starts with 0x00 came out 31 bytes long and ssh2's own
+ * parser rejected it. Such a key is discarded and another generated; after
+ * HOST_KEY_ATTEMPTS in a row, this throws.
  */
 export function generateHostKey(
   generate: () => string = () => sshUtils.generateKeyPairSync('ed25519').private,

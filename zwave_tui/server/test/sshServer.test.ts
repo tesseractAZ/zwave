@@ -13,8 +13,8 @@ import { startSshServer, loadOrCreateHostKey, generateHostKey, hostKeyFingerprin
 import { createAuthPolicy, hashPassword } from '../src/auth/loginPolicy';
 import { mkNode, mockData } from './_logHelpers';
 
-// Through generateHostKey, not ssh2's generator directly: 1 raw key in 256 does
-// not parse, which failed every test in this file that starts a server (v0.78.1).
+// Through generateHostKey, not ssh2's generator directly: before ssh2 2.0.0, 1
+// raw key in 256 did not parse, which failed every test in this file that starts a server (v0.78.1).
 const KEY = generateHostKey().key;
 const USER = { username: 'operator', password: hashPassword('right-horse') };
 const policy = (o: Partial<Parameters<typeof createAuthPolicy>[0]> = {}) =>
