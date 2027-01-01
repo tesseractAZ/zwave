@@ -1,5 +1,25 @@
 # Changelog
 
+## 0.82.4
+
+The sidebar terminal opens over a VPN and through Nabu Casa, and a library is
+updated for security. Nothing to configure.
+
+### Fixed — away from home the sidebar page opened and its terminal did not
+
+- The terminal accepted pages opened at a home-network address only. With Home
+  Assistant opened over Tailscale, through Nabu Casa or under a domain of one's
+  own, the page stayed at `disconnected — reconnecting…`. The address Home
+  Assistant was reached at is now accepted as well, whatever it is. Pages of
+  other sites are refused as before.
+- The log said nothing about it. A refused page now leaves a line, at most one
+  in 10 minutes.
+
+### Security
+
+- `ws` 8.23.4, for four denial-of-service advisories (GHSA-rx28-c24h-x234,
+  GHSA-w7p6-25gg-jppr, GHSA-25qv-j4h4-x525, GHSA-8862-65x6-997w).
+
 ## 0.82.3
 
 Small fixes: a warning that ended with nothing heard, advice that a battery

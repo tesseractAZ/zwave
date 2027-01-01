@@ -721,3 +721,76 @@ test('a SERVER-initiated eviction is not recorded as the peer hanging up (v0.53.
   assert.ok(closed, `close must be recorded: ${lines.join(' | ')}`);
   assert.match(closed, /\(idle timeout\)/, `WE closed it, so do not blame the peer: ${closed}`);
 });
+
+test('the address Home Assistant was reached at: the page has to be opened at that one, port and all (v0.82.4)', async () => {
+  const { isForwardedOrigin } = await import('../src/auth');
+  const yes: [string, string][] = [
+    ['http://100.64.0.7:8123', '100.64.0.7:8123'],             // a VPN address
+    ['http://[fd7a:115c::7]:8123', '[fd7a:115c::7]:8123'],
+    ['https://abc.ui.nabu.casa', 'abc.ui.nabu.casa'],
+    ['https://ha.example.com', 'HA.example.com:443'],          // the scheme's own port may be named
+    ['https://ha.example.com', 'ha.example.com, inner:8123'],  // the first proxy faced the browser
+  ];
+  for (const [page, host] of yes) assert.equal(isForwardedOrigin(page, host), true, `${page} at ${host}`);
+  const no: [string, string | undefined][] = [
+    ['http://elsewhere.example', '100.64.0.7:8123'],
+    ['http://100.64.0.7:9999', '100.64.0.7:8123'],
+    ['http://100.64.0.7.elsewhere.example:8123', '100.64.0.7:8123'],
+    ['https://inner:8123', 'ha.example.com, inner:8123'],
+    ['http://100.64.0.7:8123', 'elsewhere.example@100.64.0.7:8123'],
+    ['ftp://100.64.0.7:8123', '100.64.0.7:8123'],
+    ['null', 'null'],
+    ['http://100.64.0.7:8123', ''],
+    ['http://100.64.0.7:8123', undefined],
+  ];
+  for (const [page, host] of no) assert.equal(isForwardedOrigin(page, host), false, `${page} at ${host}`);
+});
+
+test('the web terminal opens at any address Home Assistant was reached at, through the Supervisor only, and a refusal is told once in ten minutes (v0.82.4)', async () => {
+  // Over Tailscale the panel's page loaded and its terminal stayed at
+  // "disconnected — reconnecting…": 403 each time, and no line in the log.
+  const Fastify = (await import('fastify')).default;
+  const wsPlugin = (await import('@fastify/websocket')).default;
+  const { registerWsConsole, REFUSAL_LOG_MS } = await import('../src/telnet/wsConsole');
+  const { buildSameOrigins, isAllowedOrigin } = await import('../src/auth');
+  const lines: string[] = [];
+  const own = buildSameOrigins('localhost', 8788);
+  const app = Fastify({ logger: false });
+  await app.register(wsPlugin);
+  registerWsConsole({
+    app,
+    data: mockData({ nodes: [mkNode()] }),
+    log: (m: string) => lines.push(m),
+    isOriginAllowed: (o?: string) => isAllowedOrigin(o ?? '', own),
+    signalDisplay: 'margin',
+    isTrusted: (req: { headers: Record<string, unknown> }) => req.headers['x-ingress-path'] != null,
+  } as never);
+  await app.listen({ host: '127.0.0.1', port: 0 });
+  const port = (app.server.address() as { port: number }).port;
+  const { WebSocket } = await import('ws');
+  const open = (origin: string, headers: Record<string, string>) => new Promise<string>((done) => {
+    const ws = new WebSocket(`ws://127.0.0.1:${port}/console/ws`, { origin, headers });
+    ws.on('open', () => { ws.close(); done('open'); });
+    ws.on('unexpected-response', (_req, res) => { res.resume(); done(String(res.statusCode)); });
+    ws.on('error', () => done('error'));
+  });
+  const host = { 'x-forwarded-host': '100.64.0.7:8123' };
+  const ingress = { ...host, 'x-ingress-path': '/api/hassio_ingress/x' };
+  const told = () => lines.filter((l) => l.startsWith('console: refused a browser (403)')).length;
+  const realNow = Date.now;
+  try {
+    assert.equal(await open('http://100.64.0.7:8123', ingress), 'open', 'over a VPN');
+    assert.equal(await open('http://192.168.1.10:8123', {}), 'open', 'on the home network, as before');
+    assert.equal(told(), 0);
+    assert.equal(await open('http://elsewhere.example', ingress), '403', 'another site');
+    assert.equal(await open('http://100.64.0.7:8123', host), '403', 'not through the Supervisor: the header proves nothing');
+    assert.equal(told(), 1, 'one line for both');
+    const later = realNow() + REFUSAL_LOG_MS;
+    Date.now = () => later;
+    assert.equal(await open('http://elsewhere.example', ingress), '403');
+    assert.equal(told(), 2, 'and again ten minutes later');
+  } finally {
+    Date.now = realNow;
+    await app.close();
+  }
+});

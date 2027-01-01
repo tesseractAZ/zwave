@@ -56,7 +56,7 @@ health endpoint.
 | --- | --- |
 | Server | about 38,000 lines of TypeScript; 9 screens; SSH, browser and Home Assistant entity interfaces |
 | Detection | 15 per-node detectors, 2 cross-node correlations, controller serial-link health |
-| Verification | 2,496 tests; a mutation-testing harness of 3,361 hand-written mutants (21 labelled equivalent), run in full on each release |
+| Verification | 2,498 tests; a mutation-testing harness of 3,373 hand-written mutants (21 labelled equivalent), run in full on each release |
 | Integration | Home Assistant Core WebSocket (roster, statistics, gated actions) plus a read-only Z-Wave JS driver WebSocket (noise floor, capabilities, log stream) |
 
 ![The Overview screen: a live node table sorted worst-health-first, with per-node health scores, SNR margin, RTT, timeout rate, hop count, data rate and triage flags](docs/screenshots/overview.svg)
@@ -65,7 +65,8 @@ health endpoint.
 
 - **SSH** on port `2324` — a full-screen terminal on your LAN (telnet until v0.76.1).
 - **Browser console** in the Home Assistant sidebar (HA Ingress) — works inside
-  the HA mobile app, no extra ports exposed.
+  the HA mobile app, and wherever Home Assistant itself opens: at home, over a
+  VPN or through Nabu Casa. No extra ports exposed.
 - **Home Assistant entities** + `GET /api/health` — everything the engine
   concludes, in a form an automation or a monitor can act on. See
   *[The machine-readable boundary](#the-machine-readable-boundary)*.
