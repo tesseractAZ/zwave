@@ -470,6 +470,22 @@ and trust:
   `preValidation` (a *missing* Origin — same-origin fetch, the Ingress iframe,
   curl — still passes).
 
+**Which addresses may open the terminal.** The home-network names of `auth.ts`
+(`isAllowedOrigin`: private IPv4 ranges and `*.local`, ports 8123 and 8788), and
+since v0.82.4 the address Home Assistant itself was reached at: its ingress puts
+that one in `X-Forwarded-Host`, and `isForwardedOrigin` compares it with the
+page's `Origin`, port included. So the sidebar terminal opens over a VPN, through
+Nabu Casa and under a domain of one's own, with nothing to configure. The header
+counts only on a request the Supervisor forwarded (below); a page of another site
+has an Origin of its own and is refused. A reverse proxy in front of Home
+Assistant has to keep the `Host` it was asked for, or to send `X-Forwarded-Host`.
+A refusal is a 403: the page stays at `disconnected — reconnecting…`, and the
+add-on log says why, once in `REFUSAL_LOG_MS` (10 min):
+
+```
+[zwave-tui] console: refused a browser (403) — its page was opened at an address that is neither on the home network nor the one Home Assistant was reached at
+```
+
 **Ingress trust.** A `/console/ws` upgrade is treated as pre-authenticated only
 when it both carries an `X-Ingress-Path` header *and* originates from the
 **pinned Supervisor address** (`isIngressTrusted` in `index.ts`, using `req.ip` —

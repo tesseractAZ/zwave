@@ -66,6 +66,30 @@ export function isAllowedOrigin(origin: string, sameOrigins: Set<string>): boole
 }
 
 /**
+ * Was the page opened at the address the browser used to reach Home Assistant?
+ * (v0.82.4) Home Assistant's ingress puts that address in X-Forwarded-Host, or
+ * passes on the one a proxy in front of it set, and the Supervisor hands it on.
+ * The list above knows home-network names only: over a VPN, through Nabu Casa
+ * or under a domain of one's own the panel's page loaded and its terminal was
+ * refused.
+ *
+ * Another site's page does not pass: its Origin is its own address, and a
+ * browser lets no page set this header. Ask only about a request that came
+ * through the Supervisor; from anyone else the header proves nothing.
+ */
+export function isForwardedOrigin(origin: string, forwardedHost: string | string[] | undefined): boolean {
+  // Through several proxies it is a list, and the first one faced the browser.
+  const host = String(forwardedHost ?? '').split(',')[0].trim();
+  if (!/^[\w.:[\]-]+$/.test(host)) return false;
+  try {
+    const page = new URL(origin);
+    return /^https?:$/.test(page.protocol) && new URL(`${page.protocol}//${host}`).host === page.host;
+  } catch {
+    return false; // an opaque Origin ("null"), or no address at all
+  }
+}
+
+/**
  * True when the request's TCP peer is the HA Supervisor ITSELF.
  *
  * ★ This used to test the whole 172.30.32.0/23 hassio bridge — which is where

@@ -33,6 +33,7 @@ import type { FastifyInstance, FastifyRequest, FastifyReply } from 'fastify';
 import type { WebSocket } from '@fastify/websocket';
 import type { DataProvider, ActionRunner } from '../types';
 import type { AuthPolicy } from '../auth/loginPolicy';
+import { isForwardedOrigin } from '../auth';
 import { TuiSession } from './session';
 import type { InputEvent } from './input';
 
@@ -49,6 +50,8 @@ import type { InputEvent } from './input';
  */
 export const MAX_WS_SESSIONS = 16;
 export const WS_IDLE_TIMEOUT_MS = 5 * 60_000;
+/** A refused browser asks again every few seconds: one log line in this time. */
+export const REFUSAL_LOG_MS = 10 * 60_000;
 /** WebSocket close code 1013 = "Try Again Later" (RFC 6455 §7.4.1). */
 const WS_TRY_AGAIN_LATER = 1013;
 
@@ -60,7 +63,9 @@ export interface WsConsoleOptions {
    * Origin allow-list check for the ws upgrade. Should mirror the panel's
    * existing same-origin/LAN policy (auth.ts `isAllowedOrigin`). A missing
    * Origin (same-origin browser fetch, HA Ingress iframe, curl) is treated as
-   * allowed — the policy only rejects a *present, cross-origin* Origin.
+   * allowed — the policy only rejects a *present, cross-origin* Origin. The
+   * address Home Assistant was reached at is allowed besides it, for a request
+   * `isTrusted` vouches for (auth.ts `isForwardedOrigin`, v0.82.4).
    * Omitted in tests that don't exercise the upgrade path.
    */
   isOriginAllowed?: (origin: string | undefined) => boolean;
@@ -327,6 +332,16 @@ export function registerWsConsole(opts: WsConsoleOptions): void {
   // session is admitted, decremented exactly once on close.
   let liveSessions = 0;
 
+  // A refused page shows only "disconnected — reconnecting…" and asks again
+  // every few seconds, so the log says why, once in ten minutes (v0.82.4).
+  let refusalToldAt = -Infinity;
+  const tellRefusal = (): void => {
+    const now = Date.now();
+    if (now - refusalToldAt < REFUSAL_LOG_MS) return;
+    refusalToldAt = now;
+    log('console: refused a browser (403) — its page was opened at an address that is neither on the home network nor the one Home Assistant was reached at');
+  };
+
   app.get('/console', (_req, reply) => {
     reply.header('Content-Type', 'text/html; charset=utf-8').send(CONSOLE_HTML);
   });
@@ -357,7 +372,9 @@ export function registerWsConsole(opts: WsConsoleOptions): void {
     preValidation: (req: FastifyRequest, reply: FastifyReply, done: (err?: Error) => void) => {
       if (isOriginAllowed) {
         const origin = req.headers.origin?.toString();
-        if (origin && !isOriginAllowed(origin)) {
+        const haAddress = isTrusted?.(req) === true && isForwardedOrigin(origin ?? '', req.headers['x-forwarded-host']);
+        if (origin && !isOriginAllowed(origin) && !haAddress) {
+          tellRefusal();
           reply.code(403).send({ error: 'forbidden-origin' });
           return; // do NOT call done() — reply short-circuits the route
         }
